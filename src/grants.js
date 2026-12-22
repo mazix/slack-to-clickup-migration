@@ -1,0 +1,105 @@
+// Permissions. A channel permission covers one channel, a DM permission covers the author's own
+// messages in shared conversations. Both last seven days from approval and can be withdrawn at any time.
+import {Stop,check,now,rand,mail,recordID,WEEK,scopeOf,lockValue,openValue} from './core.js';
+import {cuCall} from './http.js';
+import {allowed,spaces,vaultReady} from './config.js';
+import {hydrateSlack} from './session.js';
+import {audit} from './store.js';
+
+// 7d-v2: permissions include messages written while they are valid and let the approving
+// member's account post for people who cannot sign in any more.
+export const consentVersion='7d-v2';
+const currentTerms=2;
+export const dmSource='dm';
+export function checkConsent(input){
+  check(input.approved===true&&input.consentVersion===consentVersion,'İzin koşulları güncellendi. Sayfayı yenileyip izni tekrar onayla.');
+}
+const context=(env,j)=>JSON.stringify([env.APP_ORIGIN,j.space,j.id,j.actor,j.source,j.label,j.priv,j.expiry,j.cutoff]);
+export async function openGrant(env,j){
+  let x;
+  try{x=await openValue(env.MIGRATION_KEY,context(env,j),j.secret)}
+  catch{throw Object.assign(new Stop('Kayıtlı izin açılamadı.'),{login:true})}
+  if(x.uid!==j.actor||!allowed(env,x.email)||scopeOf(x)!==j.space)throw Object.assign(new Stop('Kayıtlı izin bu hesapla eşleşmiyor.'),{login:true});
+  return x;
+}
+export async function addGrant(env,s,{source,label,priv,allowCreate=false}){
+  check(vaultReady(env),'İzinler için ayrı bir MIGRATION_KEY secret ekle.');
+  const db=env.DB,space=scopeOf(s),t=now();
+  const active=await db.prepare('SELECT id,terms FROM mc_jobs WHERE space=? AND actor=? AND source=? AND priv=? AND secret IS NOT NULL AND expiry>? ORDER BY terms DESC,expiry DESC LIMIT 1').bind(space,s.uid,source,priv,t).first();
+  // Approving again never slides an existing deadline. Only a permission under older terms is replaced.
+  if(active?.terms>=currentTerms)return {id:active.id};
+  const j={id:rand(),space,actor:s.uid,source,label,priv,expiry:t+WEEK};
+  j.cutoff=j.expiry+'.000000';
+  const secret=await lockValue(env.MIGRATION_KEY,context(env,j),{uid:s.uid,click:s.click,email:s.email,team:s.team,workspace:s.workspace,
+    st:s.rot?null:s.st,rot:s.rot,ct:s.ct,canFiles:s.canFiles,groups:s.groups,allowCreate,allowArchive:true});
+  await db.batch([
+    db.prepare("INSERT INTO mc_jobs(id,space,actor,source,label,priv,secret,expiry,cutoff,stage,marker,flag,until,updated,terms) VALUES(?,?,?,?,?,?,?,?,?,'scan','','İzin verildi',0,?,?)")
+      .bind(j.id,space,s.uid,source,label,priv,secret,j.expiry,j.cutoff,t,currentTerms),
+    db.prepare("UPDATE mc_jobs SET secret=NULL,stage='closed',flag='Yeni izinle değiştirildi',updated=? WHERE space=? AND actor=? AND source=? AND id!=? AND secret IS NOT NULL").bind(t,space,s.uid,source,j.id),
+    ...(s.rot?[db.prepare('INSERT INTO mc_slack_links(job,ref) VALUES(?,?)').bind(j.id,s.rot)]:[])
+  ]);
+  return {id:j.id,created:true};
+}
+export async function dropGrant(db,s,id){
+  check(recordID(id),'Geçersiz izin.');
+  const row=await db.prepare('SELECT label,source FROM mc_jobs WHERE id=? AND space=? AND actor=? AND secret IS NOT NULL').bind(id,scopeOf(s),s.uid).first();
+  await db.prepare("UPDATE mc_jobs SET secret=NULL,stage='closed',flag='İzin kaldırıldı',lease=NULL,updated=? WHERE space=? AND actor=? AND id=?").bind(now(),scopeOf(s),s.uid,id).run();
+  return row;
+}
+
+// --- DM author permission -------------------------------------------------
+const dmContext=(env,g)=>JSON.stringify(['dm-author-v1',env.APP_ORIGIN,g.space,g.actor,g.login,g.expires]);
+export async function grantDM(env,s){
+  check(vaultReady(env),'DM izinleri için MIGRATION_KEY gerekli.');
+  check(s.login&&s.ct&&s.exp>now()&&allowed(env,s.email)&&s.team===spaces(env).team&&s.workspace===spaces(env).workspace,'İzin vermek için iki hesabını yeniden bağla.');
+  const db=env.DB,g={space:scopeOf(s),actor:s.uid,login:'dm-'+rand(),expires:now()+WEEK};
+  const me=(await cuCall(s.ct,'v2/user','DM yazar hesabı')).user;
+  check(String(me?.id)===s.click&&mail(me?.email)===s.email,'ClickUp yazar hesabı doğrulanamadı.');
+  const secret=await lockValue(env.MIGRATION_KEY,dmContext(env,g),{ct:s.ct,click:s.click,email:s.email,uid:s.uid});
+  await db.prepare('DELETE FROM mc_dm_grants WHERE expires<=?').bind(now()).run();
+  // Retry or reconnect must not slide a previously granted deadline.
+  const put=await db.prepare('INSERT OR IGNORE INTO mc_dm_grants(space,actor,login,expires,secret) VALUES(?,?,?,?,?)').bind(g.space,g.actor,g.login,g.expires,secret).run();
+  if(put.meta.changes)await audit(db,g.space,s.uid,'DM yazar izni verildi · koşul '+consentVersion);
+}
+export async function revokeDM(db,s){
+  const out=await db.prepare('DELETE FROM mc_dm_grants WHERE space=? AND actor=?').bind(scopeOf(s),s.uid).run();
+  if(out.meta.changes)await audit(db,scopeOf(s),s.uid,'DM yazar izni kaldırıldı');
+}
+export async function activeDMs(db,space,ids){
+  const rows=await db.prepare('SELECT actor FROM mc_dm_grants WHERE space=? AND expires>? AND actor IN (SELECT value FROM json_each(?))').bind(space,now(),JSON.stringify(ids)).all();
+  return new Set(rows.results.map(r=>r.actor));
+}
+// Opens another author's ClickUp access for their own messages. Their Slack access is never stored here.
+export async function dmWriter(env,space,account){
+  const g=await env.DB.prepare('SELECT * FROM mc_dm_grants WHERE space=? AND actor=? AND expires>?').bind(space,account.uid,now()).first();
+  if(!g)return null;
+  let x;
+  try{x=await openValue(env.MIGRATION_KEY,dmContext(env,g),g.secret)}catch{return null}
+  if(x.uid!==account.uid||x.click!==account.click||x.email!==account.email||!x.ct)return null;
+  return {uid:x.uid,ct:x.ct,click:x.click,email:x.email,grant:g.login,
+    live:()=>({sql:'EXISTS(SELECT 1 FROM mc_dm_grants WHERE space=? AND actor=? AND login=? AND expires>?)',args:[g.space,g.actor,g.login,now()]})};
+}
+// Read-only check for the person who gave the permission. Does not touch the deadline.
+export async function verifyOwnGrant(env,s,id,readable){
+  const db=env.DB,space=scopeOf(s);
+  let account,expires,live;
+  if(id===undefined){
+    const g=await db.prepare('SELECT * FROM mc_dm_grants WHERE space=? AND actor=? AND expires>?').bind(space,s.uid,now()).first();
+    check(g,'Aktif DM izni bulunamadı.');
+    account=await openValue(env.MIGRATION_KEY,dmContext(env,g),g.secret);expires=g.expires;
+    live=()=>db.prepare('SELECT 1 FROM mc_dm_grants WHERE space=? AND actor=? AND login=? AND expires>?').bind(space,s.uid,g.login,now()).first();
+  }else{
+    check(recordID(id),'Geçersiz izin.');
+    const lookup=()=>db.prepare('SELECT * FROM mc_jobs WHERE id=? AND space=? AND actor=? AND expiry>? AND secret IS NOT NULL').bind(id,space,s.uid,now()).first();
+    const j=await lookup();
+    check(j,'Aktif kanal izni bulunamadı.');
+    account=await openGrant(env,j);expires=j.expiry;live=lookup;
+    if(account.rot)await hydrateSlack(env,account,id);
+    if(j.source!==dmSource)await readable(account,j.source,!!j.priv);
+  }
+  check(account.uid===s.uid&&account.email===s.email&&account.click===s.click,'İzin farklı bir hesaba ait.');
+  const me=(await cuCall(account.ct,'v2/user','izin kontrolü')).user;
+  check(String(me?.id)===s.click&&mail(me?.email)===s.email,'ClickUp hesabı doğrulanamadı.');
+  check(await live(),'Kontrol sırasında izin kapandı.');
+  return {ok:true,expires};
+}

@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{name}} · Slack → ClickUp</title>
+<link rel="icon" href="{{icon}}">
+<style nonce="{{nonce}}">
+{{fonts}}
+{{style}}
+</style></head>
+<body>
+<header class="head"><div class="inner">
+<div class="brand"><img id="companyLogo" {{logo}} alt="" referrerpolicy="no-referrer"><strong>{{name}}</strong><span {{product}}>Migration Center</span></div>
+<nav id="nav" aria-label="Bölümler"></nav>
+<div id="account"></div>
+</div></header>
+<main id="main"><p class="quiet">Yükleniyor…</p></main>
+<footer class="foot"><p>İçerik yalnızca Slack, Cloudflare ve ClickUp arasında işlenir. Mesaj metni kaydedilmez.</p><p>v{{version}}</p></footer>
+<dialog id="box" aria-labelledby="boxTitle"></dialog>
+<div id="toasts" role="status" aria-live="polite"></div>
+<noscript><p class="quiet">Bu sayfa için JavaScript gerekli.</p></noscript>
+<script type="module" nonce="{{nonce}}">
+{{script}}
+</script>
+</body></html>

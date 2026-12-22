@@ -1,0 +1,120 @@
+// What each person sees. Everybody gets their own work, administrators get channel transfers, and
+// only the migration owner gets the views that cut across people. No view contains message text.
+import {check,stamp,now,WEEK,scopeOf,byLabel} from './core.js';
+import {stCall} from './http.js';
+import {admin,owner,ownerEmail,allowed} from './config.js';
+import {directory} from './directory.js';
+import {signEntries,listChannels,privateIndex} from './sources.js';
+import {dmSource} from './grants.js';
+import {getMeta,audit} from './store.js';
+import {moveFor,requeue,tally} from './moves.js';
+import {decide} from './deliver.js';
+
+// A channel permission covers an author when it is active, matches the channel's visibility and reaches the last message.
+const covered="EXISTS(SELECT 1 FROM mc_jobs g WHERE g.space=m.space AND g.source=m.source AND g.actor=a.actor AND g.priv=m.priv AND g.secret IS NOT NULL AND g.expiry>? AND (g.terms>=2 OR g.cutoff>a.last))";
+const view=m=>({id:m.id,kind:m.kind,source:m.source,label:m.label,priv:!!m.priv,target:m.target_name||'',stage:m.stage,goal:m.goal,run:!!m.run,busy:m.until>now(),code:m.code,flag:m.flag,next:m.next,
+  stats:JSON.parse(m.stats),opts:JSON.parse(m.opts),started:m.started,updated:m.updated,finished:m.finished});
+// "full" adds the authors of every channel. An open page polls without them and keeps the last list.
+export async function board(env,s,full=true){
+  const db=env.DB,space=scopeOf(s),isAdmin=admin(s,env),isOwner=owner(s,env),t=now();
+  const [jobs,moves,needs,authors,index,hours]=(await db.batch([
+    db.prepare('SELECT id,source,label,priv,expiry,terms,flag,updated,secret IS NOT NULL AND expiry>? AS active FROM mc_jobs WHERE space=? AND actor=? AND (secret IS NOT NULL OR updated>?) ORDER BY updated DESC').bind(t,space,s.uid,t-WEEK),
+    db.prepare("SELECT * FROM mc_moves m WHERE space=? AND (actor=? OR kind='channel' AND (?=1 OR EXISTS(SELECT 1 FROM mc_jobs g WHERE g.space=m.space AND g.source=m.source AND g.actor=? AND g.secret IS NOT NULL AND g.expiry>?))) ORDER BY label").bind(space,s.uid,Number(isAdmin),s.uid,t),
+    db.prepare("SELECT m.source,m.label,m.priv,a.pending FROM mc_authors a JOIN mc_moves m ON m.id=a.move WHERE m.space=? AND m.kind='channel' AND m.stage!='out' AND a.actor=? AND a.pending>0 AND a.why='' AND NOT "+covered+' ORDER BY m.label').bind(space,s.uid,t),
+    db.prepare("SELECT a.move,a.actor,a.label,a.why,a.pending,"+covered+" AS granted FROM mc_authors a JOIN mc_moves m ON m.id=a.move WHERE m.space=? AND m.kind='channel' AND a.pending>0 AND ?=1 ORDER BY a.pending DESC").bind(t,space,Number(isAdmin&&full)),
+    db.prepare('SELECT items,seen FROM mc_index WHERE space=? AND actor=? AND seen>?').bind(space,s.uid,t-WEEK),
+    db.prepare('SELECT hour,sent FROM mc_hours WHERE space=? AND hour>? AND ?=1 ORDER BY hour').bind(space,Math.floor(t/3600)-48,Number(isAdmin))
+  ])).map(r=>r.results);
+  const by=new Map();
+  for(const a of authors){
+    if(!by.has(a.move))by.set(a.move,[]);
+    by.get(a.move).push({name:a.label,n:a.pending,why:a.why,state:a.why==='bot'?'bot':a.why?'archive':a.granted?'ok':'wait'});
+  }
+  const mine=jobs.filter(j=>j.source!==dmSource),progress=new Map(moves.filter(m=>m.kind==='channel').map(m=>[m.source,view(m)]));
+  const asked=await signEntries(s,needs.map(n=>({id:n.source,label:n.label,channel:true,private:!!n.priv,archived:false,shared:false})));
+  return {now:t,full,admin:isAdmin,owner:isOwner,ownerSet:!!ownerEmail(env),
+    grants:mine.map(j=>({id:j.id,source:j.source,label:j.label,priv:!!j.priv,expiry:j.expiry,active:!!j.active,old:j.terms<2,flag:j.flag,move:j.active&&progress.has(j.source)?brief(progress.get(j.source)):null})),
+    needs:asked.map((x,i)=>({...x,n:needs[i].pending})),
+    dm:jobs.find(j=>j.source===dmSource&&j.active)||null,
+    dms:moves.filter(m=>m.kind!=='channel').map(view),
+    channels:isAdmin?moves.filter(m=>m.kind==='channel').map(m=>({...view(m),authors:by.get(m.id)||[]})):[],
+    index:index[0]?{count:JSON.parse(index[0].items).length,until:index[0].seen+WEEK}:null,
+    hours:hours.map(r=>[r.hour,r.sent]),
+    health:isAdmin?{cron:Number(await getMeta(db,'cron')||0),every:Number(await getMeta(db,'every')||0)}:null};
+}
+const brief=m=>({stage:m.stage,code:m.code,run:m.run,stats:{total:m.stats.total,ok:m.stats.ok,left:m.stats.left}});
+
+export async function people(env,s){
+  const db=env.DB,space=scopeOf(s),t=now(),dir=await directory(env,s,true);
+  const [logins,dm,needs,moves]=(await db.batch([
+    db.prepare('SELECT actor,MAX(expires) until FROM mc_login WHERE space=? AND expires>? GROUP BY actor').bind(space,t),
+    db.prepare('SELECT actor,expires until FROM mc_dm_grants WHERE space=? AND expires>?').bind(space,t),
+    db.prepare("SELECT a.actor,m.label,a.pending FROM mc_authors a JOIN mc_moves m ON m.id=a.move WHERE m.space=? AND m.kind='channel' AND m.stage!='out' AND a.pending>0 AND a.why='' AND NOT "+covered+' ORDER BY a.pending DESC').bind(space,t),
+    db.prepare("SELECT actor,COUNT(*) n,SUM(stage='done') done,SUM(COALESCE(json_extract(stats,'$.ok'),0)) ok,SUM(COALESCE(json_extract(stats,'$.left'),0)) rest,SUM(COALESCE(json_extract(stats,'$.fix'),0)) fix FROM mc_moves WHERE space=? AND kind!='channel' GROUP BY actor").bind(space)
+  ])).map(r=>r.results);
+  const map=rows=>new Map(rows.map(r=>[r.actor,r])),a=map(logins),b=map(dm),c=map(moves),want=new Map();
+  for(const n of needs)want.set(n.actor,[...(want.get(n.actor)||[]),n.label]);
+  return {people:[...dir.people.values()].filter(p=>p.active&&!p.bot&&!p.outside&&allowed(env,p.email)).map(p=>{
+    const m=c.get(p.uid);
+    return {label:p.name,email:p.email,click:!!p.click,login:a.get(p.uid)?.until||0,dm:b.get(p.uid)?.until||0,needs:want.get(p.uid)||[],dms:m?{n:m.n,done:m.done,ok:m.ok,left:m.rest,fix:m.fix}:null};
+  }).sort(byLabel)};
+}
+export async function events(env,s,input){
+  const before=Number.isSafeInteger(input.before)?input.before:Number.MAX_SAFE_INTEGER,level=['audit','info','warn','error'].includes(input.level)?input.level:'';
+  const rows=(await env.DB.prepare('SELECT id,at,level,actor,code,text FROM mc_events WHERE space=? AND id<?'+(level?' AND level=?':'')+' ORDER BY id DESC LIMIT 100').bind(scopeOf(s),before,...(level?[level]:[])).all()).results;
+  let names={};
+  if(rows.some(r=>r.actor))try{names=(await directory(env,s)).names}catch{}
+  return {events:rows.map(({actor,...r})=>({...r,who:actor?names[actor]||actor:''})),next:rows.length===100?rows.at(-1).id:null};
+}
+// Slack channels nobody has allowed yet. Private ones appear only when the owner is a member or a member shared their list.
+export async function coverage(env,s){
+  const db=env.DB,space=scopeOf(s),t=now();
+  const known=new Set((await db.prepare("SELECT source FROM mc_moves WHERE space=? AND kind='channel'").bind(space).all()).results.map(r=>r.source));
+  const list=new Map((await listChannels(s)).map(c=>[c.id,{...c,mine:true,contacts:[]}]));
+  for(const r of (await db.prepare('SELECT email,items FROM mc_index WHERE space=? AND seen>?').bind(space,t-WEEK).all()).results){
+    if(!allowed(env,r.email))continue;
+    for(const c of JSON.parse(r.items)){
+      if(!list.has(c.id))list.set(c.id,{id:c.id,label:c.label,channel:true,private:true,archived:!!c.archived,shared:false,mine:false,contacts:[]});
+      list.get(c.id).contacts.push(r.email);
+    }
+  }
+  const open=[...list.values()].filter(c=>!known.has(c.id)).sort(byLabel);
+  const signed=await signEntries(s,open.filter(c=>c.mine).map(({mine,contacts,...c})=>c)),proofs=new Map(signed.map(x=>[x.entry.id,x]));
+  return {channels:open.map(c=>({label:c.label,private:c.private,archived:c.archived,shared:c.shared,contacts:c.contacts,source:proofs.get(c.id)||null}))};
+}
+export async function shareIndex(env,s){
+  const data=await privateIndex(s),body=JSON.stringify(data);
+  check(body.length<1500000,'Liste tek kayıt için çok büyük.');
+  await env.DB.prepare('INSERT OR REPLACE INTO mc_index(space,actor,email,items,seen) VALUES(?,?,?,?,?)').bind(scopeOf(s),s.uid,s.email,body,now()).run();
+  return {count:data.length};
+}
+
+// Messages that did not arrive, or arrived and deserve a glance. Slack opens the link only for people who may read it.
+export async function issues(env,s,id){
+  const mv=await moveFor(env.DB,s,id,owner(s,env));
+  const rows=(await env.DB.prepare(`SELECT i.ts,i.root,i.state,i.note,COALESCE(a.label,i.actor) name FROM mc_items i LEFT JOIN mc_authors a ON a.move=i.move AND a.actor=i.actor
+    WHERE i.move=? AND (i.state='fix' OR i.state='ok' AND i.note!='' OR i.state='skip' AND i.note NOT IN ('system','bot')) ORDER BY i.state='fix' DESC,i.ts LIMIT 300`).bind(mv.id).all()).results;
+  let site='';
+  try{const u=new URL((await stCall(s.st,'auth.test')).url);if(u.protocol==='https:'&&u.hostname.endsWith('.slack.com'))site=u.origin}catch{}
+  return {rows:rows.map(r=>{
+    const cut=r.note.indexOf('|'),code=cut<0?r.note:r.note.slice(0,cut);
+    return {ts:r.ts,name:r.name,state:r.state,code,detail:cut<0?'':r.note.slice(cut+1),
+      link:site?site+'/archives/'+mv.source+'/p'+r.ts.replace('.','')+(r.root!==r.ts?'?thread_ts='+r.root+'&cid='+mv.source:''):''};
+  }),why:JSON.parse(mv.stats).why||{}};
+}
+export async function resolve(env,s,input){
+  const db=env.DB,mv=await moveFor(db,s,input.id,owner(s,env));
+  check(stamp(input.ts),'Geçersiz mesaj.');
+  const keep=mv.kind==='channel'?{center:2,team:s.team,dm:mv.source,workspace:s.workspace}:JSON.parse(mv.roster);
+  const put=(state,note='')=>db.prepare('UPDATE mc_items SET state=?,note=?,tries=0 WHERE move=? AND ts=?').bind(state,note,mv.id,input.ts).run();
+  if(input.how==='seen'){await decide(db,keep,input.ts,'seen');await put('ok')}
+  else if(input.how==='leave')await put('skip','left-out');
+  else if(input.how==='retry'||input.how==='resend'){
+    if(input.how==='resend')await decide(db,keep,input.ts,'resend');
+    await put('new');
+    await requeue(db,mv.id);
+  }else check(false,'Geçersiz seçim.');
+  await tally(db,mv);
+  await audit(db,mv.space,s.uid,(mv.kind==='channel'?mv.label:'DM')+' · Bir mesaj için karar · '+({seen:'ClickUp’ta görüldü',leave:'taşınmayacak',retry:'yeniden denenecek',resend:'yeniden gönderilecek'})[input.how],mv.id);
+  return {ok:true};
+}

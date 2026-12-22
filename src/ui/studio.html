@@ -1,0 +1,21 @@
+<aside id="studio" aria-label="Önizleme">
+<p><b>Önizleme</b> Örnek veriler kullanılır, hiçbir hesaba bağlanılmaz.</p>
+<div class="segments" role="group" aria-label="Görünüm">
+<button type="button" data-view="login" aria-pressed="false">Giriş ekranı</button>
+<button type="button" data-view="staff" aria-pressed="false">Çalışan</button>
+<button type="button" data-view="owner" aria-pressed="true">Geçiş sorumlusu</button>
+</div>
+<button type="button" class="btn" id="brandOpen">Marka ve kod</button>
+</aside>
+<dialog id="brandBox" aria-labelledby="brandTitle">
+<div class="boxhead"><h2 id="brandTitle">Marka ve Worker kodu</h2><button type="button" class="x" id="brandClose" aria-label="Kapat"><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15"/></svg></button></div>
+<div class="boxbody">
+<label class="field">Şirket adı<input id="brandName" class="search" maxlength="60" placeholder="Migration Center"></label>
+<div class="field">Renk<span class="swatch"><input type="color" id="brandColor" value="{{color}}" aria-label="Renk seç"><input id="brandHex" class="search" maxlength="7" value="{{color}}" aria-label="Renk kodu"></span></div>
+<label class="field">Logo<input type="file" id="brandLogo" accept="image/png,image/jpeg,image/webp"></label>
+<p class="hint">PNG, JPEG veya WebP, en fazla 140 KB. Logo bu dosyadan dışarı çıkmaz. Değişiklikler arkadaki ekranda hemen görünür.</p>
+<p id="brandNote" role="status"></p>
+<details><summary>worker.js kodunu göster</summary><textarea id="code" class="text" rows="10" readonly spellcheck="false" aria-label="worker.js">{{code}}</textarea></details>
+</div>
+<div class="boxfoot"><button type="button" class="btn" id="codeCopy">Kodu kopyala</button><button type="button" class="btn main" id="codeSave">worker.js indir</button></div>
+</dialog>

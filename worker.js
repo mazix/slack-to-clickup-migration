@@ -1,544 +1,340 @@
-// Slack → ClickUp Migration Center • Cloudflare Worker (ES module)
-// 2.8.0 · Configurable branding, responsive interface and seven-day consents.
-const enc = new TextEncoder();
+// Slack → ClickUp Migration Center • Cloudflare Worker (ES module) • 3.0.0
+// Built from src/ by build.mjs. Change the sources, not this file.
+
+// ── core ──────────────────────────────────────────────────────────────────
+// Small helpers shared by every module. No network access, no stored state.
+const enc=new TextEncoder();
 class Stop extends Error {}
-function check(ok, why) { if (!ok) throw new Stop(why); }
-async function hash(s) {
-  const buf = await crypto.subtle.digest('SHA-256', enc.encode(s));
-  return [...new Uint8Array(buf)].map(x => x.toString(16).padStart(2,'0')).join('');
-}
-// Never follow a redirect with OAuth credentials. Avoid redirect:"error" on older Workers.
-// Only locally defined messages should reach the browser, never upstream secrets or request URLs.
-async function requestJSON(url,options,label,timeoutMs=18000) {
-  let res;
-  try {
-    const signal=typeof AbortSignal!=='undefined' && typeof AbortSignal.timeout==='function'
-      ? AbortSignal.timeout(timeoutMs) : undefined;
-    res=await fetch(url,{...options,redirect:'manual',...(signal?{signal}:{})});
-  } catch(e) {
-    const timeout=e?.name==='TimeoutError'||e?.name==='AbortError';
-    throw new Stop(label+(timeout?' • Zaman aşımı. Yeniden dene.':' • API bağlantısı kurulamadı. [NET]'));
-  }
-  if(res.status>=300 && res.status<400)
-    throw new Stop(label+' • Beklenmeyen yönlendirme engellendi. HTTP '+res.status);
-  if(res.status===429){
-    const err=new Stop(label+' • Kota doldu. Bir süre bekleyip tekrar dene.');
-    err.wait=Math.max(2, Number(res.headers.get('Retry-After')) || 62);
-    throw err;
-  }
-  if(res.status===413&&label==='ClickUp dosya yükleme')throw new Stop('ClickUp dosyayı boyutu nedeniyle reddetti (HTTP 413). Çalışma alanının yükleme sınırını kontrol et.');
-  if([400,401,403,404,413,422].includes(res.status)){const e=new Stop(label+' • HTTP '+res.status+'. İzinleri ve dosya sınırlarını kontrol et.');e.rejected=true;throw e}
-  check(res.ok,label+' • HTTP '+res.status+'. Uygulama ayarlarını ve izinleri kontrol et.');
-  let j;
-  try{j=await res.json()}catch{throw new Stop(label+' • API yanıtı JSON olarak okunamadı. [JSON]')}
-  check(j && typeof j==='object',label+' • Boş veya geçersiz yanıt.');
-  return j;
-}
-async function call(url, authorization, label, body) {
-  const j=await requestJSON(url,{
-    method: body ? 'POST' : 'GET',
-    headers:{Authorization:authorization,Accept:'application/json',
-      ...(body?{'Content-Type':'application/json'}:{})},
-    ...(body?{body:JSON.stringify(body)}:{})
-  },label);
-  if (j.ok === false) {
-    const e = ['invalid_auth','not_authed','token_revoked','token_expired','missing_scope',
-      'channel_not_found','not_in_channel','account_inactive','ratelimited'].includes(j.error) ? j.error : 'erişim sağlanamadı';
-    const error=new Stop(label+' • '+e);error.code=e;throw error;
-  }
-  return j;
-}
-function array(j, key) {
-  const rows = [j?.data, j?.[key], j?.data?.[key], j].find(Array.isArray);
-  check(rows, 'ClickUp • '+key+' yanıtı doğrulanamadı.');
-  return rows;
-}
-const fmt = new Intl.DateTimeFormat('tr-TR',{timeZone:'Europe/Istanbul',day:'2-digit',month:'2-digit',
-  year:'numeric', hour:'2-digit', minute:'2-digit', second:'2-digit',hourCycle:'h23'});
-const maxBytes=20*1024*1024;
-// MIME only decides whether ClickUp should render the attachment inline.
-const inlineTypes=new Set(['image/png','image/jpeg','image/gif','image/webp']);
-const fileLimit=10;
-const canRead='Slack’te User Token Scopes bölümüne files:read ekle. Çıkış yapıp Slack’i yeniden bağla.';
-function localFile(f){
-  return f && /^F[A-Z0-9]+$/.test(f.id) && !f.is_external && f.mode!=='external' &&
-    f.filetype!=='remote' && !f.external_url && !f.is_tombstoned && f.mode!=='tombstone';
-}
-function fileMime(f){
-  const m=String(f.mimetype||'').split(';')[0].trim().toLowerCase();
-  if(m==='image/jpg'||m==='image/pjpeg')return 'image/jpeg';
-  return /^[a-z0-9][a-z0-9.+_-]{0,100}\/[a-z0-9][a-z0-9.+_-]{0,160}$/.test(m)?m:'application/octet-stream';
-}
-function fileName(f){
-  const raw=String(f.name||f.title||f.id);
-  const label=raw.replace(/[\x00-\x1f\x7f"\\/\u202a-\u202e\u2066-\u2069]/g,'_').trim();
-  return label&&label!=='.'&&label!=='..'?label:'dosya-'+f.id;
-}
-function attachments(m){
-  const all=Array.isArray(m.files)?m.files:[];
-  const files=[],reasons=[];
-  for(const f of all){
-    if(!localFile(f)){reasons.push('Harici, silinmiş veya erişilemeyen ek.');continue}
-    const size=Number(f.size),name=fileName(f);
-    if(f.size==null||f.size===''||!Number.isSafeInteger(size)||size<0){
-      reasons.push(name+' için boyut alınamadı. '+canRead);continue;
-    }
-    if(size>maxBytes){
-      reasons.push(name+' ('+(size/1048576).toFixed(2).replace('.',',')+' MiB) 20 MiB sınırını aşıyor.');continue;
-    }
-    const mime=fileMime(f);
-    files.push({id:f.id,name,size,mime,updated:f.updated||f.timestamp||0,
-      inline:inlineTypes.has(mime)&&size>0,legacy:inlineTypes.has(f.mimetype)&&size>0});
-  }
-  return {files,missing:all.length-files.length,reason:[...new Set(reasons)].join(' ')};
-}
-function fileURL(f){
-  check(localFile(f),'Harici dosyalar desteklenmiyor.');
-  for(const addr of [f.url_private_download,f.url_private]){
-    if(!addr)continue;
-    try{
-      const u=new URL(addr);
-      if(u.origin==='https://files.slack.com' && !u.username && !u.password &&
-         u.pathname.startsWith('/files-pri/') && u.pathname.split('/')[2].endsWith('-'+f.id))return u.href;
-    }catch{}
-  }
-  throw new Stop('Güvenilir Slack dosya adresi bulunamadı. '+canRead);
-}
-function matchesMime(a,mime){
-  const head=(...n)=>n.every((v,i)=>a[i]===v);
-  const ascii=(pos,n)=>String.fromCharCode(...a.slice(pos,pos+n));
-  if(mime==='image/png')return head(137,80,78,71,13,10,26,10);
-  if(mime==='image/jpeg')return head(255,216,255);
-  if(mime==='image/gif')return ['GIF87a','GIF89a'].includes(ascii(0,6));
-  return mime==='image/webp'&&ascii(0,4)==='RIFF'&&ascii(8,4)==='WEBP';
-}
-// Cloudflare streams large downloads directly into a fixed-size multipart body.
-async function streamFile(body,pic,target,headers) {
-  const boundary='----migration'+rand();
-  const start=enc.encode('--'+boundary+'\r\nContent-Disposition: form-data; name="attachment"; filename="'+pic.name+'"\r\nContent-Type: '+pic.mime+'\r\n\r\n');
-  const end=enc.encode('\r\n--'+boundary+'--\r\n');
-  const data=new FixedLengthStream(start.byteLength+pic.size+end.byteLength);
-  const reader=body.getReader(), prefix=[], signature=new Uint8Array(12);
-  let used=0;
-  try{
-    while(used<12){
-      const {value,done}=await reader.read();
-      check(!done,'Dosya eksik indi. Tekrar önizle.');
-      check(used+value.byteLength<=pic.size,'Dosya boyutu önizleme ile eşleşmedi.');
-      signature.set(value.subarray(0,12-used),used);
-      prefix.push(value);
-      used+=value.byteLength;
-    }
-    check(!pic.inline||matchesMime(signature,pic.mime),'Görselin dosya biçimi doğrulanamadı.');
-  }catch(e){
-    await reader.cancel().catch(()=>{});
-    throw e;
-  }finally{reader.releaseLock()}
-  const ac=new AbortController();
-  const pump=async()=>{
-    try{
-      const first=data.writable.getWriter();
-      try{
-        await first.write(start);
-        for(const chunk of prefix)await first.write(chunk);
-      }finally{first.releaseLock()}
-      await body.pipeTo(data.writable,{preventClose:true,signal:ac.signal});
-      const last=data.writable.getWriter();
-      try{await last.write(end);await last.close()}finally{last.releaseLock()}
-    }catch{
-      await data.writable.abort().catch(()=>{});
-      throw new Stop('Dosya akışı tamamlanmadı. Dosya boyutu ve bağlantıyı kontrol et.');
-    }
-  };
-  const options={method:'POST',headers:{...headers,'Content-Type':'multipart/form-data; boundary='+boundary},body:data.readable};
-  try{
-    const [response]=await Promise.all([requestJSON(target,options,'ClickUp dosya yükleme',90000),pump()]);
-    return response;
-  }catch(e){
-    ac.abort();
-    if(!body.locked)await body.cancel().catch(()=>{});
-    if(!data.readable.locked)await data.readable.cancel().catch(()=>{});
-    throw e;
-  }
-}
-
-async function fileBody(s,m,pic){
-  let f=m.files.find(x=>x.id===pic.id);
-  if(!f?.url_private_download&&!f?.url_private){
-    f=(await stCall(s.st,'files.info',{file:pic.id})).file;
-    check(f?.id===pic.id&&localFile(f)&&Number(f.size)===pic.size&&(!pic.inline||fileMime(f)===pic.mime),'Slack dosyası değişti. Tekrar önizle.');
-  }
-  const url=fileURL(f);
-  let res;
-  try{
-    res=await fetch(url,{headers:{Authorization:'Bearer '+s.st},redirect:'manual',
-      ...(typeof AbortSignal!=='undefined'&&AbortSignal.timeout?{signal:AbortSignal.timeout(90000)}:{})});
-  }catch{throw new Stop('Slack dosyası indirilemedi. Bağlantıyı kontrol et.')}
-  if(res.status===429){const e=new Stop('Slack dosya kotası doldu.');e.wait=Number(res.headers.get('Retry-After'))||60;throw e}
-  check(res.status===200&&res.body,'Slack dosyası indirilemedi. HTTP '+res.status+'. '+canRead);
-  const type=(res.headers.get('content-type')||'').split(';')[0].trim().toLowerCase();
-  const htmlResponse=type==='text/html'||type==='application/xhtml+xml';
-  check(!htmlResponse||type===pic.mime||/\.x?html?$/i.test(pic.name),'Slack dosya yerine giriş sayfası döndürdü. '+canRead);
-  check(Number(res.headers.get('content-length')||0)<=maxBytes,'Dosya 20 MiB sınırını aşıyor.');
-  const sizeHeader=res.headers.get('content-length');
-  check(!sizeHeader||res.headers.get('content-encoding')||Number(sizeHeader)===pic.size,'Dosya boyutu önizleme ile eşleşmedi.');
-  return res.body;
-}
-async function toBlob(body,pic){
-  const reader=body.getReader();
-  const chunks=[];
-  let used=0;
-  while(true){
-    const {done,value}=await reader.read();
-    if(done)break;
-    used+=value.byteLength;
-    if(used>pic.size||used>maxBytes){await reader.cancel();throw new Stop('Dosya boyutu önizleme ile eşleşmedi.')}
-    chunks.push(value);
-  }
-  check(used===pic.size,'Dosya eksik indi. Yeni önizleme ile tekrar dene.');
-  const blob=new Blob(chunks,{type:pic.mime});
-  check(!pic.inline||matchesMime(new Uint8Array(await blob.slice(0,12).arrayBuffer()),pic.mime),'Görselin dosya biçimi doğrulanamadı.');
-  return blob;
-}
-const attachmentID=x=>typeof x==='string'&&/^[A-Za-z0-9_.-]{1,200}$/.test(x);
-async function uploadFile(s,m,pic,dm,db,key){
-  const k=await hash(JSON.stringify(['upload',key,dm.id,pic]));
-  const old=await db.prepare('SELECT state FROM sent WHERE k=?').bind(k).first();
-  if(old?.state.startsWith('file:')&&attachmentID(old.state.slice(5)))return old.state.slice(5);
-  const target='https://api.clickup.com/api/v3/workspaces/'+s.workspace+'/chat_channels/'+dm.id+'/attachments';
-  const headers={Authorization:'Bearer '+s.ct,Accept:'application/json'};
-  if(s.guard)await s.guard();
-  const body=await fileBody(s,m,pic);
-  let res;
-  if(pic.size>8*1024*1024&&typeof FixedLengthStream==='function'){
-    if(s.guard&&s.strictAuthor)await s.guard();
-    res=await streamFile(body,pic,target,headers);
-  }else{
-    const form=new FormData();
-    form.append('attachment',await toBlob(body,pic),pic.name);
-    if(s.guard&&s.strictAuthor)await s.guard();
-    res=await requestJSON(target,{method:'POST',headers,body:form},'ClickUp dosya yükleme',90000);
-  }
-  const root=res.data??res;
-  const obj=root.attachment??root.attachments?.[0]??root[0]??root;
-  const id=obj?.id??obj?.attachment_id;
-  check(attachmentID(id),'ClickUp ek kimliği doğrulanamadı. Mesaj gönderilmedi.');
-  await db.prepare('INSERT OR REPLACE INTO sent(k,state) VALUES(?,?)').bind(k,'file:'+id).run();
-  return id;
-}
-function caption(text){
-  // Keep source text literal in ClickUp Markdown. Do not allow user-provided attachment directives.
-  return text.replace(/[\\`*_{}\[\]()<>#+!|~\-]/g,'\\$&').replace(/^(\s*\d+)\./gm,'$1\\.');
-}
-function mediaPlan(row,state){
-  if(row.skip)return {skip:row.skip};
-  if(state==='done:manualfiles')return {complete:true,skip:'ClickUp’ta gördüğünü onayladın.'};
-  if(state==='done:files'||(state==='done'&&!row.files.length))return {complete:true,skip:'Önceden aktarılmış'};
-  if(state==='sending'||state==='sending:image')return {skip:'Gönderim sonucu belirsiz. Tekrar gönderilmedi. ClickUp’ı kontrol et.'};
-  // v1.3.x receipts covered only the original four image MIME types, not documents in mixed messages.
-  if(state==='done:manual'||state==='done:image'||state?.startsWith('verifyimg:')){
-    const priorFiles=row.files.filter(f=>f.legacy);
-    const rest=row.files.filter(f=>!f.legacy);
-    if(state.startsWith('verifyimg:')){
-      row.files=priorFiles;
-      return {verify:true,deferred:rest.length};
-    }
-    row.files=rest;
-    if(!rest.length)return {complete:true,skip:state==='done:manual'?'ClickUp’ta gördüğünü onayladın.':'Önceden aktarılmış'};
-    return {only:true};
-  }
-  if(state==='pending'||state?.startsWith('verify:')||state?.startsWith('verifyfiles:'))return {verify:true};
-  if(state==='done')return {only:true};
-  check(!state,'Aktarım kaydı tanınamadı. Otomatik gönderim durduruldu.');
-  return {};
-}
-async function revision(s,owner,row,only){
-  return hash(JSON.stringify([s.session,owner,s.recipients,row,!!only]));
-}
-function targetType(s,dm){
-  if(s.source.channel)return isChannel(dm)&&dm.id===s.target&&dm.visibility===(s.source.private?'PRIVATE':'PUBLIC');
-  const types=s.source.self?['DM','SELF_DM']:s.source.group?['GROUP_DM']:['DM'];
-  return types.includes(dm.type)&&(!dm.visibility||dm.visibility==='PRIVATE');
-}
-async function verifyTarget(click,path,s){
-  if(s.source.channel)return channelMembers(s,click);
-  const j=await click(path+'/members?limit=50','katılımcı kontrolü');
-  const actual=array(j,'members').map(m=>String(m?.user_id??m?.user?.id??m?.id??m)).sort();
-  check(!j.next_cursor&&!j.has_more&&!j.pagination?.next_cursor&&!j.data?.next_cursor&&
-    !j.data?.has_more&&!j.data?.pagination?.next_cursor&&JSON.stringify(actual)===JSON.stringify(s.ids),
-    'ClickUp katılımcıları Slack ile eşleşmedi. Mesaj gönderilmedi.');
-}
-// Resolve recipients before preview. Never create a ClickUp conversation here.
-async function resolveTarget(s){
-  if(s.source.self){s.ids=[s.click];s.recipients=[s.email];return}
-  const src=s.source;
-  let uids=Object.keys(src.people).sort();
-  if(src.group){
-    const roster=await groupMembers(s,s.dm);
-    check(roster&&JSON.stringify(uids)===JSON.stringify(roster),'Grup üyeleri değişti veya doğrulanamadı. Listeyi yenile.');
-  }
-  check(uids.includes(s.uid)&&uids.length>=2&&uids.length<=15&&(!src.group?uids.length===2:uids.length>=3),
-    'Sohbet katılımcıları doğrulanamadı.');
-  const teams=await cuCall(s.ct,'v2/team','çalışma alanı üyeleri');
-  const members=teams.teams?.find(t=>String(t.id)===s.workspace)?.members;
-  check(Array.isArray(members),'ClickUp üye listesi alınamadı. Alıcı doğrulanamadı.');
-  const ids=[],recipients=[],accounts={};
-  for(const uid of uids){
-    const u=(await stCall(s.st,'users.info',{user:uid})).user;
-    const email=mail(u?.profile?.email);
-    check(u?.id===uid&&!u.deleted&&!u.is_bot&&!u.is_app_user&&!u.is_stranger&&colleague(email,s)&&
-      (!u.team_id||u.team_id===s.team),'Şirkete ait aktif bir Slack hesabı doğrulanamadı. '+uid);
-    const hits=members.filter(m=>mail(m.user?.email)===email);
-    check(hits.length===1&&/^\d+$/.test(String(hits[0].user.id)),'ClickUp’ta tek bir hesapla eşleşmeyen adres · '+email);
-    const id=String(hits[0].user.id);
-    check(uid!==s.uid||(s.click===id&&email===s.email),'Oturum hesabı değişti. Yeniden bağlan.');
-    ids.push(id);recipients.push(email);accounts[uid]={id,email};
-    const label=cleanName(u.profile?.real_name||u.real_name||u.profile?.display_name||u.name)||uid;
-    src.people[uid]=label;
-  }
-  check(new Set(ids).size===uids.length,'İki farklı üye aynı ClickUp hesabıyla eşleşti.');
-  const labels=uids.map(uid=>src.people[uid]);
-  for(const uid of uids)if(labels.filter(v=>v===src.people[uid]).length>1)src.people[uid]+=' · '+uid;
-  s.ids=ids.sort();s.recipients=recipients.sort();s.accounts=accounts;
-}
-// Self preserves all v1.4 D1 keys. Shared messages have a single key per source and target roster.
-function ownerOf(s){
-  if(s.source.channel)return {center:2,team:s.team,dm:s.dm,workspace:s.workspace};
-  if(s.source.self)return {slack:s.uid,dm:s.dm,click:s.click,workspace:s.workspace,team:s.team};
-  return {shared:1,team:s.team,dm:s.source.group?s.dm:Object.keys(s.source.people).sort(),workspace:s.workspace,participants:s.ids};
-}
-// Match only attachment references returned for this message. Never open signed links.
-function imageRefs(msg,ids){
-  const found=new Set();
-  function exact(value){
-    if(typeof value==='string'&&ids.includes(value))found.add(value);
-  }
-  function link(raw){
-    if(typeof raw!=='string'||!raw||raw.length>16000)return;
-    if(raw.startsWith('#attachment#')){exact(raw.slice(12));return}
-    let url;
-    try{url=new URL(raw.replaceAll('&amp;','&'))}catch{return}
-    if(url.protocol!=='https:'||!(url.hostname==='clickup.com'||url.hostname.endsWith('.clickup.com')))return;
-    for(const part of url.pathname.split('/')){
-      let value;
-      try{value=decodeURIComponent(part)}catch{continue}
-      exact(value);
-      exact(value.replace(/\.[a-z0-9_+-]{1,32}$/i,''));
-    }
-    for(const k of ['id','attachment','attachmentId','attachment_id','file_id','fileId'])exact(url.searchParams.get(k));
-  }
-  function attachment(a){
-    if(Array.isArray(a)){a.forEach(attachment);return}
-    if(typeof a==='string'){exact(a);link(a);return}
-    if(!a||typeof a!=='object')return;
-    for(const k of ['id','attachment_id','attachmentId','file_id','fileId'])exact(a[k]);
-    for(const k of ['url','url_w_query','download_url','src','link','thumbnail_url'])link(a[k]);
-    if(a.attachment)attachment(a.attachment);
-    if(a.file)attachment(a.file);
-  }
-  for(const collection of [msg.attachments,msg.attachment_ids,msg.inline_attachments,msg.files,msg.images]){
-    if(Array.isArray(collection))collection.forEach(attachment);
-    else if(collection&&typeof collection==='object'){
-      attachment(collection);
-      for(const [key,value] of Object.entries(collection)){exact(key);attachment(value)}
-    }
-  }
-  if(typeof msg.content==='string'){
-    for(const match of msg.content.matchAll(/(?:^|[^\\])!?\[[^\]\n]*\]\(<?([^\s)>]+)>?/gm))link(match[1]);
-  }
-  return ids.every(id=>found.has(id));
-}
-const imgState=state=>typeof state==='string'&&/^verify(?:img|files):[a-zA-Z0-9_-]+(?::[a-zA-Z0-9_.-]{1,200}){1,10}$/.test(state);
-const reviewKey=(s,k,state)=>hash(JSON.stringify(['receipt',s.session,k,state]));
-async function reviewImage(s,db,input){
-  check(/^\d{10}\.\d{6}$/.test(input.ts),'Geçersiz kayıt.');
-  const key=await hash(JSON.stringify([ownerOf(s),input.ts]));
-  const saved=await db.prepare('SELECT state FROM sent WHERE k=?').bind(key).first();
-  check(imgState(saved?.state)&&input.review===await reviewKey(s,key,saved.state),'Bekleyen kayıt değişti. Yeniden önizle.');
-  const [_,id,...ids]=saved.state.split(':');
-  const manual=input.action==='confirmImage';
-  if(manual)check(input.confirmed===true,'Önce eki ClickUp’ta kontrol et.');
-  if(manual&&s.source.self){
-    await finishImage(db,key,saved.state,true);
-    return {status:'ClickUp’ta gördüğünü onayladın.'};
-  }
-  const root='v3/workspaces/'+s.workspace+'/chat/';
-  const click=(path,label)=>cuCall(s.ct,path,label);
-  let expected=s.ids;
-  if(!s.source.self){
-    check(!input.parent||stamp(input.parent),'Geçersiz yanıt.');
-    const h=input.parent?await stCall(s.st,'conversations.replies',{channel:s.dm,ts:input.parent,oldest:input.ts,latest:input.ts,inclusive:'true',limit:3}):
-      await stCall(s.st,'conversations.history',{channel:s.dm,latest:input.ts,inclusive:'true',limit:1});
-    const original=h.messages?.find(m=>m.ts===input.ts&&(!input.parent||m.thread_ts===input.parent));
-    const acct=original&&s.accounts?.[original.user];
-    check(acct,'Kaynak mesajın gerçek yazarı doğrulanamadı.');
-    expected=[acct.id];
-  }
-  const msg=await readImageMessage(click,root,id,expected,!s.source.self);
-  const channel=msg.channel_id??msg.channel?.id;
-  if(!channel||!/^[a-zA-Z0-9_-]+$/.test(channel))
-    return pendingImage(s,key,saved.state);
-  const path=root+'channels/'+channel;
-  const info=await click(path,'sohbet doğrulama');
-  const dm=info.data??info;
-  check(dm.id===channel&&targetType(s,dm),'Hedef sohbet doğrulanamadı.');
-  await verifyTarget(click,path,s);
-  if(manual){await finishImage(db,key,saved.state,true);return {status:'ClickUp’ta gördüğünü onayladın.'}}
-  const identity=s.source.self?s:{...s,click:expected[0],strictAuthor:true};
-  return verifyImages(identity,db,click,root,channel,key,id,ids,true,msg,saved.state);
-}
-const messageAuthor=msg=>msg.user_id??msg.creator_id??msg.user?.id??msg.creator?.id??msg.author?.id??msg.author_id;
-async function readImageMessage(click,root,id,user,strict=false){
-  const reply=await click(root+'messages/'+id+'?content_format=text%2Fmd','ek doğrulama');
-  const msg=reply.data??reply;
-  const author=messageAuthor(msg);
-  check(String(msg.id)===String(id)&&(!strict&&author==null||user.includes(String(author))),'ClickUp mesajı bu hesapla eşleşmiyor.');
-  return msg;
-}
-async function finishImage(db,key,state,manual=false){
-  const target=state.startsWith('verifyimg:')?(manual?'done:manual':'done:image'):(manual?'done:manualfiles':'done:files');
-  const result=await db.prepare('UPDATE sent SET state=? WHERE k=? AND state=?').bind(target,key,state).run();
-  if(result.meta.changes!==1){
-    const latest=await db.prepare('SELECT state FROM sent WHERE k=?').bind(key).first();
-    check(['done:image','done:manual','done:files','done:manualfiles'].includes(latest?.state),'Kayıt değişti. Önizlemeyi yenile.');
-  }
-}
-async function pendingImage(s,key,state){
-  return {pending:true,review:await reviewKey(s,key,state),status:'Mesaj oluşturuldu. Ekleri ClickUp’ta kontrol et. Yeniden gönderilmeyecek.'};
-}
-async function verifyImages(s,db,click,root,channel,key,id,ids,resume,first,receipt){
-  const state=receipt||['verifyfiles',id,...ids].join(':');
-  for(let n=0;n<2;n++){
-    if(n)await new Promise(r=>setTimeout(r,750));
-    const msg=(!n&&first)||await readImageMessage(click,root,id,(s.source.channel||s.strictAuthor)?[s.click]:s.ids,!!(s.source.channel||s.strictAuthor));
-    const target=msg.channel_id??msg.channel?.id;
-    check(!target||target===channel,'Ekin hedefi doğrulanamadı. ClickUp’ı kontrol et.');
-    if(imageRefs(msg,ids)){
-      await finishImage(db,key,state);
-      return {status:resume?'Önceden gönderilen ek doğrulandı':ids.length+' ek gönderildi ve doğrulandı'};
-    }
-  }
-  return pendingImage(s,key,state);
-}
-
-async function attachmentMessage(s,db,dm,m,row,path,root,click,key,prior,only){
-  let id,ids=[];
-  const resume=imgState(prior);
-  if(resume){
-    const parts=prior.split(':');
-    id=parts[1];ids=parts.slice(2);
-    check(/^[a-zA-Z0-9_-]+$/.test(id)&&ids.length&&ids.every(attachmentID),'Dosya gönderim kaydı okunamadı.');
-  }else{
-    check(s.canFiles,canRead);
-    const text=only?'':caption(row.text);
-    check(text.length+row.files.length*250<40000,'Bu dosya açıklaması ClickUp için çok uzun.');
-    const lock=only?
-      await db.prepare("UPDATE sent SET state='sending:image' WHERE k=? AND state=?").bind(key,prior).run():
-      await db.prepare("INSERT OR IGNORE INTO sent(k,state) VALUES(?, 'sending:image')").bind(key).run();
-    if(lock.meta.changes!==1)return {status:'Ek için başka bir işlem var. Yeniden önizle.',locked:true};
-    let attempted=false;
-    try{
-      for(const pic of row.files)ids.push(await uploadFile(s,m,pic,dm,db,key));
-      const content=[text,...ids.map((a,i)=>(row.files[i].inline?'![Görsel ':'[Dosya ')+(i+1)+'](#attachment#'+a+')')].filter(Boolean).join('\n\n');
-      if(s.guard)await s.guard();
-      attempted=true;
-      const p=await click(path+'/messages','dosya gönderimi',{type:'message',content_format:'text/md',content});
-      id=(p.data??p).id;
-      check(id&&/^[A-Za-z0-9_-]+$/.test(id),'ClickUp gönderim sonucu belirsiz. DM’i kontrol et.');
-    }catch(e){
-      if(!attempted||e.wait||e.rejected){
-        if(only)await db.prepare("UPDATE sent SET state=? WHERE k=? AND state='sending:image'").bind(prior,key).run();
-        else await db.prepare("DELETE FROM sent WHERE k=? AND state='sending:image'").bind(key).run();
-      }
-      throw e;
-    }
-    const saved=await db.prepare("UPDATE sent SET state=? WHERE k=? AND state='sending:image'").bind(['verifyfiles',id,...ids].join(':'),key).run();
-    check(saved.meta.changes===1,'ClickUp mesaj kimliği kaydedilemedi. DM’i kontrol et.');
-  }
-  return verifyImages(s,db,click,root,dm.id,key,id,ids,resume,undefined,resume?prior:null);
-}
-
-function item(m,owner,source) {
-  const {files,missing,reason}=attachments(m);
-  const ts = m.ts;
-  check(/^\d{10}\.\d{6}$/.test(ts), 'Slack tarihi doğrulanamadı.');
-  const date = fmt.format(new Date(Number(ts)*1000));
-  let text = (m.text || '').replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&amp;/g,'&').trim();
-  let skip = '';
-  if(!/^[UW][A-Z0-9]+$/.test(m.user)||!Object.hasOwn(source.people,m.user)||m.bot_id||(m.subtype&&!['file_share','me_message','thread_broadcast'].includes(m.subtype))) skip='Otomatik veya desteklenmeyen mesaj';
-  else if(files.length>fileLimit) skip='Tek mesajda en fazla 10 ek destekleniyor.';
-  else if(!text&&!files.length) skip=reason||'Metin yok';
-  else if(text.length > 39800) skip='Uzunluk sınırını aşıyor';
-  else if(/(?:^|[^0-9])(?:[0-9][ -]?){12,18}[0-9](?![0-9])/.test(text)) skip='Olası kart numarası';
-  else if(/(?:SG\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{16,}|xox[baprs]-|pk_\d+_|-----BEGIN .*PRIVATE KEY-----)/i.test(text)) skip='Olası erişim anahtarı';
-  const author=source.people[m.user]||m.user;
-  const parent=stamp(m.thread_ts)&&m.thread_ts!==ts?m.thread_ts:'';
-  const thread=parent?' · Yanıt → '+fmt.format(new Date(Number(parent)*1000)):'';
-  const header=source.self?'':'Slack · '+author+' · '+date+' TSİ'+thread;
-  const body=text;
-  if(!skip&&header)text=[header,body].filter(Boolean).join('\n');
-  if(text.length>39800)skip='Uzunluk sınırını aşıyor';
-  return {ts,date,author,parent,thread,body:skip?'':body,skip,files:skip?[]:files,missing,reason:skip?'':reason,text:skip?'':text};
-
-}
-const cookieName='__Host-sixdm';
-const WEEK=7*24*60*60;
-const SESSION_SECONDS=WEEK;
-const DM_SECONDS=WEEK;
-const CHANNEL_SECONDS=WEEK;
-// Older tabs and OAuth redirects cannot opt someone into longer storage.
-const consentVersion='7d-v1';
-function checkConsent(input){
- check(input.approved===true&&input.consentVersion===consentVersion,'İzin koşulları güncellendi. Sayfayı yenileyip 7 günlük izni tekrar onayla.');
+function check(ok,why){if(!ok)throw new Stop(why)}
+async function hash(s){
+  const buf=await crypto.subtle.digest('SHA-256',enc.encode(s));
+  return [...new Uint8Array(buf)].map(x=>x.toString(16).padStart(2,'0')).join('');
 }
 const now=()=>Math.floor(Date.now()/1000);
 const rand=()=>crypto.randomUUID().replaceAll('-','');
+const sleep=ms=>new Promise(done=>setTimeout(done,ms));
 const mail=s=>String(s||'').toLowerCase().trim();
-// Company-wide access; no per-person pilot list. Workspace and OAuth identity
-// validation remain mandatory. Administrative privileges are separate.
+const stamp=t=>typeof t==='string'&&/^\d{10}\.\d{6}$/.test(t);
+const slackUID=id=>typeof id==='string'&&/^[UW][A-Z0-9]+$/.test(id);
+const recordID=id=>typeof id==='string'&&/^[a-f0-9]{32}$/.test(id);
+const clickID=x=>typeof x==='string'&&/^[a-zA-Z0-9_-]{1,128}$/.test(x);
+const cleanName=n=>String(n||'').replace(/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g,' ').trim().slice(0,80);
+const htmlSafe=value=>String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const byLabel=(a,b)=>a.label.localeCompare(b.label,'tr');
+const dates=new Intl.DateTimeFormat('tr-TR',{timeZone:'Europe/Istanbul',day:'2-digit',month:'2-digit',
+  year:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
+const slackDate=ts=>dates.format(new Date(Number(ts)*1000));
+const clock=seconds=>dates.format(new Date(seconds*1000)).slice(-8,-3);
+const WEEK=7*24*60*60;
+const scopeOf=s=>s.team+'-'+s.workspace;
+
+// AES-GCM with bound context: a record copied to another row or user cannot be opened.
+async function aesKey(secret){
+  const bytes=await crypto.subtle.digest('SHA-256',enc.encode(secret));
+  return crypto.subtle.importKey('raw',bytes,'AES-GCM',false,['encrypt','decrypt']);
+}
+async function lockValue(secret,context,value){
+  const iv=crypto.getRandomValues(new Uint8Array(12));
+  const out=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:enc.encode(context)},await aesKey(secret),enc.encode(JSON.stringify(value)));
+  return btoa(String.fromCharCode(...iv,...new Uint8Array(out)));
+}
+async function openValue(secret,context,text){
+  const raw=Uint8Array.from(atob(text),c=>c.charCodeAt(0));
+  const out=await crypto.subtle.decrypt({name:'AES-GCM',iv:raw.slice(0,12),additionalData:enc.encode(context)},await aesKey(secret),raw.slice(12));
+  return JSON.parse(new TextDecoder().decode(out));
+}
+
+// ── http ──────────────────────────────────────────────────────────────────
+// Every call to Slack and ClickUp goes through here, so failures are classified once:
+//   wait      seconds until the provider accepts calls again (HTTP 429)
+//   rejected  the provider refused the request, nothing was created (4xx)
+//   transient the outcome is unknown or temporary (timeout, network, 5xx, unreadable answer)
+
+const meter={http:0};
+const quotas=new Map();
+const tidy=x=>String(x??'').replace(/[^\p{L}\p{N} .,:;_/()'-]/gu,' ').replace(/\s+/g,' ').trim().slice(0,140);
+function resetIn(res){
+  const after=Number(res.headers.get('Retry-After'));
+  if(after>0)return after;
+  let at=Number(res.headers.get('X-RateLimit-Reset'));
+  if(at>1e12)at/=1000;
+  return at>now()?at-now():0;
+}
+function noteQuota(authorization,res){
+  const left=res.headers.get('X-RateLimit-Remaining'),seconds=resetIn(res);
+  if(left===null||!authorization||!seconds)return;
+  if(quotas.size>400)quotas.clear();
+  quotas.set(authorization,{left:Number(left),until:now()+Math.ceil(seconds)});
+}
+// Seconds until this token has room again. Zero when unknown or free.
+function quotaWait(token){
+  const q=quotas.get('Bearer '+token);
+  return q&&q.left<1&&q.until>now()?q.until-now():0;
+}
+async function timed(url,options,ms){
+  meter.http++;
+  return fetch(url,{...options,redirect:'manual',signal:AbortSignal.timeout(ms)});
+}
+// Cloudflare allows six open connections per invocation. An answer nobody reads would keep one of them.
+const discard=res=>{res.body?.cancel().catch(()=>{})};
+const rejections=new Set([400,401,403,404,405,409,410,413,415,422]);
+
+// Never follow a redirect with OAuth credentials. Only locally written messages reach the
+// browser; the provider's own wording is kept in "detail" for the owner's event log.
+async function requestJSON(url,options,label,ms=18000){
+  let res;
+  try{res=await timed(url,options,ms)}
+  catch(e){
+    const late=e?.name==='TimeoutError'||e?.name==='AbortError';
+    throw Object.assign(new Stop(label+(late?' • Zaman aşımı.':' • API bağlantısı kurulamadı.')),{transient:true,detail:late?'timeout':'network'});
+  }
+  noteQuota(options.headers?.Authorization,res);
+  if(res.ok){
+    let j;
+    try{j=await res.json()}catch{throw Object.assign(new Stop(label+' • API yanıtı okunamadı.'),{transient:true,status:res.status,detail:'invalid json'})}
+    if(!j||typeof j!=='object')throw Object.assign(new Stop(label+' • Boş yanıt.'),{transient:true,status:res.status,detail:'empty'});
+    return j;
+  }
+  if(res.status===429){
+    discard(res);
+    throw Object.assign(new Stop(label+' • Kota doldu. Kısa süre sonra devam edilecek.'),{wait:Math.min(3600,Math.max(1,Math.ceil(resetIn(res)||62))),status:429});
+  }
+  let detail='';
+  try{
+    const text=(await res.text()).slice(0,2000);
+    let j={};try{j=JSON.parse(text)}catch{}
+    detail=tidy([j.ECODE,j.err||j.message||j.error].filter(x=>typeof x==='string').join(' '));
+  }catch{}
+  const e=new Stop(label+' • HTTP '+res.status+(res.status===413?'. ClickUp dosyayı boyutu nedeniyle reddetti.':res.status===401?'. Hesabı yeniden bağla.':'.'));
+  e.status=res.status;e.detail=detail;
+  if(rejections.has(res.status)||res.status>=300&&res.status<400)e.rejected=true;else e.transient=true;
+  throw e;
+}
+
+// Cloudflare stopped the invocation at its request or query limit. Regular on the Free plan.
+const platformLimit=e=>/subrequests|too many api requests/i.test(String(e?.message));
+
+const deadLogin=new Set(['invalid_auth','not_authed','token_revoked','token_expired','account_inactive','missing_scope','org_login_required','no_permission']);
+const slackHiccup=new Set(['internal_error','fatal_error','service_unavailable','request_timeout','ratelimited']);
+async function call(url,token,label,body){
+  const j=await requestJSON(url,{method:body?'POST':'GET',
+    headers:{Authorization:'Bearer '+token,Accept:'application/json',...(body?{'Content-Type':'application/json'}:{})},
+    ...(body?{body:JSON.stringify(body)}:{})},label);
+  if(j.ok===false){
+    const code=tidy(j.error);
+    const e=new Stop(label+' • '+(deadLogin.has(code)||['channel_not_found','not_in_channel','thread_not_found'].includes(code)?code:'erişim sağlanamadı'));
+    e.code=code;e.detail=code;
+    if(slackHiccup.has(code))e.transient=true;else e.rejected=true;
+    throw e;
+  }
+  return j;
+}
+const stCall=(token,op,params={})=>call('https://slack.com/api/'+op+'?'+new URLSearchParams(params),token,'Slack '+op);
+const cuCall=(token,path,label,body)=>call('https://api.clickup.com/api/'+path,token,'ClickUp '+label,body);
+
+function rowsOf(j,key){
+  const rows=[j?.data,j?.[key],j?.data?.[key],j].find(Array.isArray);
+  check(rows,'ClickUp • '+key+' yanıtı doğrulanamadı.');
+  return rows;
+}
+async function slackPages(token,op,params,key,limit=200){
+  const out=[];let cursor='';
+  for(let n=0;n<40;n++){
+    const j=await stCall(token,op,{...params,limit,...(cursor?{cursor}:{})});
+    check(Array.isArray(j[key]),'Slack listesi eksik.');
+    out.push(...j[key]);
+    const next=j.response_metadata?.next_cursor;
+    if(!next)return out;
+    check(next!==cursor,'Slack listesi ilerlemedi.');cursor=next;
+  }
+  throw new Stop('Slack sayfa sınırı aşıldı. Eksik liste kullanılmadı.');
+}
+const nextCursor=j=>j.next_cursor||j.pagination?.next_cursor||j.data?.next_cursor||j.data?.pagination?.next_cursor||'';
+async function clickPages(token,path,key,params=''){
+  const rows=[];let cursor='';
+  for(let n=0;n<40;n++){
+    const j=await cuCall(token,path+'?limit=50'+params+(cursor?'&cursor='+encodeURIComponent(cursor):''),'listesi');
+    rows.push(...rowsOf(j,key));
+    const next=nextCursor(j);
+    if(!next){
+      check(!j.has_more&&!j.data?.has_more&&!j.pagination?.has_more&&!j.data?.pagination?.has_more,'ClickUp listesi eksik.');
+      return rows;
+    }
+    check(next!==cursor,'ClickUp listesi ilerlemedi.');cursor=next;
+  }
+  throw new Stop('ClickUp sayfa sınırı aşıldı. Eksik liste kullanılmadı.');
+}
+
+// ── config ────────────────────────────────────────────────────────────────
+// Installation settings, branding and roles.
+
 // Appearance is independent of the list of identities allowed into the workspace.
 const defaults={"name": "Migration Center", "domain": "", "team": "", "workspace": "", "admins": "", "logo": "", "color": "#5941ce"};
+const version='3.0.0';
 const companyDomain=env=>mail(env.ALLOWED_EMAIL_DOMAIN??defaults.domain);
 const matchesDomain=(email,domain)=>/^[^@\s]+@[^@\s]+$/.test(mail(email))&&mail(email).split('@')[1]===domain;
 const allowed=(env,email)=>matchesDomain(email,companyDomain(env));
 const colleague=(email,s)=>matchesDomain(email,mail(s.email).split('@')[1]);
 const spaces=env=>({team:env.SLACK_TEAM_ID??defaults.team,workspace:env.CLICKUP_WORKSPACE_ID??defaults.workspace});
-const htmlSafe=value=>String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-function branding(env){
- const name=cleanName(env.COMPANY_NAME||defaults.name).trim()||'Migration Center';
- const raw=String(env.COMPANY_LOGO_URL??(name===defaults.name?defaults.logo:'')).trim();
- const color=String(env.BRAND_COLOR||defaults.color).trim();
- let logo='',origin='';
- if(/^data:image\/(?:png|webp|jpeg);base64,[A-Za-z0-9+/]+=*$/.test(raw)&&raw.length<200000)logo=raw;
- else if(/^https:\/\//i.test(raw)&&raw.length<=2048){
-   try{
-    const u=new URL(raw);
-    if(!u.username&&!u.password&&/^https:\/\/[a-z0-9.-]+(?::[0-9]+)?$/i.test(u.origin)){
-      logo=u.href;origin=u.origin;
-    }
-   }catch{}
- }
- // Use a contrast-aware label on the primary action.
- const accent=/^#[a-f0-9]{6}$/i.test(color)?color:'#5941ce';
- const l=accent.slice(1).match(/../g).map(v=>Number.parseInt(v,16)/255).map(v=>v<0.04045?v/12.92:((v+.055)/1.055)**2.4);
- return {name:htmlSafe(name),domain:htmlSafe(companyDomain(env)),logo:htmlSafe(logo),origin,accent,ink:l[0]*.2126+l[1]*.7152+l[2]*.0722>.179?'#11142b':'#fff'};
+const vaultReady=env=>env.MIGRATION_KEY?.length>=32&&env.MIGRATION_KEY!==env.SESSION_SECRET;
+
+const admins=env=>[...new Set((env.MIGRATION_ADMINS??defaults.admins).split(',').map(mail).filter(Boolean))];
+const admin=(s,env)=>!!s.email&&admins(env).includes(s.email);
+// Views that cut across people (event log, directory, undelivered messages) belong to one person.
+// Several administrators without MIGRATION_OWNER means nobody sees them.
+function ownerEmail(env){
+  const list=admins(env),chosen=mail(env.MIGRATION_OWNER);
+  if(chosen)return list.includes(chosen)?chosen:'';
+  return list.length===1?list[0]:'';
 }
-const stCall=(token,op,params={})=>call('https://slack.com/api/'+op+'?'+new URLSearchParams(params),'Bearer '+token,'Slack '+op);
-const cuCall=(token,path,label,body)=>call('https://api.clickup.com/api/'+path,'Bearer '+token,'ClickUp '+label,body);
-const cfg=env=>{
+const owner=(s,env)=>!!s.email&&ownerEmail(env)===s.email;
+
+function cfg(env){
   check(['SLACK_CLIENT_ID','SLACK_CLIENT_SECRET','CLICKUP_CLIENT_ID','CLICKUP_CLIENT_SECRET','APP_ORIGIN'].every(k=>env[k]?.trim())
-    && env.SESSION_SECRET?.length>=32 && env.DB?.prepare,'Worker ayarları eksik. Değişkenleri ve DB bağlantısını kontrol et.');
+    &&env.SESSION_SECRET?.length>=32&&env.DB?.prepare,'Worker ayarları eksik. Değişkenleri ve DB bağlantısını kontrol et.');
   check(/^(?=.{3,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(companyDomain(env)),'ALLOWED_EMAIL_DOMAIN için tek bir şirket alan adı gerekli.');
   check(/^T[A-Z0-9]+$/.test(spaces(env).team)&&/^\d+$/.test(spaces(env).workspace),'Çalışma alanı kimliği hatalı.');
-};
-async function keyFor(env) {
-  const bytes=await crypto.subtle.digest('SHA-256',enc.encode(env.SESSION_SECRET));
-  return crypto.subtle.importKey('raw',bytes,'AES-GCM',false,['encrypt','decrypt']);
 }
-async function seal(env,s) {
-  const iv=crypto.getRandomValues(new Uint8Array(12));
-  const value=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:enc.encode(env.APP_ORIGIN)},await keyFor(env),enc.encode(JSON.stringify(s)));
-  const b=btoa(String.fromCharCode(...iv,...new Uint8Array(value)));
+function branding(env){
+  const name=cleanName(env.COMPANY_NAME||defaults.name).trim()||'Migration Center';
+  const raw=String(env.COMPANY_LOGO_URL??(name===defaults.name?defaults.logo:'')).trim();
+  const color=String(env.BRAND_COLOR||defaults.color).trim();
+  let logo='',origin='';
+  if(/^data:image\/(?:png|webp|jpeg);base64,[A-Za-z0-9+/]+=*$/.test(raw)&&raw.length<200000)logo=raw;
+  else if(/^https:\/\//i.test(raw)&&raw.length<=2048){
+    try{
+      const u=new URL(raw);
+      if(!u.username&&!u.password&&/^https:\/\/[a-z0-9.-]+(?::[0-9]+)?$/i.test(u.origin)){logo=u.href;origin=u.origin}
+    }catch{}
+  }
+  const accent=/^#[a-f0-9]{6}$/i.test(color)?color:'#5941ce';
+  return {name:htmlSafe(name),domain:htmlSafe(companyDomain(env)),logo:htmlSafe(logo),origin,accent,ink:labelOn(accent)};
+}
+// Dark or white label, whichever is readable on the chosen colour.
+function labelOn(color){
+  const l=color.slice(1).match(/../g).map(v=>Number.parseInt(v,16)/255).map(v=>v<0.04045?v/12.92:((v+.055)/1.055)**2.4);
+  return l[0]*.2126+l[1]*.7152+l[2]*.0722>.179?'#11142b':'#fff';
+}
+// New installs list group metadata. Only explicit full mode requests group history.
+function groupMode(env){
+  const flag=String(env.ENABLE_GROUP_DMS??'').trim().toLowerCase();
+  return flag==='true'?'full':flag===''||flag==='list'?'list':'off';
+}
+function groupAccess(s,env){
+  if(groupMode(env)==='off')return {read:false,history:false,note:'Grup DM’leri Worker ayarında kapalı. Taşımak için ENABLE_GROUP_DMS=true kullan.'};
+  if(!s.groupRead&&!s.groups)return {read:false,history:false,note:'Grup DM’leri için Slack’te mpim:read iznini ekle. Çıkış yapıp hesaplarını yeniden bağla.'};
+  if(groupMode(env)==='list')return {read:true,history:false,note:'Grup DM’leri yalnızca listelenir. Taşımak için ENABLE_GROUP_DMS=true ve mpim:history izniyle yeniden bağlan.'};
+  if(!s.groups)return {read:true,history:false,note:'Grup DM’lerini taşımak için Slack’te mpim:history iznini ekleyip yeniden bağlan.'};
+  return {read:true,history:true,note:''};
+}
+
+// ── store ─────────────────────────────────────────────────────────────────
+// D1 schema, event log and small settings. Message text, file bytes and tokens never enter these tables.
+
+const schema='3';
+const tables=[
+  // Receipts shared with every earlier release. Keep the key format: it is what prevents duplicates.
+  'CREATE TABLE IF NOT EXISTS sent(k TEXT PRIMARY KEY,state TEXT NOT NULL)',
+  'CREATE TABLE IF NOT EXISTS mc_login(space TEXT,actor TEXT,login TEXT,expires INTEGER,PRIMARY KEY(space,actor,login))',
+  'CREATE TABLE IF NOT EXISTS mc_slack_tokens(ref TEXT PRIMARY KEY,space TEXT NOT NULL,actor TEXT NOT NULL,secret TEXT NOT NULL,ver INTEGER NOT NULL DEFAULT 1,lease TEXT,until INTEGER NOT NULL DEFAULT 0)',
+  'CREATE TABLE IF NOT EXISTS mc_slack_links(job TEXT PRIMARY KEY,ref TEXT NOT NULL)',
+  'CREATE INDEX IF NOT EXISTS mc_slack_by_ref ON mc_slack_links(ref)',
+  'CREATE TABLE IF NOT EXISTS mc_index(space TEXT,actor TEXT,email TEXT,items TEXT,seen INTEGER,PRIMARY KEY(space,actor))',
+  'CREATE TABLE IF NOT EXISTS mc_dm_grants(space TEXT NOT NULL,actor TEXT NOT NULL,login TEXT NOT NULL,expires INTEGER NOT NULL,secret TEXT NOT NULL,PRIMARY KEY(space,actor))',
+  // One row per permission. The remaining columns served the 2.x engine and stay for rollbacks.
+  'CREATE TABLE IF NOT EXISTS mc_jobs(id TEXT PRIMARY KEY,space TEXT NOT NULL,actor TEXT NOT NULL,source TEXT NOT NULL,label TEXT NOT NULL,priv INTEGER NOT NULL,secret TEXT,expiry INTEGER,cutoff TEXT,target TEXT,roster TEXT,stage TEXT,marker TEXT,flag TEXT,lease TEXT,until INTEGER,updated INTEGER)',
+  'CREATE INDEX IF NOT EXISTS mc_space ON mc_jobs(space,actor)',
+  'CREATE INDEX IF NOT EXISTS mc_grants ON mc_jobs(space,source,actor,expiry)',
+  // One row per conversation being moved.
+  "CREATE TABLE IF NOT EXISTS mc_moves(id TEXT PRIMARY KEY,space TEXT NOT NULL,kind TEXT NOT NULL,source TEXT NOT NULL,actor TEXT NOT NULL DEFAULT '',label TEXT NOT NULL,priv INTEGER NOT NULL DEFAULT 1,target TEXT,target_name TEXT,roster TEXT,stage TEXT NOT NULL DEFAULT 'scan',marker TEXT NOT NULL DEFAULT '',goal TEXT NOT NULL DEFAULT 'scan',run INTEGER NOT NULL DEFAULT 1,opts TEXT NOT NULL DEFAULT '{}',code TEXT NOT NULL DEFAULT '',flag TEXT NOT NULL DEFAULT '',stats TEXT NOT NULL DEFAULT '{}',fails INTEGER NOT NULL DEFAULT 0,next INTEGER NOT NULL DEFAULT 0,lease TEXT,until INTEGER NOT NULL DEFAULT 0,started_by TEXT,created INTEGER,started INTEGER,updated INTEGER,finished INTEGER,UNIQUE(space,kind,source,actor))",
+  'CREATE INDEX IF NOT EXISTS mc_moves_run ON mc_moves(run,next)',
+  "CREATE TABLE IF NOT EXISTS mc_items(move TEXT NOT NULL,ts TEXT NOT NULL,root TEXT NOT NULL,actor TEXT NOT NULL,state TEXT NOT NULL,note TEXT NOT NULL DEFAULT '',tries INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(move,ts))",
+  'CREATE INDEX IF NOT EXISTS mc_items_next ON mc_items(move,state,root,ts)',
+  'CREATE INDEX IF NOT EXISTS mc_items_actor ON mc_items(move,actor,state,ts)',
+  "CREATE TABLE IF NOT EXISTS mc_replies(move TEXT NOT NULL,ts TEXT NOT NULL,latest TEXT NOT NULL DEFAULT '',marker TEXT NOT NULL DEFAULT '',open INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(move,ts))",
+  "CREATE TABLE IF NOT EXISTS mc_authors(move TEXT NOT NULL,actor TEXT NOT NULL,label TEXT NOT NULL,email TEXT NOT NULL DEFAULT '',why TEXT NOT NULL DEFAULT '',pending INTEGER NOT NULL DEFAULT 0,last TEXT NOT NULL DEFAULT '',checked TEXT NOT NULL DEFAULT '',PRIMARY KEY(move,actor))",
+  'CREATE INDEX IF NOT EXISTS mc_authors_actor ON mc_authors(actor,pending)',
+  // ClickUp message id and attempt time for each receipt: threads and interrupted requests need them.
+  "CREATE TABLE IF NOT EXISTS mc_posts(k TEXT PRIMARY KEY,msg TEXT NOT NULL DEFAULT '',at INTEGER NOT NULL DEFAULT 0,prior TEXT NOT NULL DEFAULT '',miss TEXT NOT NULL DEFAULT '')",
+  "CREATE TABLE IF NOT EXISTS mc_events(id INTEGER PRIMARY KEY,space TEXT NOT NULL,at INTEGER NOT NULL,level TEXT NOT NULL,actor TEXT NOT NULL DEFAULT '',move TEXT NOT NULL DEFAULT '',code TEXT NOT NULL DEFAULT '',text TEXT NOT NULL)",
+  'CREATE INDEX IF NOT EXISTS mc_events_space ON mc_events(space,id)',
+  // Messages delivered per hour, for the chart. Counts only.
+  'CREATE TABLE IF NOT EXISTS mc_hours(space TEXT NOT NULL,hour INTEGER NOT NULL,sent INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(space,hour))'
+];
+const ready=new WeakSet();
+async function init(db){
+  const raw=db.raw??db;
+  if(ready.has(raw))return;
+  let current;
+  try{current=(await db.prepare("SELECT v FROM mc_meta WHERE k='schema'").first())?.v}catch{}
+  if(current!==schema){
+    await db.batch(['CREATE TABLE IF NOT EXISTS mc_meta(k TEXT PRIMARY KEY,v TEXT NOT NULL)',...tables].map(sql=>db.prepare(sql)));
+    // Permissions given before 3.0 keep their original, narrower terms.
+    await db.prepare('ALTER TABLE mc_jobs ADD COLUMN terms INTEGER NOT NULL DEFAULT 1').run().catch(e=>{if(!/duplicate column/i.test(String(e?.message)))throw e});
+    await db.batch([
+      db.prepare(`INSERT OR IGNORE INTO mc_moves(id,space,kind,source,label,priv,created,updated)
+        SELECT lower(hex(randomblob(16))),space,'channel',source,label,priv,?,? FROM mc_jobs WHERE secret IS NOT NULL AND expiry>? GROUP BY space,source`).bind(now(),now(),now()),
+      db.prepare("INSERT OR REPLACE INTO mc_meta(k,v) VALUES('schema',?)").bind(schema),
+      // A 2.6 DM permission ended with its login. Those logins cannot sign out any more, so close them here.
+      db.prepare("DELETE FROM mc_dm_grants WHERE login NOT LIKE 'dm-%'"),
+      // Scratch tables of the 2.x engine hold author names and addresses. An older release rebuilds them with a scan.
+      ...['mc_queue','mc_author_rows','mc_author_scan','mc_author_checks','mc_create'].map(name=>db.prepare('DROP TABLE IF EXISTS '+name))
+    ]);
+  }
+  ready.add(raw);
+}
+const setMeta=(db,k,v)=>db.prepare('INSERT OR REPLACE INTO mc_meta(k,v) VALUES(?,?)').bind(k,String(v)).run();
+async function getMeta(db,k){return (await db.prepare('SELECT v FROM mc_meta WHERE k=?').bind(k).first())?.v}
+
+// Levels: audit (who allowed or changed what), info, warn, error. Rows are written in one statement.
+async function record(db,space,rows){
+  if(!rows.length)return;
+  const list=rows.map(r=>({at:r.at||now(),level:r.level,actor:r.actor||'',move:r.move||'',code:r.code||'',text:String(r.text).slice(0,400)}));
+  await db.prepare(`INSERT INTO mc_events(space,at,level,actor,move,code,text)
+    SELECT ?,json_extract(value,'$.at'),json_extract(value,'$.level'),json_extract(value,'$.actor'),json_extract(value,'$.move'),json_extract(value,'$.code'),json_extract(value,'$.text') FROM json_each(?)`)
+    .bind(space,JSON.stringify(list)).run();
+  // Workers Logs get the technical part only: no names, channels or addresses.
+  for(const r of list)if(r.level==='warn'||r.level==='error')console.warn(JSON.stringify({at:r.at,level:r.level,move:r.move,code:r.code}));
+}
+const audit=(db,space,actor,text,move='')=>record(db,space,[{level:'audit',actor,move,text}]);
+
+const DAY=86400;
+async function purge(db){
+  const t=now();
+  await db.batch([
+    db.prepare('DELETE FROM mc_index WHERE seen<=?').bind(t-WEEK),
+    db.prepare('DELETE FROM mc_login WHERE expires<=?').bind(t),
+    db.prepare('DELETE FROM mc_dm_grants WHERE expires<=?').bind(t),
+    db.prepare("UPDATE mc_jobs SET secret=NULL,updated=?,stage='closed',flag='Süre doldu' WHERE secret IS NOT NULL AND expiry<=?").bind(t,t),
+    db.prepare('DELETE FROM mc_jobs WHERE secret IS NULL AND updated<?').bind(t-30*DAY),
+    // Progress details go after a quiet month. Receipts stay, so nothing is ever sent twice.
+    ...['mc_items','mc_replies','mc_authors'].map(name=>db.prepare('DELETE FROM '+name+' WHERE move IN (SELECT id FROM mc_moves WHERE updated<?)').bind(t-30*DAY)),
+    db.prepare("DELETE FROM mc_events WHERE level!='audit' AND at<?").bind(t-60*DAY),
+    db.prepare('DELETE FROM mc_hours WHERE hour<?').bind(Math.floor(t/3600)-60*24),
+    db.prepare("DELETE FROM mc_meta WHERE k LIKE 'member-%' AND CAST(v AS INTEGER)<?").bind(t-DAY),
+    db.prepare('DELETE FROM mc_slack_links WHERE NOT EXISTS (SELECT 1 FROM mc_jobs j WHERE j.id=mc_slack_links.job AND j.secret IS NOT NULL AND j.expiry>?)').bind(t),
+    db.prepare(`DELETE FROM mc_slack_tokens WHERE NOT EXISTS
+      (SELECT 1 FROM mc_login l WHERE l.login=mc_slack_tokens.ref AND l.actor=mc_slack_tokens.actor AND l.space=mc_slack_tokens.space AND l.expires>?)
+      AND NOT EXISTS (SELECT 1 FROM mc_slack_links r JOIN mc_jobs j ON j.id=r.job WHERE r.ref=mc_slack_tokens.ref
+      AND j.actor=mc_slack_tokens.actor AND j.space=mc_slack_tokens.space AND j.secret IS NOT NULL AND j.expiry>?)`).bind(t,t)
+  ]);
+}
+// D1 allows 1,000 queries per invocation. A batch counts once.
+function metered(db){
+  const m={raw:db.raw??db,used:0};
+  const wrap=st=>({st,bind:(...a)=>wrap(st.bind(...a)),run:()=>{m.used++;return st.run()},first:(...a)=>{m.used++;return st.first(...a)},all:()=>{m.used++;return st.all()}});
+  m.prepare=sql=>wrap(m.raw.prepare(sql));
+  m.batch=list=>{m.used++;return m.raw.batch(list.map(x=>x.st))};
+  return m;
+}
+
+// ── session ───────────────────────────────────────────────────────────────
+// Sign-in with Slack and ClickUp, the encrypted session cookie and Slack token rotation.
+
+const cookieName='__Host-migration';
+const sessionSeconds=WEEK;
+async function seal(env,s){
+  const b=await lockValue(env.SESSION_SECRET,env.APP_ORIGIN,s);
   check(b.length<3800,'Oturum boyutu tarayıcı sınırını aştı.');
   return cookieName+'='+b+'; Secure; HttpOnly; Path=/; SameSite=Lax; Max-Age='+Math.max(0,s.exp-now());
 }
@@ -546,35 +342,33 @@ async function openCookie(req,env){
   try{
     const raw=(req.headers.get('Cookie')||'').split(/; */).find(x=>x.startsWith(cookieName+'='));
     if(!raw||raw.length>3900)return {};
-    const data=Uint8Array.from(atob(raw.slice(cookieName.length+1)),c=>c.charCodeAt(0));
-    const val=await crypto.subtle.decrypt({name:'AES-GCM',iv:data.slice(0,12),additionalData:enc.encode(env.APP_ORIGIN)},await keyFor(env),data.slice(12));
-    const s=JSON.parse(new TextDecoder().decode(val));
+    const s=await openValue(env.SESSION_SECRET,env.APP_ORIGIN,raw.slice(cookieName.length+1));
     return s.exp>now()?s:{};
   }catch{return {}}
 }
 const clearCookie=cookieName+'=; Secure; HttpOnly; Path=/; SameSite=Lax; Max-Age=0';
-// New installs list group metadata. Only explicit full mode requests group history.
-function groupMode(env){
-  const flag=String(env.ENABLE_GROUP_DMS??'').trim().toLowerCase();
-  return flag==='true'?'full':flag===''||flag==='list'?'list':'off';
-}
-function groupAccess(s,env){
-  if(groupMode(env)==='off')return {read:false,history:false,note:'Grup DM’leri Worker ayarında kapalı. Listelemek için ENABLE_GROUP_DMS=list kullan.'};
-  if(!s.groupRead&&!s.groups)return {read:false,history:false,note:'Grup DM’leri için Slack’te mpim:read iznini ekle. Çıkış yapıp hesaplarını yeniden bağla.'};
-  if(groupMode(env)==='list')return {read:true,history:false,note:'Grup DM’leri yalnızca listelenir. Önizleme ve aktarım için ENABLE_GROUP_DMS=true ve mpim:history izniyle yeniden bağlan.'};
-  if(!s.groups)return {read:true,history:false,note:'Grup DM’leri listelenir. Önizleme ve aktarım için Slack’te mpim:history iznini ekleyip yeniden bağlan.'};
-  return {read:true,history:true,note:''};
-}
+
+const slackScopes='im:read,im:history,users:read,users:read.email,files:read,channels:read,channels:history,groups:read,groups:history';
 function authURL(env,provider,state){
   const slack=provider==='slack';
   const a=new URL(slack?'https://slack.com/oauth/v2/authorize':'https://app.clickup.com/api');
   a.search=new URLSearchParams({client_id:slack?env.SLACK_CLIENT_ID:env.CLICKUP_CLIENT_ID,
     redirect_uri:env.APP_ORIGIN+'/callback/'+provider,state,
-    ...(slack?{team:spaces(env).team,user_scope:'im:read,im:history,users:read,users:read.email,files:read,channels:read,channels:history,groups:read,groups:history'+({full:',mpim:read,mpim:history',list:',mpim:read',off:''}[groupMode(env)])}:{})});
+    ...(slack?{team:spaces(env).team,user_scope:slackScopes+({full:',mpim:read,mpim:history',list:',mpim:read',off:''}[groupMode(env)])}:{})});
   return a.href;
 }
+const slackFixes=new Map([
+  ['invalid_client_id','SLACK_CLIENT_ID değerini kontrol et.'],
+  ['bad_client_secret','SLACK_CLIENT_SECRET değerini App Credentials ile karşılaştır.'],
+  ['invalid_client_secret','SLACK_CLIENT_SECRET değerini kontrol et.'],
+  ['bad_redirect_uri','Slack Redirect URLs ile APP_ORIGIN ve /callback/slack yolunu karşılaştır.'],
+  ['invalid_code','Kod geçersiz veya süresi dolmuş. Slack’i tekrar bağla.'],
+  ['code_already_used','Kod zaten kullanılmış. Slack’i tekrar bağla.'],
+  ['oauth_authorization_url_mismatch','Slack uygulamasının OAuth sürümünü kontrol et.'],
+  ['missing_scope','Slack kullanıcı izinlerini kontrol et.']
+]);
 async function exchange(env,s,provider,q){
-  check(s.provider===provider && s.state && s.state===q.get('state') && s.until>now(),'Giriş doğrulanamadı. Tek sekmeden yeniden bağlan.');
+  check(s.provider===provider&&s.state&&s.state===q.get('state')&&s.until>now(),'Giriş doğrulanamadı. Tek sekmeden yeniden bağlan.');
   check(q.get('code')&&!q.get('error'),'İzin verilmedi. Yeniden bağlanabilirsin.');
   const isSlack=provider==='slack';
   const params={code:q.get('code'),client_id:isSlack?env.SLACK_CLIENT_ID:env.CLICKUP_CLIENT_ID,
@@ -587,1878 +381,3588 @@ async function exchange(env,s,provider,q){
   const {team,workspace}=spaces(env);
   if(isSlack){
     const token=j.authed_user?.access_token,uid=j.authed_user?.id;
-    if(!j.ok){
-      const fixes=new Map([
-        ['invalid_client_id','SLACK_CLIENT_ID değerini kontrol et.'],
-        ['bad_client_secret','SLACK_CLIENT_SECRET değerini App Credentials ile karşılaştır.'],
-        ['invalid_client_secret','SLACK_CLIENT_SECRET değerini kontrol et.'],
-        ['bad_redirect_uri','Slack Redirect URLs ile APP_ORIGIN ve /callback/slack yolunu karşılaştır.'],
-        ['invalid_code','Kod geçersiz veya süresi dolmuş. Slack’i tekrar bağla.'],
-        ['code_already_used','Kod zaten kullanılmış. Slack’i tekrar bağla.'],
-        ['oauth_authorization_url_mismatch','Slack uygulamasının OAuth sürümünü kontrol et.'],
-        ['missing_scope','Slack kullanıcı izinlerini kontrol et.']
-      ]);
-      throw new Stop('Slack OAuth [S1] • '+(fixes.has(j.error)?j.error+' — '+fixes.get(j.error):'Slack giriş kodunu kabul etmedi.'));
-    }
+    if(!j.ok)throw new Stop('Slack OAuth [S1] • '+(slackFixes.has(j.error)?j.error+' — '+slackFixes.get(j.error):'Slack giriş kodunu kabul etmedi.'));
     check(j.team?.id===team,'Slack [S2] • Şirket çalışma alanıyla giriş yap.');
-    check(uid && token,'Slack [S3] • Kullanıcı erişimi alınamadı. User Token Scopes ayarlarını kontrol et.');
+    check(uid&&token,'Slack [S3] • Kullanıcı erişimi alınamadı. User Token Scopes ayarlarını kontrol et.');
     const profile=(await stCall(token,'users.info',{user:uid})).user;
     const email=mail(profile?.profile?.email);
-    check(profile?.id===uid && !profile.is_bot && !profile.is_app_user && !profile.is_stranger && !profile.deleted,'Slack [S4] • Kullanıcı hesabı doğrulanamadı.');
+    check(profile?.id===uid&&!profile.is_bot&&!profile.is_app_user&&!profile.is_stranger&&!profile.deleted,'Slack [S4] • Kullanıcı hesabı doğrulanamadı.');
     check(email,'Slack [S5] • E-posta okunamadı. users:read.email iznini kontrol et.');
     check(allowed(env,email),'Slack [S6] • @'+companyDomain(env)+' uzantılı şirket hesabınla giriş yap.');
-    const canFiles=String(j.authed_user?.scope||j.scope||'').split(/[, ]+/).includes('files:read');
-    const grants=new Set(String(j.authed_user?.scope||'').split(/[, ]+/));
-    const groupRead=grants.has('mpim:read');
-    const groups=groupRead&&grants.has('mpim:history');
-    const rotating=j.authed_user.refresh_token||j.authed_user.expires_in!=null;
+    const scopes=new Set(String(j.authed_user?.scope||j.scope||'').split(/[, ]+/));
+    const groupRead=scopes.has('mpim:read');
     let rotation;
-    if(rotating){
+    if(j.authed_user.refresh_token||j.authed_user.expires_in!=null){
       check(vaultReady(env),'Slack erişim yenilemesi için MIGRATION_KEY gerekli.');
       rotation=readRotation(j.authed_user,token);
     }
     // The intermediate cookie is only for completing the OAuth handshake.
-    return {inventory:!!s.inventory,uid,email,st:token,rotation,team,canFiles,groups,groupRead,exp:now()+600};
+    return {inventory:!!s.inventory,uid,email,st:token,rotation,team,canFiles:scopes.has('files:read'),groups:groupRead&&scopes.has('mpim:history'),groupRead,exp:now()+600};
   }
   check(s.st&&s.team===team&&allowed(env,s.email),'Önce izinli Slack hesabını bağla.');
   check(j.access_token,'ClickUp OAuth [C1] • Erişim alınamadı. ClickUp uygulama ayarlarını kontrol et.');
   const ct=j.access_token;
   const [user,teams]=await Promise.all([cuCall(ct,'v2/user','hesap'),cuCall(ct,'v2/team','çalışma alanı')]);
-  check(user.user?.id && mail(user.user.email)===s.email,'Slack ve ClickUp e-posta adresleri aynı olmalı.');
+  check(user.user?.id&&mail(user.user.email)===s.email,'Slack ve ClickUp e-posta adresleri aynı olmalı.');
   const target=teams.teams?.find(t=>String(t.id)===workspace);
   check(target,'ClickUp çalışma alanı uyuşmuyor. Şirket alanını seç ve kimliğini kontrol et.');
   return {st:s.st,canFiles:s.canFiles,groups:s.groups,groupRead:s.groupRead,ct,uid:s.uid,click:String(user.user.id),team,workspace,email:s.email,name:target.name,
-    exp:now()+SESSION_SECONDS,session:rand(),sessionVersion:2};
+    exp:now()+sessionSeconds,session:rand()};
 }
-// Bind a source to the Slack identity and the current OAuth session.
-// No channel choice is stored in a shared cookie or trusted from the client.
-const stamp=t=>typeof t==='string'&&/^\d{10}\.\d{6}$/.test(t);
-const cleanName=n=>String(n||'').replace(/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g,' ').trim().slice(0,80);
-async function sourceKey(s){
-  return crypto.subtle.importKey('raw',enc.encode(s.session),{name:'HMAC',hash:'SHA-256'},false,['sign','verify']);
+async function recordLogin(db,s){
+  await db.prepare('INSERT OR REPLACE INTO mc_login VALUES(?,?,?,?)').bind(scopeOf(s),s.uid,s.login,s.exp).run();
 }
-const proofData=(s,entry)=>enc.encode(JSON.stringify(['dm-1.5',s.team,s.uid,s.click,s.workspace,entry]));
-async function signEntry(s,key,entry){
-  const sig=await crypto.subtle.sign('HMAC',key,proofData(s,entry));
-  return {entry,proof:[...new Uint8Array(sig)].map(v=>v.toString(16).padStart(2,'0')).join('')};
+
+// Only used when Slack returns rotating credentials. A session and every permission from the same
+// authorization share one refresh-token chain.
+function readRotation(a,token){
+  const seconds=Number(a?.expires_in);
+  check(typeof token==='string'&&token&&typeof a?.refresh_token==='string'&&a.refresh_token&&
+    Number.isSafeInteger(seconds)&&seconds>0&&(!a.token_type||a.token_type==='user'),'Slack erişim süresi veya yenileme bilgisi alınamadı. Yeniden bağlan.');
+  return {token,refresh:a.refresh_token,expires:now()+seconds};
+}
+const rotationContext=(env,s,ver)=>JSON.stringify(['slack-user-rotation-v1',env.APP_ORIGIN,scopeOf(s),s.uid,s.rot,ver]);
+async function storeRotation(env,s,rotation){
+  check(vaultReady(env),'Slack yenileme anahtarı kullanılamıyor.');
+  s.rot=s.login;
+  const secret=await lockValue(env.MIGRATION_KEY,rotationContext(env,s,1),rotation);
+  await env.DB.prepare('INSERT INTO mc_slack_tokens(ref,space,actor,secret) VALUES(?,?,?,?)').bind(s.rot,scopeOf(s),s.uid,secret).run();
+  // No refresh token is kept in the completed browser session or copied into a permission.
+  s.st=null;
+}
+async function hydrateSlack(env,s,job=null){
+  const db=env.DB,space=scopeOf(s);
+  const active=()=>job
+    ?db.prepare('SELECT 1 AS ok FROM mc_slack_links r JOIN mc_jobs j ON j.id=r.job WHERE r.ref=? AND j.id=? AND j.actor=? AND j.space=? AND j.secret IS NOT NULL AND j.expiry>?').bind(s.rot,job,s.uid,space,now()).first()
+    :db.prepare('SELECT 1 AS ok FROM mc_login WHERE login=? AND actor=? AND space=? AND expires>?').bind(s.rot,s.uid,space,now()).first();
+  const retry=()=>{throw Object.assign(new Stop('Slack erişimi yenileniyor. Birkaç saniye sonra tekrar dene.'),{wait:3})};
+  let lock='';
+  try{
+    check(await active(),'Süre doldu veya izin kaldırıldı.');
+    const row=await db.prepare('SELECT secret,ver FROM mc_slack_tokens WHERE ref=? AND space=? AND actor=?').bind(s.rot,space,s.uid).first();
+    check(row,'Slack oturumu kapandı.');
+    const current=await openValue(env.MIGRATION_KEY,rotationContext(env,s,row.ver),row.secret);
+    if(current.expires>now()+120){s.st=current.token;return}
+    // Compare-and-swap excludes other Workers using this single-use refresh token.
+    const lease=rand();
+    const claim=await db.prepare('UPDATE mc_slack_tokens SET lease=?,until=? WHERE ref=? AND ver=? AND until<=?')
+      .bind(lease,now()+60,s.rot,row.ver,now()).run();
+    if(claim.meta.changes!==1)retry();
+    lock=lease;
+    check(await active(),'İzin kapalı.');
+    const data=await requestJSON('https://slack.com/api/oauth.v2.access',{
+      method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded',Accept:'application/json'},
+      body:new URLSearchParams({client_id:env.SLACK_CLIENT_ID,client_secret:env.SLACK_CLIENT_SECRET,grant_type:'refresh_token',refresh_token:current.refresh}).toString()
+    },'Slack erişim yenileme');
+    const a=data.authed_user?.access_token?data.authed_user:data;
+    check(data.ok===true&&(!a.id||a.id===s.uid)&&(!data.team?.id||data.team.id===s.team),'Slack yenileme doğrulanamadı.');
+    const next=readRotation(a,a.access_token);
+    const secret=await lockValue(env.MIGRATION_KEY,rotationContext(env,s,row.ver+1),next);
+    const put=await db.prepare('UPDATE mc_slack_tokens SET secret=?,ver=ver+1,lease=NULL,until=0 WHERE ref=? AND ver=? AND lease=?')
+      .bind(secret,s.rot,row.ver,lease).run();
+    check(put.meta.changes===1&&await active(),'İzin değişti.');
+    lock='';s.st=next.token;
+  }catch(e){
+    if(e.wait||e.transient)throw e;
+    throw Object.assign(new Stop('Slack erişimi yenilenemedi. Hesabı yeniden bağla ve gerekiyorsa kanal iznini yeniden ver.'),{rotation:true,rejected:true});
+  }finally{
+    if(lock)await db.prepare('UPDATE mc_slack_tokens SET lease=NULL,until=0 WHERE ref=? AND lease=?').bind(s.rot,lock).run().catch(()=>{});
+  }
+}
+
+// ── emoji ─────────────────────────────────────────────────────────────────
+// Slack emoji names. Generated from emoji-datasource 16.0.0 by Cal Henderson (MIT licence).
+// Only needed for older Slack messages: newer ones carry the character itself.
+const emojiTable=`😀 grinning|😃 smiley|😄 smile|😁 grin|😆 laughing satisfied|😅 sweat_smile|🤣 rolling_on_the_floor_laughing|😂 joy|🙂 slightly_smiling_face|🙃 upside_down_face|🫠 melting_face|😉 wink|😊 blush|😇 innocent
+🥰 smiling_face_with_3_hearts|😍 heart_eyes|🤩 star-struck grinning_face_with_star_eyes|😘 kissing_heart|😗 kissing|☺️ relaxed|😚 kissing_closed_eyes|😙 kissing_smiling_eyes|🥲 smiling_face_with_tear|😋 yum
+😛 stuck_out_tongue|😜 stuck_out_tongue_winking_eye|🤪 zany_face grinning_face_with_one_large_and_one_small_eye|😝 stuck_out_tongue_closed_eyes|🤑 money_mouth_face|🤗 hugging_face
+🤭 face_with_hand_over_mouth smiling_face_with_smiling_eyes_and_hand_covering_mouth|🫢 face_with_open_eyes_and_hand_over_mouth|🫣 face_with_peeking_eye|🤫 shushing_face face_with_finger_covering_closed_lips
+🤔 thinking_face|🫡 saluting_face|🤐 zipper_mouth_face|🤨 face_with_raised_eyebrow face_with_one_eyebrow_raised|😐 neutral_face|😑 expressionless|😶 no_mouth|🫥 dotted_line_face|😶‍🌫️ face_in_clouds|😏 smirk|😒 unamused
+🙄 face_with_rolling_eyes|😬 grimacing|😮‍💨 face_exhaling|🤥 lying_face|🫨 shaking_face|🙂‍↔️ head_shaking_horizontally|🙂‍↕️ head_shaking_vertically|😌 relieved|😔 pensive|😪 sleepy|🤤 drooling_face|😴 sleeping
+🫩 face_with_bags_under_eyes|😷 mask|🤒 face_with_thermometer|🤕 face_with_head_bandage|🤢 nauseated_face|🤮 face_vomiting face_with_open_mouth_vomiting|🤧 sneezing_face|🥵 hot_face|🥶 cold_face|🥴 woozy_face
+😵 dizzy_face|😵‍💫 face_with_spiral_eyes|🤯 exploding_head shocked_face_with_exploding_head|🤠 face_with_cowboy_hat|🥳 partying_face|🥸 disguised_face|😎 sunglasses|🤓 nerd_face|🧐 face_with_monocle|😕 confused
+🫤 face_with_diagonal_mouth|😟 worried|🙁 slightly_frowning_face|☹️ white_frowning_face|😮 open_mouth|😯 hushed|😲 astonished|😳 flushed|🥺 pleading_face|🥹 face_holding_back_tears|😦 frowning|😧 anguished|😨 fearful
+😰 cold_sweat|😥 disappointed_relieved|😢 cry|😭 sob|😱 scream|😖 confounded|😣 persevere|😞 disappointed|😓 sweat|😩 weary|😫 tired_face|🥱 yawning_face|😤 triumph|😡 rage|😠 angry
+🤬 face_with_symbols_on_mouth serious_face_with_symbols_covering_mouth|😈 smiling_imp|👿 imp|💀 skull|☠️ skull_and_crossbones|💩 hankey poop shit|🤡 clown_face|👹 japanese_ogre|👺 japanese_goblin|👻 ghost|👽 alien
+👾 space_invader|🤖 robot_face|😺 smiley_cat|😸 smile_cat|😹 joy_cat|😻 heart_eyes_cat|😼 smirk_cat|😽 kissing_cat|🙀 scream_cat|😿 crying_cat_face|😾 pouting_cat|🙈 see_no_evil|🙉 hear_no_evil|🙊 speak_no_evil
+💌 love_letter|💘 cupid|💝 gift_heart|💖 sparkling_heart|💗 heartpulse|💓 heartbeat|💞 revolving_hearts|💕 two_hearts|💟 heart_decoration|❣️ heavy_heart_exclamation_mark_ornament|💔 broken_heart|❤️‍🔥 heart_on_fire
+❤️‍🩹 mending_heart|❤️ heart|🩷 pink_heart|🧡 orange_heart|💛 yellow_heart|💚 green_heart|💙 blue_heart|🩵 light_blue_heart|💜 purple_heart|🤎 brown_heart|🖤 black_heart|🩶 grey_heart|🤍 white_heart|💋 kiss|💯 100
+💢 anger|💥 boom collision|💫 dizzy|💦 sweat_drops|💨 dash|🕳️ hole|💬 speech_balloon|👁️‍🗨️ eye-in-speech-bubble|🗨️ left_speech_bubble|🗯️ right_anger_bubble|💭 thought_balloon|💤 zzz|👋 wave|🤚 raised_back_of_hand
+🖐️ raised_hand_with_fingers_splayed|✋ hand raised_hand|🖖 spock-hand|🫱 rightwards_hand|🫲 leftwards_hand|🫳 palm_down_hand|🫴 palm_up_hand|🫷 leftwards_pushing_hand|🫸 rightwards_pushing_hand|👌 ok_hand
+🤌 pinched_fingers|🤏 pinching_hand|✌️ v|🤞 crossed_fingers hand_with_index_and_middle_fingers_crossed|🫰 hand_with_index_finger_and_thumb_crossed|🤟 i_love_you_hand_sign|🤘 the_horns sign_of_the_horns|🤙 call_me_hand
+👈 point_left|👉 point_right|👆 point_up_2|🖕 middle_finger reversed_hand_with_middle_finger_extended|👇 point_down|☝️ point_up|🫵 index_pointing_at_the_viewer|👍 +1 thumbsup|👎 -1 thumbsdown|✊ fist|👊 facepunch punch
+🤛 left-facing_fist|🤜 right-facing_fist|👏 clap|🙌 raised_hands|🫶 heart_hands|👐 open_hands|🤲 palms_up_together|🤝 handshake|🙏 pray|✍️ writing_hand|💅 nail_care|🤳 selfie|💪 muscle|🦾 mechanical_arm|🦿 mechanical_leg
+🦵 leg|🦶 foot|👂 ear|🦻 ear_with_hearing_aid|👃 nose|🧠 brain|🫀 anatomical_heart|🫁 lungs|🦷 tooth|🦴 bone|👀 eyes|👁️ eye|👅 tongue|👄 lips|🫦 biting_lip|👶 baby|🧒 child|👦 boy|👧 girl|🧑 adult
+👱 person_with_blond_hair|👨 man|🧔 bearded_person|🧔‍♂️ man_with_beard|🧔‍♀️ woman_with_beard|👨‍🦰 red_haired_man|👨‍🦱 curly_haired_man|👨‍🦳 white_haired_man|👨‍🦲 bald_man|👩 woman|👩‍🦰 red_haired_woman
+🧑‍🦰 red_haired_person|👩‍🦱 curly_haired_woman|🧑‍🦱 curly_haired_person|👩‍🦳 white_haired_woman|🧑‍🦳 white_haired_person|👩‍🦲 bald_woman|🧑‍🦲 bald_person|👱‍♀️ blond-haired-woman|👱‍♂️ blond-haired-man
+🧓 older_adult|👴 older_man|👵 older_woman|🙍 person_frowning|🙍‍♂️ man-frowning|🙍‍♀️ woman-frowning|🙎 person_with_pouting_face|🙎‍♂️ man-pouting|🙎‍♀️ woman-pouting|🙅 no_good|🙅‍♂️ man-gesturing-no
+🙅‍♀️ woman-gesturing-no|🙆 ok_woman|🙆‍♂️ man-gesturing-ok|🙆‍♀️ woman-gesturing-ok|💁 information_desk_person|💁‍♂️ man-tipping-hand|💁‍♀️ woman-tipping-hand|🙋 raising_hand|🙋‍♂️ man-raising-hand
+🙋‍♀️ woman-raising-hand|🧏 deaf_person|🧏‍♂️ deaf_man|🧏‍♀️ deaf_woman|🙇 bow|🙇‍♂️ man-bowing|🙇‍♀️ woman-bowing|🤦 face_palm|🤦‍♂️ man-facepalming|🤦‍♀️ woman-facepalming|🤷 shrug|🤷‍♂️ man-shrugging
+🤷‍♀️ woman-shrugging|🧑‍⚕️ health_worker|👨‍⚕️ male-doctor|👩‍⚕️ female-doctor|🧑‍🎓 student|👨‍🎓 male-student|👩‍🎓 female-student|🧑‍🏫 teacher|👨‍🏫 male-teacher|👩‍🏫 female-teacher|🧑‍⚖️ judge|👨‍⚖️ male-judge
+👩‍⚖️ female-judge|🧑‍🌾 farmer|👨‍🌾 male-farmer|👩‍🌾 female-farmer|🧑‍🍳 cook|👨‍🍳 male-cook|👩‍🍳 female-cook|🧑‍🔧 mechanic|👨‍🔧 male-mechanic|👩‍🔧 female-mechanic|🧑‍🏭 factory_worker|👨‍🏭 male-factory-worker
+👩‍🏭 female-factory-worker|🧑‍💼 office_worker|👨‍💼 male-office-worker|👩‍💼 female-office-worker|🧑‍🔬 scientist|👨‍🔬 male-scientist|👩‍🔬 female-scientist|🧑‍💻 technologist|👨‍💻 male-technologist
+👩‍💻 female-technologist|🧑‍🎤 singer|👨‍🎤 male-singer|👩‍🎤 female-singer|🧑‍🎨 artist|👨‍🎨 male-artist|👩‍🎨 female-artist|🧑‍✈️ pilot|👨‍✈️ male-pilot|👩‍✈️ female-pilot|🧑‍🚀 astronaut|👨‍🚀 male-astronaut
+👩‍🚀 female-astronaut|🧑‍🚒 firefighter|👨‍🚒 male-firefighter|👩‍🚒 female-firefighter|👮 cop|👮‍♂️ male-police-officer|👮‍♀️ female-police-officer|🕵️ sleuth_or_spy|🕵️‍♂️ male-detective|🕵️‍♀️ female-detective
+💂 guardsman|💂‍♂️ male-guard|💂‍♀️ female-guard|🥷 ninja|👷 construction_worker|👷‍♂️ male-construction-worker|👷‍♀️ female-construction-worker|🫅 person_with_crown|🤴 prince|👸 princess|👳 man_with_turban
+👳‍♂️ man-wearing-turban|👳‍♀️ woman-wearing-turban|👲 man_with_gua_pi_mao|🧕 person_with_headscarf|🤵 person_in_tuxedo|🤵‍♂️ man_in_tuxedo|🤵‍♀️ woman_in_tuxedo|👰 bride_with_veil|👰‍♂️ man_with_veil
+👰‍♀️ woman_with_veil|🤰 pregnant_woman|🫃 pregnant_man|🫄 pregnant_person|🤱 breast-feeding|👩‍🍼 woman_feeding_baby|👨‍🍼 man_feeding_baby|🧑‍🍼 person_feeding_baby|👼 angel|🎅 santa|🤶 mrs_claus mother_christmas
+🧑‍🎄 mx_claus|🦸 superhero|🦸‍♂️ male_superhero|🦸‍♀️ female_superhero|🦹 supervillain|🦹‍♂️ male_supervillain|🦹‍♀️ female_supervillain|🧙 mage|🧙‍♂️ male_mage|🧙‍♀️ female_mage|🧚 fairy|🧚‍♂️ male_fairy
+🧚‍♀️ female_fairy|🧛 vampire|🧛‍♂️ male_vampire|🧛‍♀️ female_vampire|🧜 merperson|🧜‍♂️ merman|🧜‍♀️ mermaid|🧝 elf|🧝‍♂️ male_elf|🧝‍♀️ female_elf|🧞 genie|🧞‍♂️ male_genie|🧞‍♀️ female_genie|🧟 zombie
+🧟‍♂️ male_zombie|🧟‍♀️ female_zombie|🧌 troll|💆 massage|💆‍♂️ man-getting-massage|💆‍♀️ woman-getting-massage|💇 haircut|💇‍♂️ man-getting-haircut|💇‍♀️ woman-getting-haircut|🚶 walking|🚶‍♂️ man-walking
+🚶‍♀️ woman-walking|🚶‍➡️ person_walking_facing_right|🚶‍♀️‍➡️ woman_walking_facing_right|🚶‍♂️‍➡️ man_walking_facing_right|🧍 standing_person|🧍‍♂️ man_standing|🧍‍♀️ woman_standing|🧎 kneeling_person|🧎‍♂️ man_kneeling
+🧎‍♀️ woman_kneeling|🧎‍➡️ person_kneeling_facing_right|🧎‍♀️‍➡️ woman_kneeling_facing_right|🧎‍♂️‍➡️ man_kneeling_facing_right|🧑‍🦯 person_with_probing_cane|🧑‍🦯‍➡️ person_with_white_cane_facing_right
+👨‍🦯 man_with_probing_cane|👨‍🦯‍➡️ man_with_white_cane_facing_right|👩‍🦯 woman_with_probing_cane|👩‍🦯‍➡️ woman_with_white_cane_facing_right|🧑‍🦼 person_in_motorized_wheelchair
+🧑‍🦼‍➡️ person_in_motorized_wheelchair_facing_right|👨‍🦼 man_in_motorized_wheelchair|👨‍🦼‍➡️ man_in_motorized_wheelchair_facing_right|👩‍🦼 woman_in_motorized_wheelchair
+👩‍🦼‍➡️ woman_in_motorized_wheelchair_facing_right|🧑‍🦽 person_in_manual_wheelchair|🧑‍🦽‍➡️ person_in_manual_wheelchair_facing_right|👨‍🦽 man_in_manual_wheelchair|👨‍🦽‍➡️ man_in_manual_wheelchair_facing_right
+👩‍🦽 woman_in_manual_wheelchair|👩‍🦽‍➡️ woman_in_manual_wheelchair_facing_right|🏃 runner running|🏃‍♂️ man-running|🏃‍♀️ woman-running|🏃‍➡️ person_running_facing_right|🏃‍♀️‍➡️ woman_running_facing_right
+🏃‍♂️‍➡️ man_running_facing_right|💃 dancer|🕺 man_dancing|🕴️ man_in_business_suit_levitating|👯 dancers|👯‍♂️ men-with-bunny-ears-partying man-with-bunny-ears-partying
+👯‍♀️ women-with-bunny-ears-partying woman-with-bunny-ears-partying|🧖 person_in_steamy_room|🧖‍♂️ man_in_steamy_room|🧖‍♀️ woman_in_steamy_room|🧗 person_climbing|🧗‍♂️ man_climbing|🧗‍♀️ woman_climbing|🤺 fencer
+🏇 horse_racing|⛷️ skier|🏂 snowboarder|🏌️ golfer|🏌️‍♂️ man-golfing|🏌️‍♀️ woman-golfing|🏄 surfer|🏄‍♂️ man-surfing|🏄‍♀️ woman-surfing|🚣 rowboat|🚣‍♂️ man-rowing-boat|🚣‍♀️ woman-rowing-boat|🏊 swimmer
+🏊‍♂️ man-swimming|🏊‍♀️ woman-swimming|⛹️ person_with_ball|⛹️‍♂️ man-bouncing-ball|⛹️‍♀️ woman-bouncing-ball|🏋️ weight_lifter|🏋️‍♂️ man-lifting-weights|🏋️‍♀️ woman-lifting-weights|🚴 bicyclist|🚴‍♂️ man-biking
+🚴‍♀️ woman-biking|🚵 mountain_bicyclist|🚵‍♂️ man-mountain-biking|🚵‍♀️ woman-mountain-biking|🤸 person_doing_cartwheel|🤸‍♂️ man-cartwheeling|🤸‍♀️ woman-cartwheeling|🤼 wrestlers|🤼‍♂️ man-wrestling
+🤼‍♀️ woman-wrestling|🤽 water_polo|🤽‍♂️ man-playing-water-polo|🤽‍♀️ woman-playing-water-polo|🤾 handball|🤾‍♂️ man-playing-handball|🤾‍♀️ woman-playing-handball|🤹 juggling|🤹‍♂️ man-juggling|🤹‍♀️ woman-juggling
+🧘 person_in_lotus_position|🧘‍♂️ man_in_lotus_position|🧘‍♀️ woman_in_lotus_position|🛀 bath|🛌 sleeping_accommodation|🧑‍🤝‍🧑 people_holding_hands|👭 two_women_holding_hands women_holding_hands
+👫 man_and_woman_holding_hands woman_and_man_holding_hands couple|👬 two_men_holding_hands men_holding_hands|💏 couplekiss|👩‍❤️‍💋‍👨 woman-kiss-man|👨‍❤️‍💋‍👨 man-kiss-man|👩‍❤️‍💋‍👩 woman-kiss-woman
+💑 couple_with_heart|👩‍❤️‍👨 woman-heart-man|👨‍❤️‍👨 man-heart-man|👩‍❤️‍👩 woman-heart-woman|👨‍👩‍👦 man-woman-boy|👨‍👩‍👧 man-woman-girl|👨‍👩‍👧‍👦 man-woman-girl-boy|👨‍👩‍👦‍👦 man-woman-boy-boy
+👨‍👩‍👧‍👧 man-woman-girl-girl|👨‍👨‍👦 man-man-boy|👨‍👨‍👧 man-man-girl|👨‍👨‍👧‍👦 man-man-girl-boy|👨‍👨‍👦‍👦 man-man-boy-boy|👨‍👨‍👧‍👧 man-man-girl-girl|👩‍👩‍👦 woman-woman-boy|👩‍👩‍👧 woman-woman-girl
+👩‍👩‍👧‍👦 woman-woman-girl-boy|👩‍👩‍👦‍👦 woman-woman-boy-boy|👩‍👩‍👧‍👧 woman-woman-girl-girl|👨‍👦 man-boy|👨‍👦‍👦 man-boy-boy|👨‍👧 man-girl|👨‍👧‍👦 man-girl-boy|👨‍👧‍👧 man-girl-girl|👩‍👦 woman-boy
+👩‍👦‍👦 woman-boy-boy|👩‍👧 woman-girl|👩‍👧‍👦 woman-girl-boy|👩‍👧‍👧 woman-girl-girl|🗣️ speaking_head_in_silhouette|👤 bust_in_silhouette|👥 busts_in_silhouette|🫂 people_hugging|👪 family
+🧑‍🧑‍🧒 family_adult_adult_child|🧑‍🧑‍🧒‍🧒 family_adult_adult_child_child|🧑‍🧒 family_adult_child|🧑‍🧒‍🧒 family_adult_child_child|👣 footprints|🫆 fingerprint|🏻 skin-tone-2|🏼 skin-tone-3|🏽 skin-tone-4
+🏾 skin-tone-5|🏿 skin-tone-6|🐵 monkey_face|🐒 monkey|🦍 gorilla|🦧 orangutan|🐶 dog|🐕 dog2|🦮 guide_dog|🐕‍🦺 service_dog|🐩 poodle|🐺 wolf|🦊 fox_face|🦝 raccoon|🐱 cat|🐈 cat2|🐈‍⬛ black_cat|🦁 lion_face|🐯 tiger
+🐅 tiger2|🐆 leopard|🐴 horse|🫎 moose|🫏 donkey|🐎 racehorse|🦄 unicorn_face|🦓 zebra_face|🦌 deer|🦬 bison|🐮 cow|🐂 ox|🐃 water_buffalo|🐄 cow2|🐷 pig|🐖 pig2|🐗 boar|🐽 pig_nose|🐏 ram|🐑 sheep|🐐 goat
+🐪 dromedary_camel|🐫 camel|🦙 llama|🦒 giraffe_face|🐘 elephant|🦣 mammoth|🦏 rhinoceros|🦛 hippopotamus|🐭 mouse|🐁 mouse2|🐀 rat|🐹 hamster|🐰 rabbit|🐇 rabbit2|🐿️ chipmunk|🦫 beaver|🦔 hedgehog|🦇 bat|🐻 bear
+🐻‍❄️ polar_bear|🐨 koala|🐼 panda_face|🦥 sloth|🦦 otter|🦨 skunk|🦘 kangaroo|🦡 badger|🐾 feet paw_prints|🦃 turkey|🐔 chicken|🐓 rooster|🐣 hatching_chick|🐤 baby_chick|🐥 hatched_chick|🐦 bird|🐧 penguin
+🕊️ dove_of_peace|🦅 eagle|🦆 duck|🦢 swan|🦉 owl|🦤 dodo|🪶 feather|🦩 flamingo|🦚 peacock|🦜 parrot|🪽 wing|🐦‍⬛ black_bird|🪿 goose|🐦‍🔥 phoenix|🐸 frog|🐊 crocodile|🐢 turtle|🦎 lizard|🐍 snake|🐲 dragon_face
+🐉 dragon|🦕 sauropod|🦖 t-rex|🐳 whale|🐋 whale2|🐬 dolphin flipper|🦭 seal|🐟 fish|🐠 tropical_fish|🐡 blowfish|🦈 shark|🐙 octopus|🐚 shell|🪸 coral|🪼 jellyfish|🦀 crab|🦞 lobster|🦐 shrimp|🦑 squid|🦪 oyster
+🐌 snail|🦋 butterfly|🐛 bug|🐜 ant|🐝 bee honeybee|🪲 beetle|🐞 ladybug lady_beetle|🦗 cricket|🪳 cockroach|🕷️ spider|🕸️ spider_web|🦂 scorpion|🦟 mosquito|🪰 fly|🪱 worm|🦠 microbe|💐 bouquet|🌸 cherry_blossom
+💮 white_flower|🪷 lotus|🏵️ rosette|🌹 rose|🥀 wilted_flower|🌺 hibiscus|🌻 sunflower|🌼 blossom|🌷 tulip|🪻 hyacinth|🌱 seedling|🪴 potted_plant|🌲 evergreen_tree|🌳 deciduous_tree|🌴 palm_tree|🌵 cactus|🌾 ear_of_rice
+🌿 herb|☘️ shamrock|🍀 four_leaf_clover|🍁 maple_leaf|🍂 fallen_leaf|🍃 leaves|🪹 empty_nest|🪺 nest_with_eggs|🍄 mushroom|🪾 leafless_tree|🍇 grapes|🍈 melon|🍉 watermelon|🍊 tangerine|🍋 lemon|🍋‍🟩 lime|🍌 banana
+🍍 pineapple|🥭 mango|🍎 apple|🍏 green_apple|🍐 pear|🍑 peach|🍒 cherries|🍓 strawberry|🫐 blueberries|🥝 kiwifruit|🍅 tomato|🫒 olive|🥥 coconut|🥑 avocado|🍆 eggplant|🥔 potato|🥕 carrot|🌽 corn|🌶️ hot_pepper
+🫑 bell_pepper|🥒 cucumber|🥬 leafy_green|🥦 broccoli|🧄 garlic|🧅 onion|🥜 peanuts|🫘 beans|🌰 chestnut|🫚 ginger_root|🫛 pea_pod|🍄‍🟫 brown_mushroom|🫜 root_vegetable|🍞 bread|🥐 croissant|🥖 baguette_bread
+🫓 flatbread|🥨 pretzel|🥯 bagel|🥞 pancakes|🧇 waffle|🧀 cheese_wedge|🍖 meat_on_bone|🍗 poultry_leg|🥩 cut_of_meat|🥓 bacon|🍔 hamburger|🍟 fries|🍕 pizza|🌭 hotdog|🥪 sandwich|🌮 taco|🌯 burrito|🫔 tamale
+🥙 stuffed_flatbread|🧆 falafel|🥚 egg|🍳 fried_egg cooking|🥘 shallow_pan_of_food|🍲 stew|🫕 fondue|🥣 bowl_with_spoon|🥗 green_salad|🍿 popcorn|🧈 butter|🧂 salt|🥫 canned_food|🍱 bento|🍘 rice_cracker|🍙 rice_ball
+🍚 rice|🍛 curry|🍜 ramen|🍝 spaghetti|🍠 sweet_potato|🍢 oden|🍣 sushi|🍤 fried_shrimp|🍥 fish_cake|🥮 moon_cake|🍡 dango|🥟 dumpling|🥠 fortune_cookie|🥡 takeout_box|🍦 icecream|🍧 shaved_ice|🍨 ice_cream|🍩 doughnut
+🍪 cookie|🎂 birthday|🍰 cake|🧁 cupcake|🥧 pie|🍫 chocolate_bar|🍬 candy|🍭 lollipop|🍮 custard|🍯 honey_pot|🍼 baby_bottle|🥛 glass_of_milk|☕ coffee|🫖 teapot|🍵 tea|🍶 sake|🍾 champagne|🍷 wine_glass|🍸 cocktail
+🍹 tropical_drink|🍺 beer|🍻 beers|🥂 clinking_glasses|🥃 tumbler_glass|🫗 pouring_liquid|🥤 cup_with_straw|🧋 bubble_tea|🧃 beverage_box|🧉 mate_drink|🧊 ice_cube|🥢 chopsticks|🍽️ knife_fork_plate|🍴 fork_and_knife
+🥄 spoon|🔪 hocho knife|🫙 jar|🏺 amphora|🌍 earth_africa|🌎 earth_americas|🌏 earth_asia|🌐 globe_with_meridians|🗺️ world_map|🗾 japan|🧭 compass|🏔️ snow_capped_mountain|⛰️ mountain|🌋 volcano|🗻 mount_fuji
+🏕️ camping|🏖️ beach_with_umbrella|🏜️ desert|🏝️ desert_island|🏞️ national_park|🏟️ stadium|🏛️ classical_building|🏗️ building_construction|🧱 bricks|🪨 rock|🪵 wood|🛖 hut|🏘️ house_buildings
+🏚️ derelict_house_building|🏠 house|🏡 house_with_garden|🏢 office|🏣 post_office|🏤 european_post_office|🏥 hospital|🏦 bank|🏨 hotel|🏩 love_hotel|🏪 convenience_store|🏫 school|🏬 department_store|🏭 factory
+🏯 japanese_castle|🏰 european_castle|💒 wedding|🗼 tokyo_tower|🗽 statue_of_liberty|⛪ church|🕌 mosque|🛕 hindu_temple|🕍 synagogue|⛩️ shinto_shrine|🕋 kaaba|⛲ fountain|⛺ tent|🌁 foggy|🌃 night_with_stars|🏙️ cityscape
+🌄 sunrise_over_mountains|🌅 sunrise|🌆 city_sunset|🌇 city_sunrise|🌉 bridge_at_night|♨️ hotsprings|🎠 carousel_horse|🛝 playground_slide|🎡 ferris_wheel|🎢 roller_coaster|💈 barber|🎪 circus_tent|🚂 steam_locomotive
+🚃 railway_car|🚄 bullettrain_side|🚅 bullettrain_front|🚆 train2|🚇 metro|🚈 light_rail|🚉 station|🚊 tram|🚝 monorail|🚞 mountain_railway|🚋 train|🚌 bus|🚍 oncoming_bus|🚎 trolleybus|🚐 minibus|🚑 ambulance
+🚒 fire_engine|🚓 police_car|🚔 oncoming_police_car|🚕 taxi|🚖 oncoming_taxi|🚗 car red_car|🚘 oncoming_automobile|🚙 blue_car|🛻 pickup_truck|🚚 truck|🚛 articulated_lorry|🚜 tractor|🏎️ racing_car|🏍️ racing_motorcycle
+🛵 motor_scooter|🦽 manual_wheelchair|🦼 motorized_wheelchair|🛺 auto_rickshaw|🚲 bike|🛴 scooter|🛹 skateboard|🛼 roller_skate|🚏 busstop|🛣️ motorway|🛤️ railway_track|🛢️ oil_drum|⛽ fuelpump|🛞 wheel|🚨 rotating_light
+🚥 traffic_light|🚦 vertical_traffic_light|🛑 octagonal_sign|🚧 construction|⚓ anchor|🛟 ring_buoy|⛵ boat sailboat|🛶 canoe|🚤 speedboat|🛳️ passenger_ship|⛴️ ferry|🛥️ motor_boat|🚢 ship|✈️ airplane|🛩️ small_airplane
+🛫 airplane_departure|🛬 airplane_arriving|🪂 parachute|💺 seat|🚁 helicopter|🚟 suspension_railway|🚠 mountain_cableway|🚡 aerial_tramway|🛰️ satellite|🚀 rocket|🛸 flying_saucer|🛎️ bellhop_bell|🧳 luggage|⌛ hourglass
+⏳ hourglass_flowing_sand|⌚ watch|⏰ alarm_clock|⏱️ stopwatch|⏲️ timer_clock|🕰️ mantelpiece_clock|🕛 clock12|🕧 clock1230|🕐 clock1|🕜 clock130|🕑 clock2|🕝 clock230|🕒 clock3|🕞 clock330|🕓 clock4|🕟 clock430|🕔 clock5
+🕠 clock530|🕕 clock6|🕡 clock630|🕖 clock7|🕢 clock730|🕗 clock8|🕣 clock830|🕘 clock9|🕤 clock930|🕙 clock10|🕥 clock1030|🕚 clock11|🕦 clock1130|🌑 new_moon|🌒 waxing_crescent_moon|🌓 first_quarter_moon
+🌔 moon waxing_gibbous_moon|🌕 full_moon|🌖 waning_gibbous_moon|🌗 last_quarter_moon|🌘 waning_crescent_moon|🌙 crescent_moon|🌚 new_moon_with_face|🌛 first_quarter_moon_with_face|🌜 last_quarter_moon_with_face
+🌡️ thermometer|☀️ sunny|🌝 full_moon_with_face|🌞 sun_with_face|🪐 ringed_planet|⭐ star|🌟 star2|🌠 stars|🌌 milky_way|☁️ cloud|⛅ partly_sunny|⛈️ thunder_cloud_and_rain|🌤️ mostly_sunny sun_small_cloud
+🌥️ barely_sunny sun_behind_cloud|🌦️ partly_sunny_rain sun_behind_rain_cloud|🌧️ rain_cloud|🌨️ snow_cloud|🌩️ lightning lightning_cloud|🌪️ tornado tornado_cloud|🌫️ fog|🌬️ wind_blowing_face|🌀 cyclone|🌈 rainbow
+🌂 closed_umbrella|☂️ umbrella|☔ umbrella_with_rain_drops|⛱️ umbrella_on_ground|⚡ zap|❄️ snowflake|☃️ snowman|⛄ snowman_without_snow|☄️ comet|🔥 fire|💧 droplet|🌊 ocean|🎃 jack_o_lantern|🎄 christmas_tree|🎆 fireworks
+🎇 sparkler|🧨 firecracker|✨ sparkles|🎈 balloon|🎉 tada|🎊 confetti_ball|🎋 tanabata_tree|🎍 bamboo|🎎 dolls|🎏 flags|🎐 wind_chime|🎑 rice_scene|🧧 red_envelope|🎀 ribbon|🎁 gift|🎗️ reminder_ribbon
+🎟️ admission_tickets|🎫 ticket|🎖️ medal|🏆 trophy|🏅 sports_medal|🥇 first_place_medal|🥈 second_place_medal|🥉 third_place_medal|⚽ soccer|⚾ baseball|🥎 softball|🏀 basketball|🏐 volleyball|🏈 football
+🏉 rugby_football|🎾 tennis|🥏 flying_disc|🎳 bowling|🏏 cricket_bat_and_ball|🏑 field_hockey_stick_and_ball|🏒 ice_hockey_stick_and_puck|🥍 lacrosse|🏓 table_tennis_paddle_and_ball|🏸 badminton_racquet_and_shuttlecock
+🥊 boxing_glove|🥋 martial_arts_uniform|🥅 goal_net|⛳ golf|⛸️ ice_skate|🎣 fishing_pole_and_fish|🤿 diving_mask|🎽 running_shirt_with_sash|🎿 ski|🛷 sled|🥌 curling_stone|🎯 dart|🪀 yo-yo|🪁 kite|🔫 gun|🎱 8ball
+🔮 crystal_ball|🪄 magic_wand|🎮 video_game|🕹️ joystick|🎰 slot_machine|🎲 game_die|🧩 jigsaw|🧸 teddy_bear|🪅 pinata|🪩 mirror_ball|🪆 nesting_dolls|♠️ spades|♥️ hearts|♦️ diamonds|♣️ clubs|♟️ chess_pawn|🃏 black_joker
+🀄 mahjong|🎴 flower_playing_cards|🎭 performing_arts|🖼️ frame_with_picture|🎨 art|🧵 thread|🪡 sewing_needle|🧶 yarn|🪢 knot|👓 eyeglasses|🕶️ dark_sunglasses|🥽 goggles|🥼 lab_coat|🦺 safety_vest|👔 necktie
+👕 shirt tshirt|👖 jeans|🧣 scarf|🧤 gloves|🧥 coat|🧦 socks|👗 dress|👘 kimono|🥻 sari|🩱 one-piece_swimsuit|🩲 briefs|🩳 shorts|👙 bikini|👚 womans_clothes|🪭 folding_hand_fan|👛 purse|👜 handbag|👝 pouch
+🛍️ shopping_bags|🎒 school_satchel|🩴 thong_sandal|👞 mans_shoe shoe|👟 athletic_shoe|🥾 hiking_boot|🥿 womans_flat_shoe|👠 high_heel|👡 sandal|🩰 ballet_shoes|👢 boot|🪮 hair_pick|👑 crown|👒 womans_hat|🎩 tophat
+🎓 mortar_board|🧢 billed_cap|🪖 military_helmet|⛑️ helmet_with_white_cross|📿 prayer_beads|💄 lipstick|💍 ring|💎 gem|🔇 mute|🔈 speaker|🔉 sound|🔊 loud_sound|📢 loudspeaker|📣 mega|📯 postal_horn|🔔 bell|🔕 no_bell
+🎼 musical_score|🎵 musical_note|🎶 notes|🎙️ studio_microphone|🎚️ level_slider|🎛️ control_knobs|🎤 microphone|🎧 headphones|📻 radio|🎷 saxophone|🪗 accordion|🎸 guitar|🎹 musical_keyboard|🎺 trumpet|🎻 violin
+🪕 banjo|🥁 drum_with_drumsticks|🪘 long_drum|🪇 maracas|🪈 flute|🪉 harp|📱 iphone|📲 calling|☎️ phone telephone|📞 telephone_receiver|📟 pager|📠 fax|🔋 battery|🪫 low_battery|🔌 electric_plug|💻 computer
+🖥️ desktop_computer|🖨️ printer|⌨️ keyboard|🖱️ three_button_mouse|🖲️ trackball|💽 minidisc|💾 floppy_disk|💿 cd|📀 dvd|🧮 abacus|🎥 movie_camera|🎞️ film_frames|📽️ film_projector|🎬 clapper|📺 tv|📷 camera
+📸 camera_with_flash|📹 video_camera|📼 vhs|🔍 mag|🔎 mag_right|🕯️ candle|💡 bulb|🔦 flashlight|🏮 izakaya_lantern lantern|🪔 diya_lamp|📔 notebook_with_decorative_cover|📕 closed_book|📖 book open_book|📗 green_book
+📘 blue_book|📙 orange_book|📚 books|📓 notebook|📒 ledger|📃 page_with_curl|📜 scroll|📄 page_facing_up|📰 newspaper|🗞️ rolled_up_newspaper|📑 bookmark_tabs|🔖 bookmark|🏷️ label|💰 moneybag|🪙 coin|💴 yen|💵 dollar
+💶 euro|💷 pound|💸 money_with_wings|💳 credit_card|🧾 receipt|💹 chart|✉️ email envelope|📧 e-mail|📨 incoming_envelope|📩 envelope_with_arrow|📤 outbox_tray|📥 inbox_tray|📦 package|📫 mailbox|📪 mailbox_closed
+📬 mailbox_with_mail|📭 mailbox_with_no_mail|📮 postbox|🗳️ ballot_box_with_ballot|✏️ pencil2|✒️ black_nib|🖋️ lower_left_fountain_pen|🖊️ lower_left_ballpoint_pen|🖌️ lower_left_paintbrush|🖍️ lower_left_crayon
+📝 memo pencil|💼 briefcase|📁 file_folder|📂 open_file_folder|🗂️ card_index_dividers|📅 date|📆 calendar|🗒️ spiral_note_pad|🗓️ spiral_calendar_pad|📇 card_index|📈 chart_with_upwards_trend
+📉 chart_with_downwards_trend|📊 bar_chart|📋 clipboard|📌 pushpin|📍 round_pushpin|📎 paperclip|🖇️ linked_paperclips|📏 straight_ruler|📐 triangular_ruler|✂️ scissors|🗃️ card_file_box|🗄️ file_cabinet|🗑️ wastebasket
+🔒 lock|🔓 unlock|🔏 lock_with_ink_pen|🔐 closed_lock_with_key|🔑 key|🗝️ old_key|🔨 hammer|🪓 axe|⛏️ pick|⚒️ hammer_and_pick|🛠️ hammer_and_wrench|🗡️ dagger_knife|⚔️ crossed_swords|💣 bomb|🪃 boomerang|🏹 bow_and_arrow
+🛡️ shield|🪚 carpentry_saw|🔧 wrench|🪛 screwdriver|🔩 nut_and_bolt|⚙️ gear|🗜️ compression|⚖️ scales|🦯 probing_cane|🔗 link|⛓️‍💥 broken_chain|⛓️ chains|🪝 hook|🧰 toolbox|🧲 magnet|🪜 ladder|🪏 shovel|⚗️ alembic
+🧪 test_tube|🧫 petri_dish|🧬 dna|🔬 microscope|🔭 telescope|📡 satellite_antenna|💉 syringe|🩸 drop_of_blood|💊 pill|🩹 adhesive_bandage|🩼 crutch|🩺 stethoscope|🩻 x-ray|🚪 door|🛗 elevator|🪞 mirror|🪟 window|🛏️ bed
+🛋️ couch_and_lamp|🪑 chair|🚽 toilet|🪠 plunger|🚿 shower|🛁 bathtub|🪤 mouse_trap|🪒 razor|🧴 lotion_bottle|🧷 safety_pin|🧹 broom|🧺 basket|🧻 roll_of_paper|🪣 bucket|🧼 soap|🫧 bubbles|🪥 toothbrush|🧽 sponge
+🧯 fire_extinguisher|🛒 shopping_trolley|🚬 smoking|⚰️ coffin|🪦 headstone|⚱️ funeral_urn|🧿 nazar_amulet|🪬 hamsa|🗿 moyai|🪧 placard|🪪 identification_card|🏧 atm|🚮 put_litter_in_its_place|🚰 potable_water
+♿ wheelchair|🚹 mens|🚺 womens|🚻 restroom|🚼 baby_symbol|🚾 wc|🛂 passport_control|🛃 customs|🛄 baggage_claim|🛅 left_luggage|⚠️ warning|🚸 children_crossing|⛔ no_entry|🚫 no_entry_sign|🚳 no_bicycles|🚭 no_smoking
+🚯 do_not_litter|🚱 non-potable_water|🚷 no_pedestrians|📵 no_mobile_phones|🔞 underage|☢️ radioactive_sign|☣️ biohazard_sign|⬆️ arrow_up|↗️ arrow_upper_right|➡️ arrow_right|↘️ arrow_lower_right|⬇️ arrow_down
+↙️ arrow_lower_left|⬅️ arrow_left|↖️ arrow_upper_left|↕️ arrow_up_down|↔️ left_right_arrow|↩️ leftwards_arrow_with_hook|↪️ arrow_right_hook|⤴️ arrow_heading_up|⤵️ arrow_heading_down|🔃 arrows_clockwise
+🔄 arrows_counterclockwise|🔙 back|🔚 end|🔛 on|🔜 soon|🔝 top|🛐 place_of_worship|⚛️ atom_symbol|🕉️ om_symbol|✡️ star_of_david|☸️ wheel_of_dharma|☯️ yin_yang|✝️ latin_cross|☦️ orthodox_cross|☪️ star_and_crescent
+☮️ peace_symbol|🕎 menorah_with_nine_branches|🔯 six_pointed_star|🪯 khanda|♈ aries|♉ taurus|♊ gemini|♋ cancer|♌ leo|♍ virgo|♎ libra|♏ scorpius|♐ sagittarius|♑ capricorn|♒ aquarius|♓ pisces|⛎ ophiuchus
+🔀 twisted_rightwards_arrows|🔁 repeat|🔂 repeat_one|▶️ arrow_forward|⏩ fast_forward|⏭️ black_right_pointing_double_triangle_with_vertical_bar|⏯️ black_right_pointing_triangle_with_double_vertical_bar|◀️ arrow_backward
+⏪ rewind|⏮️ black_left_pointing_double_triangle_with_vertical_bar|🔼 arrow_up_small|⏫ arrow_double_up|🔽 arrow_down_small|⏬ arrow_double_down|⏸️ double_vertical_bar|⏹️ black_square_for_stop|⏺️ black_circle_for_record
+⏏️ eject|🎦 cinema|🔅 low_brightness|🔆 high_brightness|📶 signal_strength|🛜 wireless|📳 vibration_mode|📴 mobile_phone_off|♀️ female_sign|♂️ male_sign|⚧️ transgender_symbol|✖️ heavy_multiplication_x|➕ heavy_plus_sign
+➖ heavy_minus_sign|➗ heavy_division_sign|🟰 heavy_equals_sign|♾️ infinity|‼️ bangbang|⁉️ interrobang|❓ question|❔ grey_question|❕ grey_exclamation|❗ exclamation heavy_exclamation_mark|〰️ wavy_dash|💱 currency_exchange
+💲 heavy_dollar_sign|⚕️ medical_symbol staff_of_aesculapius|♻️ recycle|⚜️ fleur_de_lis|🔱 trident|📛 name_badge|🔰 beginner|⭕ o|✅ white_check_mark|☑️ ballot_box_with_check|✔️ heavy_check_mark|❌ x
+❎ negative_squared_cross_mark|➰ curly_loop|➿ loop|〽️ part_alternation_mark|✳️ eight_spoked_asterisk|✴️ eight_pointed_black_star|❇️ sparkle|©️ copyright|®️ registered|™️ tm|🫟 splatter|#️⃣ hash|*️⃣ keycap_star|0️⃣ zero
+1️⃣ one|2️⃣ two|3️⃣ three|4️⃣ four|5️⃣ five|6️⃣ six|7️⃣ seven|8️⃣ eight|9️⃣ nine|🔟 keycap_ten|🔠 capital_abcd|🔡 abcd|🔢 1234|🔣 symbols|🔤 abc|🅰️ a|🆎 ab|🅱️ b|🆑 cl|🆒 cool|🆓 free|ℹ️ information_source|🆔 id|Ⓜ️ m
+🆕 new|🆖 ng|🅾️ o2|🆗 ok|🅿️ parking|🆘 sos|🆙 up|🆚 vs|🈁 koko|🈂️ sa|🈷️ u6708|🈶 u6709|🈯 u6307|🉐 ideograph_advantage|🈹 u5272|🈚 u7121|🈲 u7981|🉑 accept|🈸 u7533|🈴 u5408|🈳 u7a7a|㊗️ congratulations|㊙️ secret
+🈺 u55b6|🈵 u6e80|🔴 red_circle|🟠 large_orange_circle|🟡 large_yellow_circle|🟢 large_green_circle|🔵 large_blue_circle|🟣 large_purple_circle|🟤 large_brown_circle|⚫ black_circle|⚪ white_circle|🟥 large_red_square
+🟧 large_orange_square|🟨 large_yellow_square|🟩 large_green_square|🟦 large_blue_square|🟪 large_purple_square|🟫 large_brown_square|⬛ black_large_square|⬜ white_large_square|◼️ black_medium_square
+◻️ white_medium_square|◾ black_medium_small_square|◽ white_medium_small_square|▪️ black_small_square|▫️ white_small_square|🔶 large_orange_diamond|🔷 large_blue_diamond|🔸 small_orange_diamond|🔹 small_blue_diamond
+🔺 small_red_triangle|🔻 small_red_triangle_down|💠 diamond_shape_with_a_dot_inside|🔘 radio_button|🔳 white_square_button|🔲 black_square_button|🏁 checkered_flag|🚩 triangular_flag_on_post|🎌 crossed_flags
+🏴 waving_black_flag|🏳️ waving_white_flag|🏳️‍🌈 rainbow-flag|🏳️‍⚧️ transgender_flag|🏴‍☠️ pirate_flag|🇦🇨 flag-ac|🇦🇩 flag-ad|🇦🇪 flag-ae|🇦🇫 flag-af|🇦🇬 flag-ag|🇦🇮 flag-ai|🇦🇱 flag-al|🇦🇲 flag-am
+🇦🇴 flag-ao|🇦🇶 flag-aq|🇦🇷 flag-ar|🇦🇸 flag-as|🇦🇹 flag-at|🇦🇺 flag-au|🇦🇼 flag-aw|🇦🇽 flag-ax|🇦🇿 flag-az|🇧🇦 flag-ba|🇧🇧 flag-bb|🇧🇩 flag-bd|🇧🇪 flag-be|🇧🇫 flag-bf|🇧🇬 flag-bg|🇧🇭 flag-bh|🇧🇮 flag-bi
+🇧🇯 flag-bj|🇧🇱 flag-bl|🇧🇲 flag-bm|🇧🇳 flag-bn|🇧🇴 flag-bo|🇧🇶 flag-bq|🇧🇷 flag-br|🇧🇸 flag-bs|🇧🇹 flag-bt|🇧🇻 flag-bv|🇧🇼 flag-bw|🇧🇾 flag-by|🇧🇿 flag-bz|🇨🇦 flag-ca|🇨🇨 flag-cc|🇨🇩 flag-cd|🇨🇫 flag-cf
+🇨🇬 flag-cg|🇨🇭 flag-ch|🇨🇮 flag-ci|🇨🇰 flag-ck|🇨🇱 flag-cl|🇨🇲 flag-cm|🇨🇳 cn flag-cn|🇨🇴 flag-co|🇨🇵 flag-cp|🇨🇶 flag-sark|🇨🇷 flag-cr|🇨🇺 flag-cu|🇨🇻 flag-cv|🇨🇼 flag-cw|🇨🇽 flag-cx|🇨🇾 flag-cy
+🇨🇿 flag-cz|🇩🇪 de flag-de|🇩🇬 flag-dg|🇩🇯 flag-dj|🇩🇰 flag-dk|🇩🇲 flag-dm|🇩🇴 flag-do|🇩🇿 flag-dz|🇪🇦 flag-ea|🇪🇨 flag-ec|🇪🇪 flag-ee|🇪🇬 flag-eg|🇪🇭 flag-eh|🇪🇷 flag-er|🇪🇸 es flag-es|🇪🇹 flag-et
+🇪🇺 flag-eu|🇫🇮 flag-fi|🇫🇯 flag-fj|🇫🇰 flag-fk|🇫🇲 flag-fm|🇫🇴 flag-fo|🇫🇷 fr flag-fr|🇬🇦 flag-ga|🇬🇧 gb uk flag-gb|🇬🇩 flag-gd|🇬🇪 flag-ge|🇬🇫 flag-gf|🇬🇬 flag-gg|🇬🇭 flag-gh|🇬🇮 flag-gi|🇬🇱 flag-gl
+🇬🇲 flag-gm|🇬🇳 flag-gn|🇬🇵 flag-gp|🇬🇶 flag-gq|🇬🇷 flag-gr|🇬🇸 flag-gs|🇬🇹 flag-gt|🇬🇺 flag-gu|🇬🇼 flag-gw|🇬🇾 flag-gy|🇭🇰 flag-hk|🇭🇲 flag-hm|🇭🇳 flag-hn|🇭🇷 flag-hr|🇭🇹 flag-ht|🇭🇺 flag-hu|🇮🇨 flag-ic
+🇮🇩 flag-id|🇮🇪 flag-ie|🇮🇱 flag-il|🇮🇲 flag-im|🇮🇳 flag-in|🇮🇴 flag-io|🇮🇶 flag-iq|🇮🇷 flag-ir|🇮🇸 flag-is|🇮🇹 it flag-it|🇯🇪 flag-je|🇯🇲 flag-jm|🇯🇴 flag-jo|🇯🇵 jp flag-jp|🇰🇪 flag-ke|🇰🇬 flag-kg
+🇰🇭 flag-kh|🇰🇮 flag-ki|🇰🇲 flag-km|🇰🇳 flag-kn|🇰🇵 flag-kp|🇰🇷 kr flag-kr|🇰🇼 flag-kw|🇰🇾 flag-ky|🇰🇿 flag-kz|🇱🇦 flag-la|🇱🇧 flag-lb|🇱🇨 flag-lc|🇱🇮 flag-li|🇱🇰 flag-lk|🇱🇷 flag-lr|🇱🇸 flag-ls
+🇱🇹 flag-lt|🇱🇺 flag-lu|🇱🇻 flag-lv|🇱🇾 flag-ly|🇲🇦 flag-ma|🇲🇨 flag-mc|🇲🇩 flag-md|🇲🇪 flag-me|🇲🇫 flag-mf|🇲🇬 flag-mg|🇲🇭 flag-mh|🇲🇰 flag-mk|🇲🇱 flag-ml|🇲🇲 flag-mm|🇲🇳 flag-mn|🇲🇴 flag-mo|🇲🇵 flag-mp
+🇲🇶 flag-mq|🇲🇷 flag-mr|🇲🇸 flag-ms|🇲🇹 flag-mt|🇲🇺 flag-mu|🇲🇻 flag-mv|🇲🇼 flag-mw|🇲🇽 flag-mx|🇲🇾 flag-my|🇲🇿 flag-mz|🇳🇦 flag-na|🇳🇨 flag-nc|🇳🇪 flag-ne|🇳🇫 flag-nf|🇳🇬 flag-ng|🇳🇮 flag-ni|🇳🇱 flag-nl
+🇳🇴 flag-no|🇳🇵 flag-np|🇳🇷 flag-nr|🇳🇺 flag-nu|🇳🇿 flag-nz|🇴🇲 flag-om|🇵🇦 flag-pa|🇵🇪 flag-pe|🇵🇫 flag-pf|🇵🇬 flag-pg|🇵🇭 flag-ph|🇵🇰 flag-pk|🇵🇱 flag-pl|🇵🇲 flag-pm|🇵🇳 flag-pn|🇵🇷 flag-pr|🇵🇸 flag-ps
+🇵🇹 flag-pt|🇵🇼 flag-pw|🇵🇾 flag-py|🇶🇦 flag-qa|🇷🇪 flag-re|🇷🇴 flag-ro|🇷🇸 flag-rs|🇷🇺 ru flag-ru|🇷🇼 flag-rw|🇸🇦 flag-sa|🇸🇧 flag-sb|🇸🇨 flag-sc|🇸🇩 flag-sd|🇸🇪 flag-se|🇸🇬 flag-sg|🇸🇭 flag-sh
+🇸🇮 flag-si|🇸🇯 flag-sj|🇸🇰 flag-sk|🇸🇱 flag-sl|🇸🇲 flag-sm|🇸🇳 flag-sn|🇸🇴 flag-so|🇸🇷 flag-sr|🇸🇸 flag-ss|🇸🇹 flag-st|🇸🇻 flag-sv|🇸🇽 flag-sx|🇸🇾 flag-sy|🇸🇿 flag-sz|🇹🇦 flag-ta|🇹🇨 flag-tc|🇹🇩 flag-td
+🇹🇫 flag-tf|🇹🇬 flag-tg|🇹🇭 flag-th|🇹🇯 flag-tj|🇹🇰 flag-tk|🇹🇱 flag-tl|🇹🇲 flag-tm|🇹🇳 flag-tn|🇹🇴 flag-to|🇹🇷 flag-tr|🇹🇹 flag-tt|🇹🇻 flag-tv|🇹🇼 flag-tw|🇹🇿 flag-tz|🇺🇦 flag-ua|🇺🇬 flag-ug|🇺🇲 flag-um
+🇺🇳 flag-un|🇺🇸 us flag-us|🇺🇾 flag-uy|🇺🇿 flag-uz|🇻🇦 flag-va|🇻🇨 flag-vc|🇻🇪 flag-ve|🇻🇬 flag-vg|🇻🇮 flag-vi|🇻🇳 flag-vn|🇻🇺 flag-vu|🇼🇫 flag-wf|🇼🇸 flag-ws|🇽🇰 flag-xk|🇾🇪 flag-ye|🇾🇹 flag-yt
+🇿🇦 flag-za|🇿🇲 flag-zm|🇿🇼 flag-zw|🏴󠁧󠁢󠁥󠁮󠁧󠁿 flag-england|🏴󠁧󠁢󠁳󠁣󠁴󠁿 flag-scotland|🏴󠁧󠁢󠁷󠁬󠁳󠁿 flag-wales`;
+let emojiMap;
+function emojiChar(name){
+  if(!emojiMap){
+    emojiMap=new Map();
+    for(const row of emojiTable.split(/[|\n]/)){const [char,...names]=row.split(" ");for(const n of names)emojiMap.set(n,char)}
+  }
+  return emojiMap.get(name);
+}
+// Keep times, addresses and keys such as 12:ab:34 literal: a name must stand on its own.
+function emojify(text){
+  return text.replace(/(^|[^A-Za-z0-9:])((?::[a-z0-9_+'-]+:)+)(?![A-Za-z0-9])/g,(all,before,run)=>{
+    let out="";
+    for(const [,name] of run.matchAll(/:([a-z0-9_+'-]+):/g)){
+      const tone=name.match(/^skin-tone-([2-6])$/);
+      out+=tone&&out?String.fromCodePoint(0x1f3f9+Number(tone[1])):emojiChar(name)||":"+name+":";
+    }
+    return before+out;
+  });
+}
+
+// ── content ───────────────────────────────────────────────────────────────
+// Turns one Slack message into what ClickUp will receive. Nothing is filtered by content:
+// keys, card numbers and serials travel exactly as they were written.
+
+const fileLimit=10;
+const maxFileBytes=500*1024*1024;
+const textLimit=39000;
+const inlineTypes=new Set(['image/png','image/jpeg','image/gif','image/webp']);
+const canRead='Slack’te User Token Scopes bölümüne files:read ekle. Çıkış yapıp Slack’i yeniden bağla.';
+
+// --- Slack text -----------------------------------------------------------
+const entity=s=>s.replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&amp;/g,'&');
+const linkText=(url,label)=>{
+  const bare=x=>x.replace(/^(https?:\/\/|mailto:|tel:)/i,'').replace(/\/$/,'');
+  if(!label||bare(label)===bare(url))return /^(mailto|tel):/i.test(url)?label||bare(url):url;
+  return label+' ('+url+')';
+};
+// Slack hides the names of private channels from non-members, so an unknown one stays unnamed.
+const channelRef=name=>name?'#'+name.replace(/^#/,''):'#özel-kanal';
+function token(x,people){
+  const cut=x.indexOf('|'),head=cut<0?x:x.slice(0,cut),label=cut<0?'':x.slice(cut+1);
+  if(head[0]==='@')return '@'+(people[head.slice(1)]||label||head.slice(1));
+  if(head[0]==='#')return channelRef(people[head.slice(1)]||label);
+  if(head[0]==='!'){
+    if(/^!(here|channel|everyone)$/.test(head))return '@'+head.slice(1);
+    return label||head.slice(1).split('^')[0];
+  }
+  return linkText(head,label);
+}
+function slackText(raw,people={}){
+  return String(raw||'').split(/(```[\s\S]*?```|`[^`\n]+`)/).map((part,i)=>{
+    const t=part.replace(/<([^<>]+)>/g,(all,x)=>token(x,people));
+    return entity(i%2?t:emojify(t));
+  }).join('').trim();
+}
+
+// Rich text keeps the author's characters apart from mentions and emoji, so it is preferred over "text".
+const marks=[['code','`'],['strike','~'],['italic','_'],['bold','*']];
+function styled(text,style){
+  if(!style||!text.trim())return text;
+  const [,before,core,after]=text.match(/^(\s*)([\s\S]*?)(\s*)$/);
+  let out=core;
+  for(const [name,mark] of marks)if(style[name])out=mark+out+mark;
+  return before+out+after;
+}
+function inline(e,people){
+  switch(e?.type){
+    case 'text':return styled(String(e.text??''),e.style);
+    case 'link':return linkText(String(e.url||''),e.text||'');
+    case 'emoji':{
+      if(typeof e.unicode==='string'&&/^[0-9a-f]+(-[0-9a-f]+)*$/i.test(e.unicode))return String.fromCodePoint(...e.unicode.split('-').map(h=>parseInt(h,16)));
+      return emojify(':'+e.name+':');
+    }
+    case 'user':return '@'+(people[e.user_id]||e.user_id);
+    case 'channel':return channelRef(people[e.channel_id]);
+    case 'usergroup':return '@'+(people[e.usergroup_id]||e.usergroup_id);
+    case 'broadcast':return '@'+(e.range||'channel');
+    case 'date':return e.fallback||slackDate(e.timestamp);
+    case 'color':return e.value||'';
+    default:return typeof e?.text==='string'?e.text:'';
+  }
+}
+const joined=(list,people)=>(list||[]).map(e=>inline(e,people)).join('');
+function richText(block,people){
+  const out=[],numbers=[];
+  for(const part of block.elements||[]){
+    if(part.type==='rich_text_list'){
+      const depth=part.indent||0;
+      numbers.length=depth+1;
+      let n=part.style==='ordered'?(part.offset??numbers[depth]??0):0;
+      for(const row of part.elements||[])out.push('  '.repeat(depth)+(part.style==='ordered'?++n+'. ':'• ')+joined(row.elements,people));
+      if(part.style==='ordered')numbers[depth]=n;
+      continue;
+    }
+    numbers.length=0;
+    const text=joined(part.elements,people);
+    if(part.type==='rich_text_preformatted')out.push('```\n'+text.replace(/\n$/,'')+'\n```');
+    else if(part.type==='rich_text_quote')out.push(text.replace(/\n$/,'').split('\n').map(l=>'> '+l).join('\n'));
+    else out.push(text.replace(/\n$/,''));
+  }
+  return out.join('\n');
+}
+// Cards written by apps: headers, sections, fields, context, images and tables.
+function cardText(blocks,people){
+  const out=[];
+  const say=t=>t&&out.push(slackText(t.text??t,people));
+  for(const b of blocks||[]){
+    if(b.type==='rich_text')out.push(richText(b,people));
+    else if(b.type==='image')out.push(linkText(String(b.image_url||b.slack_file?.url||''),b.title?.text||b.alt_text||''));
+    else if(b.type==='context')out.push((b.elements||[]).map(e=>slackText(e.text||e.alt_text||'',people)).filter(Boolean).join(' '));
+    else if(b.type==='table')out.push((b.rows||[]).map(r=>r.map(c=>c.type==='rich_text'?richText(c,people):slackText(c.text,people)).join(' | ')).join('\n'));
+    else{say(b.text);for(const f of b.fields||[])say(f)}
+  }
+  return out.filter(x=>x.trim()).join('\n');
+}
+function humanText(m,people){
+  const rich=(m.blocks||[]).filter(b=>b.type==='rich_text');
+  if(rich.length){
+    const text=rich.map(b=>richText(b,people)).join('\n').trim();
+    if(text)return text;
+  }
+  return slackText(m.text,people)||cardText(m.blocks,people).trim();
+}
+
+// --- Files ----------------------------------------------------------------
+function localFile(f){
+  return f&&/^F[A-Z0-9]+$/.test(f.id)&&!f.is_external&&f.mode!=='external'&&
+    f.filetype!=='remote'&&!f.external_url&&!f.is_tombstoned&&f.mode!=='tombstone'&&f.mode!=='hidden_by_limit';
+}
+function fileMime(f){
+  const m=String(f.mimetype||'').split(';')[0].trim().toLowerCase();
+  if(m==='image/jpg'||m==='image/pjpeg')return 'image/jpeg';
+  return /^[a-z0-9][a-z0-9.+_-]{0,100}\/[a-z0-9][a-z0-9.+_-]{0,160}$/.test(m)?m:'application/octet-stream';
+}
+function fileName(f){
+  const raw=String(f.name||f.title||f.id);
+  const label=raw.replace(/[\x00-\x1f\x7f"\\/\u202a-\u202e\u2066-\u2069]/g,'_').trim();
+  return label&&label!=='.'&&label!=='..'?label:'dosya-'+f.id;
+}
+// files: will be uploaded · links: live elsewhere (Drive, OneDrive) · lost: cannot be moved, with the reason
+function attachments(list){
+  const files=[],links=[],lost=[],seen=new Set();
+  for(const f of list){
+    if(!f||seen.has(f.id))continue;
+    seen.add(f.id);
+    const name=fileName(f);
+    if(f.mode==='tombstone'||f.is_tombstoned){lost.push({name:'Silinmiş dosya',why:'gone'});continue}
+    if(f.mode==='hidden_by_limit'){lost.push({name:'Slack planının gizlediği dosya',why:'limit'});continue}
+    if(!localFile(f)){
+      const url=f.external_url||f.url_private||f.permalink;
+      if(url)links.push('🔗 '+linkText(String(url),f.title||f.name||''));else lost.push({name,why:'access'});
+      continue;
+    }
+    const size=Number(f.size),pending=f.file_access==='check_file_info';
+    if(!pending&&(f.size==null||f.size===''||!Number.isSafeInteger(size)||size<0)){lost.push({name,why:'access'});continue}
+    if(size>maxFileBytes){lost.push({name,why:'big'});continue}
+    const mime=fileMime(f);
+    files.push({id:f.id,name,size:pending?-1:size,mime,updated:f.updated||f.timestamp||0,
+      inline:inlineTypes.has(mime)&&size!==0,legacy:inlineTypes.has(f.mimetype)&&size>0});
+  }
+  return {files,links,lost};
+}
+
+// --- Forwarded messages, app cards and link previews ----------------------
+function quoted(a,people){
+  // Slack asks the sender whether a private message may be shown. Undecided means hidden from others.
+  if(a.private_channel_prompt)return a.from_url?'↪ '+a.from_url:'';
+  const inner=(a.message_blocks||[]).flatMap(x=>x.message?.blocks||[]);
+  const text=humanText({blocks:inner,text:a.text},people)||slackText(a.fallback,people);
+  const who=people[a.author_id]||cleanName(a.author_name||a.author_subname);
+  const head='↪ '+['İletilen mesaj',who,stamp(String(a.ts))?slackDate(a.ts)+' TSİ':''].filter(Boolean).join(' · ');
+  return [head,...text.split('\n').filter((l,i,all)=>l||all.length>1).map(l=>'> '+l)].join('\n');
+}
+function appCard(a,people){
+  const lines=[a.pretext,a.author_name,a.title&&a.title_link?linkText(String(a.title_link),slackText(a.title,people)):a.title,a.text]
+    .filter(Boolean).map((t,i)=>i===2&&a.title_link?t:slackText(t,people));
+  for(const f of a.fields||[])lines.push([slackText(f.title,people),slackText(f.value,people)].filter(Boolean).join(': '));
+  const body=cardText(a.blocks,people);
+  if(body)lines.push(body);
+  if(a.image_url)lines.push(String(a.image_url));
+  return lines.filter(Boolean).join('\n')||slackText(a.fallback,people);
+}
+const shared=a=>a.is_share||a.is_msg_unfurl||a.is_reply_unfurl;
+
+// --- Message kinds --------------------------------------------------------
+// Slack's own notices about the conversation. Everything else is either moved or reported.
+const notices=/^(channel|group)_(archive|unarchive|join|leave|name|purpose|topic|convert_to_private|convert_to_public|posting_permissions)$|^(pinned_item|unpinned_item|reminder_add|message_changed|message_deleted|message_replied|ekm_access_denied|tombstone|bot_add|bot_remove|bot_enable|bot_disable|sh_room_created|sh_room_shared|huddle_thread|app_conversation_join|file_mention|document_mention|channel_canvas_updated|tabbed_canvas_updated)$/;
+const personal=new Set(['','file_share','me_message','thread_broadcast','reply_broadcast']);
+function kindOf(m,bots){
+  const sub=m.subtype||'';
+  if(notices.test(sub)||m.hidden)return 'system';
+  if(sub==='bot_message'||!slackUID(m.user)||m.user==='USLACKBOT'||bots?.has(m.user))return 'bot';
+  return personal.has(sub)?'person':'other';
+}
+const actorOf=m=>slackUID(m.user)?m.user:String(m.bot_id||'APP').replace(/[^A-Z0-9]/g,'').slice(0,20)||'APP';
+const appName=(m,people={})=>cleanName(m.username||m.bot_profile?.name||people[m.user]||'')||'Uygulama';
+
+const personName=(m,people)=>people[m.user]||cleanName(m.user_profile?.real_name||m.user_profile?.display_name)||m.user||'Bilinmeyen';
+
+// people: Slack id → name. bots: ids of app users. With "self" set the message is a private note without a header.
+function item(m,source){
+  check(stamp(m.ts),'Slack tarihi doğrulanamadı.');
+  const people=source.people||{},ts=m.ts,kind=kindOf(m,source.bots);
+  const parent=stamp(m.thread_ts)&&m.thread_ts!==ts?m.thread_ts:'';
+  const row={ts,kind,parent,date:slackDate(ts),author:kind==='bot'?appName(m,people)+' (uygulama)':personName(m,people),
+    thread:parent?' · Yanıt → '+slackDate(parent):'',body:'',files:[],lost:[],skip:'',code:''};
+  const stop=(code,why)=>({...row,code,skip:why});
+  if(kind==='system')return stop('system','Slack sistem kaydı');
+  const extra=m.attachments||[],forwarded=extra.filter(shared);
+  const {files,links,lost}=attachments([...(m.files||[]),...forwarded.flatMap(a=>a.files||[])]);
+  const cards=kind==='bot'||m.bot_id?extra.filter(a=>!shared(a)):[];
+  let main=humanText(m,people);
+  if(kind==='bot'){
+    const card=cardText(m.blocks,people).trim();
+    if(card&&!card.includes(main))main=[main,card].filter(Boolean).join('\n');else main=card||main;
+  }
+  if(m.subtype==='me_message'&&main)main='_'+main+'_';
+  const body=[main,...cards.map(a=>appCard(a,people)),...forwarded.map(a=>quoted(a,people)),...links].filter(x=>x.trim()).join('\n');
+  if(files.length>fileLimit)lost.push(...files.splice(fileLimit).map(f=>({name:f.name,why:'many'})));
+  if(kind==='other'&&!body&&!files.length)return stop('other','Desteklenmeyen Slack kaydı · '+m.subtype);
+  if(!body&&!files.length)return lost.some(x=>x.why!=='gone')?{...row,lost,empty:true}:stop(lost.length?'gone':'empty',lost.length?'Dosya Slack’te silinmiş':'Boş mesaj');
+  return {...row,body,files,lost:lost.filter(x=>x.why!=='gone')};
+}
+// "archive" marks messages posted by another account on behalf of someone who cannot sign in any more.
+function heading(row,source,{archive=false,threaded=false}={}){
+  if(source.self)return '';
+  return (archive?'Slack arşivi':'Slack')+(source.origin?' · '+source.origin:'')+' · '+row.author+' · '+row.date+' TSİ'+(threaded?'':row.thread);
+}
+const lostText={big:'boyut sınırını aşıyor',access:'Slack’te erişilemiyor',limit:'Slack planı gizliyor',many:'mesajdaki 10 ek sınırını aşıyor',refused:'ClickUp reddetti',missing:'Slack’ten indirilemedi',format:'dosya bozuk veya eksik'};
+
+// Long texts are split on line breaks, never inside a surrogate pair.
+function pieces(text,limit=textLimit){
+  const out=[];
+  while(text.length>limit){
+    let at=text.lastIndexOf('\n',limit);
+    if(at<limit/2)at=text.lastIndexOf(' ',limit);
+    if(at<limit/2)at=/[\ud800-\udbff]/.test(text[limit-1])?limit-1:limit;
+    out.push(text.slice(0,at));text=text.slice(at).replace(/^\n/,'');
+  }
+  return [...out,text];
+}
+// Markdown is only needed to embed files. A caption joins them in one message when it has
+// nothing Markdown could change; otherwise the exact text goes first as plain text.
+const plainEnough=t=>!/[\\`*~\[\]<>|&\n]|(^|\W)_|_(\W|$)|^\s*([#+=-]|\d+[.)])/.test(t);
+const escaped=t=>t.replace(/[\\`*_{}\[\]()<>#+!|~]/g,'\\$&');
+const same=(a,b)=>flat(a)===flat(b);
+const flat=s=>String(s??'').normalize('NFC').replace(/\\([!-/:-@[-`{-~])/g,'$1').replace(/\s+/g,' ').trim();
+
+// ── files ─────────────────────────────────────────────────────────────────
+// Copies one Slack file into ClickUp. Small files are buffered, large ones are streamed.
+
+// Several conversations move at once inside 128 MB of memory, and a buffered file exists in a few copies.
+const buffered=4*1024*1024;
+const attachmentID=x=>typeof x==='string'&&/^[A-Za-z0-9_.-]{1,200}$/.test(x);
+// "why" is a reason code: the message continues without this file and the file is reported.
+const lose=(why,detail,status)=>{throw Object.assign(new Stop('Dosya aktarılamadı.'),{why,detail,status})};
+const patience=size=>90000+Math.min(600000,Math.ceil(Math.max(0,size)/1048576)*2000);
+
+function fileURL(f){
+  for(const addr of [f.url_private_download,f.url_private]){
+    if(!addr)continue;
+    try{
+      const u=new URL(addr);
+      if(u.origin==='https://files.slack.com'&&!u.username&&!u.password&&
+         u.pathname.startsWith('/files-pri/')&&u.pathname.split('/')[2].endsWith('-'+f.id))return u.href;
+    }catch{}
+  }
+  lose('access','no trusted url');
+}
+// The bytes decide how an image is shown. A wrong extension must not stop the transfer.
+function sniff(a){
+  const head=(...n)=>n.every((v,i)=>a[i]===v),ascii=(pos,n)=>String.fromCharCode(...a.slice(pos,pos+n));
+  if(head(137,80,78,71,13,10,26,10))return 'image/png';
+  if(head(255,216,255))return 'image/jpeg';
+  if(['GIF87a','GIF89a'].includes(ascii(0,6)))return 'image/gif';
+  if(ascii(0,4)==='RIFF'&&ascii(8,4)==='WEBP')return 'image/webp';
+  return '';
+}
+function settleType(pic,chunks){
+  if(!pic.inline)return;
+  const head=new Uint8Array(12);
+  let used=0;
+  for(const c of chunks){if(used>11)break;head.set(c.subarray(0,12-used),used);used+=c.byteLength}
+  const real=sniff(head);
+  if(real)pic.mime=real;else{pic.inline=false;pic.mime='application/octet-stream'}
+}
+async function download(token,f,pic){
+  const url=fileURL(f);
+  let res;
+  try{res=await timed(url,{headers:{Authorization:'Bearer '+token}},patience(pic.size))}
+  catch{throw Object.assign(new Stop('Slack dosyası indirilemedi.'),{transient:true,detail:'file download'})}
+  if(res.status!==200)discard(res);
+  if(res.status===429)throw Object.assign(new Stop('Slack dosya kotası doldu.'),{wait:Number(res.headers.get('Retry-After'))||60});
+  if(res.status>=500)throw Object.assign(new Stop('Slack dosyası indirilemedi. HTTP '+res.status),{transient:true,status:res.status,detail:'file download'});
+  if(res.status!==200||!res.body)lose(res.status===404||res.status===410?'missing':'access','slack file',res.status);
+  const type=(res.headers.get('content-type')||'').split(';')[0].trim().toLowerCase();
+  const html=type==='text/html'||type==='application/xhtml+xml';
+  // A sign-in page instead of the file means the token may not read it.
+  if(html&&type!==pic.mime&&!/\.x?html?$/i.test(pic.name)&&!/^(quip|canvas|docs|space)$/.test(f.mode||f.filetype||'')){discard(res);lose('access','login page')}
+  // A canvas arrives as a web page without an extension. With one it opens after the move.
+  if(html&&!/\.\w{1,8}$/.test(pic.name)){pic.name+='.html';pic.mime='text/html'}
+  const declared=res.headers.get('content-encoding')?0:Number(res.headers.get('content-length')||0);
+  if(declared>maxFileBytes){discard(res);lose('big','size '+declared)}
+  return {body:res.body,size:declared||pic.size};
+}
+async function readAll(body,limit){
+  const reader=body.getReader(),chunks=[];
+  let used=0;
+  while(true){
+    const {done,value}=await reader.read();
+    if(done)return {chunks,used};
+    used+=value.byteLength;
+    if(used>limit){await reader.cancel().catch(()=>{});lose('big','size '+used)}
+    chunks.push(value);
+  }
+}
+// Cloudflare streams large downloads directly into a fixed-size multipart body.
+async function streamFile(body,pic,size,target,headers){
+  const boundary='----migration'+rand();
+  const reader=body.getReader(),prefix=[];
+  let used=0;
+  try{
+    while(used<12){
+      const {value,done}=await reader.read();
+      if(done)lose('format','short file');
+      prefix.push(value);used+=value.byteLength;
+    }
+  }catch(e){await reader.cancel().catch(()=>{});throw e}
+  finally{reader.releaseLock()}
+  settleType(pic,prefix);
+  const start=enc.encode('--'+boundary+'\r\nContent-Disposition: form-data; name="attachment"; filename="'+pic.name+'"\r\nContent-Type: '+pic.mime+'\r\n\r\n');
+  const end=enc.encode('\r\n--'+boundary+'--\r\n');
+  const data=new FixedLengthStream(start.byteLength+size+end.byteLength);
+  const ac=new AbortController();
+  const pump=async()=>{
+    try{
+      const first=data.writable.getWriter();
+      try{await first.write(start);for(const chunk of prefix)await first.write(chunk)}finally{first.releaseLock()}
+      await body.pipeTo(data.writable,{preventClose:true,signal:ac.signal});
+      const last=data.writable.getWriter();
+      try{await last.write(end);await last.close()}finally{last.releaseLock()}
+    }catch{
+      await data.writable.abort().catch(()=>{});
+      throw Object.assign(new Stop('Dosya akışı tamamlanmadı.'),{transient:true,detail:'file stream'});
+    }
+  };
+  try{
+    const [response]=await Promise.all([requestJSON(target,{method:'POST',
+      headers:{...headers,'Content-Type':'multipart/form-data; boundary='+boundary},body:data.readable},'ClickUp dosya yükleme',patience(size)),pump()]);
+    return response;
+  }catch(e){
+    ac.abort();
+    if(!body.locked)await body.cancel().catch(()=>{});
+    if(!data.readable.locked)await data.readable.cancel().catch(()=>{});
+    throw e;
+  }
+}
+// Returns the ClickUp attachment id. An upload that already succeeded is reused after a retry.
+async function uploadFile({db,reader,writer,workspace,target,key},m,pic){
+  const k=await hash(JSON.stringify(['upload-3',key,target,writer.click,pic.id]));
+  const old=(await db.prepare('SELECT state FROM sent WHERE k=?').bind(k).first())?.state;
+  if(old?.startsWith('file:')&&attachmentID(old.slice(5)))return old.slice(5);
+  let f=[...(m.files||[]),...(m.attachments||[]).flatMap(a=>a.files||[])].find(x=>x?.id===pic.id);
+  if(pic.size<0||!f?.url_private_download&&!f?.url_private){
+    try{f=(await stCall(reader,'files.info',{file:pic.id})).file}
+    catch(e){if(e.rejected)lose('access',e.code);throw e}
+    if(f?.id!==pic.id||!localFile(f))lose('access','files.info');
+    pic.size=Number(f.size)||0;pic.mime=fileMime(f);pic.name=fileName(f);
+  }
+  const endpoint='https://api.clickup.com/api/v3/workspaces/'+workspace+'/chat_channels/'+target+'/attachments';
+  const headers={Authorization:'Bearer '+writer.ct,Accept:'application/json'};
+  const {body,size}=await download(reader,f,pic);
+  let res;
+  try{
+    if(size>buffered&&typeof FixedLengthStream==='function')res=await streamFile(body,pic,size,endpoint,headers);
+    else{
+      let got;
+      try{got=await readAll(body,maxFileBytes)}
+      catch(e){if(e.why)throw e;throw Object.assign(new Stop('Slack dosyası yarıda kesildi.'),{transient:true,detail:'file stream'})}
+      settleType(pic,got.chunks);
+      const form=new FormData();
+      form.append('attachment',new Blob(got.chunks,{type:pic.mime}),pic.name);
+      got.chunks.length=0;
+      res=await requestJSON(endpoint,{method:'POST',headers,body:form},'ClickUp dosya yükleme',patience(got.used));
+    }
+  }catch(e){
+    // Signed out or unknown channel is about the account or the target, not about this file.
+    if(e.rejected&&![401,404].includes(e.status))lose(e.status===413?'big':'refused',e.detail,e.status);
+    throw e;
+  }
+  const root=res.data??res,obj=root.attachment??root.attachments?.[0]??root[0]??root,id=obj?.id??obj?.attachment_id;
+  if(!attachmentID(id))throw Object.assign(new Stop('ClickUp ek kimliği alınamadı.'),{transient:true,detail:'attachment id'});
+  await db.prepare('INSERT OR REPLACE INTO sent(k,state) VALUES(?,?)').bind(k,'file:'+id).run();
+  return id;
+}
+const embed=(pic,id,n)=>(pic.inline?'![Görsel ':'[Dosya ')+n+'](#attachment#'+id+')';
+
+// Match only attachment references returned for this message. Never open signed links.
+function hasFiles(msg,ids){
+  const found=new Set();
+  const exact=value=>{if(typeof value==='string'&&ids.includes(value))found.add(value)};
+  function link(raw){
+    if(typeof raw!=='string'||!raw||raw.length>16000)return;
+    if(raw.startsWith('#attachment#')){exact(raw.slice(12));return}
+    let url;
+    try{url=new URL(raw.replaceAll('&amp;','&'))}catch{return}
+    if(url.protocol!=='https:'||!(url.hostname==='clickup.com'||url.hostname.endsWith('.clickup.com')||url.hostname.endsWith('.clickup-attachments.com')))return;
+    for(const part of url.pathname.split('/')){
+      let value;
+      try{value=decodeURIComponent(part)}catch{continue}
+      exact(value);exact(value.replace(/\.[a-z0-9_+-]{1,32}$/i,''));
+    }
+    for(const k of ['id','attachment','attachmentId','attachment_id','file_id','fileId'])exact(url.searchParams.get(k));
+  }
+  function walk(a){
+    if(Array.isArray(a)){a.forEach(walk);return}
+    if(typeof a==='string'){exact(a);link(a);return}
+    if(!a||typeof a!=='object')return;
+    for(const k of ['id','attachment_id','attachmentId','file_id','fileId'])exact(a[k]);
+    for(const k of ['url','url_w_query','download_url','src','link','thumbnail_url'])link(a[k]);
+    if(a.attachment)walk(a.attachment);
+    if(a.file)walk(a.file);
+  }
+  for(const list of [msg.attachments,msg.attachment_ids,msg.inline_attachments,msg.files,msg.images]){
+    if(Array.isArray(list))list.forEach(walk);
+    else if(list&&typeof list==='object'){walk(list);for(const [key,value] of Object.entries(list)){exact(key);walk(value)}}
+  }
+  if(typeof msg.content==='string')for(const match of msg.content.matchAll(/(?:^|[^\\])!?\[[^\]\n]*\]\(<?([^\s)>]+)>?/gm))link(match[1]);
+  return ids.every(id=>found.has(id));
+}
+
+// ── deliver ───────────────────────────────────────────────────────────────
+// Delivers one Slack message exactly once. The receipt in "sent" is claimed before the request and
+// settled after it, so a lost answer is looked up in ClickUp instead of being sent again blindly.
+
+const settleAfter=30;   // seconds before an unanswered request is looked up
+const resendAfter=75;   // seconds before a message that is certainly absent may be sent again
+const receiptKey=(owner,ts)=>hash(JSON.stringify([owner,ts]));
+const messageAuthor=msg=>msg.user_id??msg.creator_id??msg.user?.id??msg.creator?.id??msg.author?.id??msg.author_id;
+const chat=job=>'v3/workspaces/'+job.workspace+'/chat/';
+
+// What is still missing, judging by the receipt. Older releases used several closing states.
+function outstanding(state,files,miss=''){
+  if(!state)return {text:true,files};
+  if(state==='done')return {files};
+  if(state==='done:image'||state==='done:manual')return {files:files.filter(f=>!f.legacy)};
+  if(state==='done:files'||state==='done:manualfiles')return {files:miss?files.filter(f=>miss.split(',').includes(f.id)):[]};
+  return {open:true,files};
+}
+const finished=state=>/^done:(files|manualfiles)$/.test(state||'');
+
+const receipt='s.state,p.msg,p.at,p.prior,p.miss FROM';
+const load=async(db,k)=>await db.prepare('SELECT '+receipt+' (SELECT ? AS k) q LEFT JOIN sent s ON s.k=q.k LEFT JOIN mc_posts p ON p.k=q.k').bind(k).first()||{};
+// Receipts of many messages with one query. Only a hint: the claim checks the state again.
+async function loadMany(db,keys){
+  const rows=(await db.prepare('SELECT q.value k,'+receipt+' json_each(?) q LEFT JOIN sent s ON s.k=q.value LEFT JOIN mc_posts p ON p.k=q.value').bind(JSON.stringify(keys)).all()).results;
+  return new Map(rows.map(r=>[r.k,r]));
+}
+// One claim per message. It only succeeds while the run and the author's permission are still valid.
+async function claim(job,writer,k,ts,to,prior){
+  const rules=[job.live?.(),writer.live?.(ts)].filter(Boolean),valid=['1',...rules.map(r=>r.sql)].join(' AND '),args=rules.flatMap(r=>r.args);
+  const before=prior?'EXISTS(SELECT 1 FROM sent WHERE k=? AND state=?)':'NOT EXISTS(SELECT 1 FROM sent WHERE k=?)',was=prior?[k,prior]:[k];
+  const db=job.db,done=await db.batch([
+    db.prepare('INSERT INTO mc_posts(k,at,prior) SELECT ?,?,? WHERE '+before+' AND '+valid+' ON CONFLICT(k) DO UPDATE SET at=excluded.at,prior=excluded.prior').bind(k,now(),prior||'',...was,...args),
+    prior?db.prepare('UPDATE sent SET state=? WHERE k=? AND state=? AND '+valid).bind(to,k,prior,...args)
+      :db.prepare('INSERT INTO sent(k,state) SELECT ?,? WHERE '+before+' AND '+valid).bind(k,to,k,...args)
+  ]);
+  if(done[1].meta.changes===1)return;
+  const state=(await load(db,k)).state;
+  if((state||'')!==(prior||''))throw Object.assign(new Stop('Bu mesaj şu anda başka bir işlemde.'),{again:10,taken:true});
+  throw Object.assign(new Stop('Aktarım durduruldu veya yazar izni kalktı.'),{lost:true});
+}
+const release=(job,k,from,prior)=>(prior?job.db.prepare('UPDATE sent SET state=? WHERE k=? AND state=?').bind(prior,k,from)
+  :job.db.prepare('DELETE FROM sent WHERE k=? AND state=?').bind(k,from)).run();
+const settle=(job,k,state,msg,miss='')=>job.db.batch([
+  job.db.prepare('INSERT OR REPLACE INTO sent(k,state) VALUES(?,?)').bind(k,state),
+  job.db.prepare("INSERT INTO mc_posts(k,msg,at,miss) VALUES(?,?,?,?) ON CONFLICT(k) DO UPDATE SET msg=CASE WHEN mc_posts.msg='' OR excluded.msg='' THEN mc_posts.msg||excluded.msg ELSE mc_posts.msg END,miss=excluded.miss").bind(k,msg||'',now(),miss)
+]);
+
+async function post(job,writer,k,ts,prior,to,body,parent,flatBody){
+  await claim(job,writer,k,ts,to,prior);
+  const send=async(path,label,content)=>{
+    const res=await cuCall(writer.ct,path,label,{type:'message',...body,content}),msg=res.data??res;
+    if(!clickID(String(msg.id??'')))throw Object.assign(new Stop('ClickUp mesaj kimliği alınamadı.'),{transient:true,detail:'message id'});
+    return {...msg,id:String(msg.id)};
+  };
+  try{
+    if(parent){
+      try{return await send(chat(job)+'messages/'+parent+'/replies','yanıt gönderimi',body.content)}
+      // The thread cannot take replies. The refusal is certain, so the message goes to the conversation itself.
+      catch(e){if(!e.rejected||![400,404].includes(e.status))throw e}
+      delete body.send_reply_to_channel;
+      return await send(chat(job)+'channels/'+job.target+'/messages','mesaj gönderimi',flatBody);
+    }
+    return await send(chat(job)+'channels/'+job.target+'/messages','mesaj gönderimi',body.content);
+  }catch(e){
+    if(e.wait||e.rejected)await release(job,k,to,prior);
+    else if(e.transient)e.again=settleAfter;   // the claim stays: the message may exist
+    throw e;
+  }
+}
+// Returns the message, null when it is certainly absent, undefined when the list was inconclusive.
+async function find(job,writer,since,match,parent,format){
+  for(const path of [parent&&'messages/'+parent+'/replies','channels/'+job.target+'/messages'].filter(Boolean)){
+    let cursor='',sure=false;
+    for(let n=0;n<8&&!sure;n++){
+      const j=await cuCall(writer.ct,chat(job)+path+'?limit=100&content_format='+encodeURIComponent(format)+(cursor?'&cursor='+encodeURIComponent(cursor):''),'gönderim kontrolü');
+      const rows=rowsOf(j,path.endsWith('replies')?'replies':'messages');
+      const hit=rows.find(r=>String(messageAuthor(r))===writer.click&&match(r));
+      if(hit)return hit;
+      const dates=rows.map(r=>Number(r.date)).filter(Boolean);
+      cursor=nextCursor(j);
+      sure=!cursor||dates.length>1&&dates[0]>=dates.at(-1)&&dates.at(-1)<since*1000;
+    }
+    if(!sure)return undefined;
+  }
+  return null;
+}
+const samePerson=(msg,writer)=>{
+  const who=messageAuthor(msg);
+  if(who!=null&&String(who)!==writer.click)throw Object.assign(new Stop('Mesaj beklenen ClickUp hesabından gitmedi. Aktarım durduruldu.'),{identity:true});
+};
+// ClickUp answered with an id, so the message exists. This only notices when it looks different.
+async function readBack(job,writer,msg,looksRight,format){
+  samePerson(msg,writer);
+  if(looksRight(msg))return true;
+  // An answer without the text is opened again a few times per run. Doing it always would halve the speed.
+  if(msg.content===undefined&&(job.opened=(job.opened||0)+1)>3)return true;
+  try{
+    const r=await cuCall(writer.ct,chat(job)+'messages/'+msg.id+'?content_format='+encodeURIComponent(format),'gönderim doğrulaması'),fresh=r.data??r;
+    samePerson(fresh,writer);
+    return looksRight(fresh);
+  }catch(e){if(e.identity)throw e;return true}
+}
+
+// An earlier attempt never got an answer. Look it up before doing anything else.
+async function resume(job,writer,k,known,match,parent,format){
+  const age=now()-known.at;
+  if(age<settleAfter)throw Object.assign(new Stop('Önceki isteğin sonucu bekleniyor.'),{again:settleAfter-age});
+  const hit=await find(job,writer,known.at-120,match,parent,format);
+  if(hit)return {hit};
+  if(hit===undefined)return {unsure:true};
+  if(age<resendAfter)throw Object.assign(new Stop('Önceki isteğin sonucu kontrol ediliyor.'),{again:resendAfter-age});
+  await release(job,k,known.state,known.prior);
+  return {gone:true};
+}
+
+// A 2.x release stopped here without an answer and did not note when. Its message is looked for in the
+// whole conversation, which is read once per run. Found means delivered, certainly absent means it can be
+// sent. A message from the same second with another text stays a question for a person.
+async function resumeOld(job,writer,k,known,m,row,parent,format){
+  const age=now()-(job.born||0);
+  if(age<300)throw Object.assign(new Stop('Önceki sürümün son isteği bekleniyor.'),{again:300-age});
+  const starts=[(m.text||'').replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&amp;/g,'&'),row.body].map(t=>flat(t).slice(0,80));
+  const compare=x=>{
+    const [first,...rest]=String(x.content??'').split('\n'),text=flat(rest.join('\n'));
+    if(job.source.self)return starts.includes(flat(x.content).slice(0,80))?2:0;
+    if(!/^\W*Slack/.test(first)||!flat(first).includes(row.date))return 0;
+    return starts.some(s=>s?text.startsWith(s):flat(first).includes(flat(row.author)))?2:1;
+  };
+  let doubt=false;
+  for(const path of [parent&&'messages/'+parent+'/replies','channels/'+job.target+'/messages'].filter(Boolean)){
+    const read=(job.whole??={})[path+format]??=await readWhole(job,writer,path,format);
+    for(const x of read.rows){const how=compare(x);if(how===2)return {hit:x};if(how)doubt=true}
+    doubt||=!read.all;
+  }
+  if(doubt)return {unsure:true};
+  await release(job,k,known.state,'');
+  return {gone:true};
+}
+async function readWhole(job,writer,path,format){
+  const rows=[];let cursor='';
+  for(let n=0;n<40;n++){
+    const j=await cuCall(writer.ct,chat(job)+path+'?limit=100&content_format='+encodeURIComponent(format)+(cursor?'&cursor='+encodeURIComponent(cursor):''),'gönderim kontrolü');
+    rows.push(...rowsOf(j,path.endsWith('replies')?'replies':'messages'));
+    cursor=nextCursor(j);
+    if(!cursor)return {rows,all:true};
+  }
+  return {rows,all:false};
+}
+
+// Result: {state:'ok'|'skip'|'fix', note, msg}. A note on "ok" asks for a glance, "fix" needs a decision.
+// Throws with wait, again, transient, lost, identity or status for the caller to schedule.
+async function deliver(job,m,pickWriter,hint){
+  const row=item(m,job.source),{db,source}=job;
+  if(row.skip)return {state:'skip',note:row.code};
+  const k=await receiptKey(job.owner,row.ts);
+  let known=hint||await load(db,k),state=known.state||'';
+  if(state==='done:manualfiles'||finished(state)&&!known.miss&&!row.lost.length)return {state:'ok',note:'',old:true,msg:known.msg||''};
+  if(state==='done'&&!row.files.length&&!row.lost.length&&pieces(row.body).length===1)return {state:'ok',note:'',old:true,msg:known.msg||''};
+  const writer=await pickWriter(row,m);
+  const parent=row.parent?await job.parentID?.(row.parent)||'':'';
+  const head=(threaded,extra='')=>{const h=heading(row,source,{archive:writer.archive,threaded});return h?h+extra:''};
+  const join=(h,b)=>[h,b].filter(Boolean).join('\n');
+  const broadcast=parent&&m.subtype==='thread_broadcast'?{send_reply_to_channel:true}:{};
+  const notes=[];
+  // Receipts that already name a ClickUp message are proof enough. Only the id has to be kept for replies.
+  const named=state.match(/^verify(files|img)?:([A-Za-z0-9_-]+)/);
+  if(named){
+    state=named[1]==='files'?'done:files':named[1]==='img'?'done:image':'done';
+    await settle(job,k,state,named[2]);known.msg=named[2];
+  }
+  const fileJob={db,reader:job.reader,writer,workspace:job.workspace,target:job.target,key:k};
+  const lost=[...row.lost];
+  async function upload(list){
+    const got=[];
+    for(const pic of list){
+      try{got.push([pic,await uploadFile(fileJob,m,pic)])}
+      catch(e){if(!e.why)throw e;lost.push({id:pic.id,name:pic.name,why:e.why});job.notice?.('file',e)}
+    }
+    return got;
+  }
+  const refs=got=>got.map(([pic,id],i)=>embed(pic,id,i+1)).join('\n');
+  const missing=()=>lost.filter(x=>x.id).map(x=>x.id).join(',');
+
+  const text=t=>join(head(t),row.body);
+  if(state==='sending'||state==='pending'){
+    const r=!known.at?await resumeOld(job,writer,k,known,m,row,parent,'text/plain'):await resume(job,writer,k,known,x=>same(x.content,text(true))||same(x.content,text(false))||
+      !source.self&&flat(x.content).startsWith(flat(text(!!parent)).slice(0,160)),parent,'text/plain');
+    if(r.unsure)return {state:'fix',note:'unsure'};
+    if(r.hit){known.msg=String(r.hit.id);await settle(job,k,state='done',known.msg)}else state='';
+  }
+  if(state==='sending:image'&&!known.at){
+    // Older releases sent pictures and documents of one message in two steps. Both kinds together cannot be told apart.
+    const r=new Set(row.files.map(f=>!!f.legacy)).size>1?{unsure:true}:await resumeOld(job,writer,k,known,m,row,parent,'text/md');
+    if(r.unsure||r.hit&&!/attachment/i.test(JSON.stringify([r.hit.content,r.hit.attachments])))return {state:'fix',note:'unsure'};
+    if(r.hit){known.msg=String(r.hit.id);await settle(job,k,'done:files',known.msg,missing());return close()}
+    state='';known={};
+  }
+  if(state==='sending:image'){
+    // Attachment ids are unique to this message, so a single match identifies it.
+    const tried=await upload(outstanding(known.prior||'',row.files,known.miss).files);
+    const r=tried.length?await resume(job,writer,k,known,x=>tried.some(([,id])=>hasFiles(x,[id])),parent,'text/md'):{unsure:true};
+    if(r.unsure)return {state:'fix',note:'unsure'};
+    if(r.hit){
+      known.miss=[...lost.filter(x=>x.id).map(x=>x.id),...tried.filter(([,id])=>!hasFiles(r.hit,[id])).map(([pic])=>pic.id)].join(',');
+      await settle(job,k,state='done:files',known.prior?'':String(r.hit.id),known.miss);
+      if(!known.miss)return close();
+    }else state=known.prior||'';
+    lost.length=0;lost.push(...row.lost);
+  }
+  let todo=outstanding(state,row.files,known.miss),got=null;
+  if(todo.open)return {state:'fix',note:'unsure'};
+
+  if(todo.text){
+    const parts=pieces(row.body);
+    if(todo.files.length&&parts.length===1&&plainEnough(row.body)){
+      got=await upload(todo.files);
+      if(got.length){
+        const content=t=>join(join(escaped(head(t)),row.body),'\n'+refs(got)).trim();
+        const msg=await post(job,writer,k,row.ts,'','sending:image',{content_format:'text/md',content:content(true),...broadcast},parent,content(false));
+        known.msg=msg.id;
+        await settle(job,k,'done:files',msg.id,missing());
+        if(!await readBack(job,writer,msg,x=>hasFiles(x,got.map(g=>g[1])),'text/md'))notes.push('refs');
+        return close();
+      }
+      if(!row.body)return close();
+    }
+    if(!row.body&&!todo.files.length)return close();
+    if(row.body){
+      const body=t=>join(head(t,parts.length>1?' · 1/'+parts.length:''),parts[0]);
+      const msg=await post(job,writer,k,row.ts,'','sending',{content_format:'text/plain',content:body(!!parent),...broadcast},parent,body(false));
+      await settle(job,k,state='done',msg.id);known={...known,msg:msg.id};
+      if(!await readBack(job,writer,msg,x=>same(x.content,body(true))||same(x.content,body(false)),'text/plain'))notes.push('differs');
+    }
+  }
+  // Parts of a very long message have their own receipts, so an interruption repeats nothing.
+  const parts=known.msg&&row.body?pieces(row.body):[];
+  for(let n=1;n<parts.length;n++){
+    const pk=await hash(JSON.stringify([job.owner,row.ts,'part',n])),p=await load(db,pk);
+    if(p.state==='done')continue;
+    const content=join(head(true,' · '+(n+1)+'/'+parts.length),parts[n]);
+    if(p.state){
+      const r=await resume(job,writer,pk,p,x=>same(x.content,content),parent,'text/plain');
+      if(r.unsure)return {state:'fix',note:'unsure'};
+      if(r.hit){await settle(job,pk,'done',String(r.hit.id));continue}
+    }
+    const msg=await post(job,writer,pk,row.ts,'','sending',{content_format:'text/plain',content},parent,content);
+    await settle(job,pk,'done',msg.id);
+  }
+  if(todo.files.length){
+    got??=await upload(todo.files);
+    if(got.length){
+      // Files on their own message carry the author line too, so they stay readable after a later retry.
+      const content=t=>join(escaped(head(t,row.body?' · ekler':'')),'\n'+refs(got)).trim();
+      const msg=await post(job,writer,k,row.ts,state,'sending:image',{content_format:'text/md',content:content(true),...broadcast},parent,content(false));
+      if(!row.body)known.msg=msg.id;
+      await settle(job,k,'done:files',row.body?'':msg.id,missing());
+      if(!await readBack(job,writer,msg,x=>hasFiles(x,got.map(g=>g[1])),'text/md'))notes.push('refs');
+    }
+  }
+  return close();
+
+  function close(){
+    if(!lost.length)return {state:'ok',note:notes[0]||'',msg:known.msg||''};
+    const names=job.names===false?lost.length+' dosya':lost.map(x=>x.name).join(', ');
+    return {state:'fix',note:'file|'+names.slice(0,240)+' · '+lostText[lost[0].why],msg:known.msg||''};
+  }
+}
+
+// A person looked at ClickUp: close the receipt, or allow the message to be sent again.
+async function decide(db,owner,ts,how){
+  const k=await receiptKey(owner,ts),known=await load(db,k),state=known.state||'';
+  if(how==='seen'){
+    await settle({db},k,'done:manualfiles','','');
+    return 'ok';
+  }
+  check(how==='resend','Geçersiz seçim.');
+  check(!known.at||now()-known.at>=settleAfter,'Önceki istek henüz sonuçlanmadı. Yarım dakika sonra dene.');
+  if(state==='sending'||state==='pending')await db.prepare('DELETE FROM sent WHERE k=? AND state=?').bind(k,state).run();
+  else if(state==='sending:image')await release({db},k,state,known.prior);
+  return 'new';
+}
+
+// ── directory ─────────────────────────────────────────────────────────────
+// Who is who in both products. Accounts are matched by company e-mail address only.
+
+const cache=new WeakMap(),channelNames=new WeakMap();
+// Names of public channels, for mentions inside messages.
+async function publicChannels(key,s){
+  const hit=channelNames.get(key);
+  if(hit&&hit.until>now())return hit.names;
+  const names={};
+  for(const c of await slackPages(s.st,'conversations.list',{types:'public_channel',exclude_archived:'false'},'channels'))if(c.is_private===false&&c.name)names[c.id]=cleanName(c.name);
+  channelNames.set(key,{names,until:now()+600});
+  return names;
+}
+async function directory(env,s,fresh=false){
+  const key=env.DB.raw??env.DB,space=scopeOf(s),hit=cache.get(key);
+  if(!fresh&&hit?.space===space&&hit.until>now())return hit;
+  const [users,teams,channels]=await Promise.all([slackPages(s.st,'users.list',{},'members'),cuCall(s.ct,'v2/team','üye eşleştirme'),publicChannels(key,s)]);
+  const members=teams.teams?.find(t=>String(t.id)===s.workspace)?.members;
+  check(Array.isArray(members),'ClickUp hesap listesi alınamadı.');
+  const clickBy=new Map(),mailBy=new Map(),nameBy=new Map();
+  for(const m of members){
+    const email=mail(m.user?.email),id=String(m.user?.id??'');
+    if(!/^\d+$/.test(id))continue;
+    nameBy.set(id,cleanName(m.user.username)||email||id);
+    if(!email)continue;
+    mailBy.set(id,email);
+    clickBy.set(email,clickBy.has(email)?null:id);   // two accounts with one address match nobody
+  }
+  const people=new Map(),names={...channels},bots=new Set(['USLACKBOT']);
+  for(const u of users){
+    if(!slackUID(u.id))continue;
+    if(u.is_bot||u.is_app_user||u.id==='USLACKBOT')bots.add(u.id);
+    const email=mail(u.profile?.email),name=cleanName(u.profile?.real_name||u.real_name||u.profile?.display_name||u.name)||u.id;
+    names[u.id]=name;
+    const outside=!!u.is_stranger||!!u.team_id&&u.team_id!==s.team||!u.deleted&&!colleague(email,s);
+    people.set(u.id,{uid:u.id,name,email,active:!u.deleted,bot:bots.has(u.id),outside,click:!u.deleted&&!outside&&clickBy.get(email)||''});
+  }
+  const dir={space,until:now()+60,people,names,bots,mailBy,nameBy};
+  cache.set(key,dir);
+  return dir;
+}
+// Empty when the person can sign in and approve. Otherwise the reason their messages go through the archive account.
+function whyArchive(dir,uid,members){
+  const p=dir.people.get(uid);
+  if(!p)return 'unknown';
+  if(p.bot)return 'bot';
+  if(!p.active)return 'left';
+  if(p.outside)return 'outside';
+  if(!p.click)return 'noclick';
+  return members&&!members.has(uid)?'notmember':'';
+}
+
+// ── grants ────────────────────────────────────────────────────────────────
+// Permissions. A channel permission covers one channel, a DM permission covers the author's own
+// messages in shared conversations. Both last seven days from approval and can be withdrawn at any time.
+
+// 7d-v2: permissions include messages written while they are valid and let the approving
+// member's account post for people who cannot sign in any more.
+const consentVersion='7d-v2';
+const currentTerms=2;
+const dmSource='dm';
+function checkConsent(input){
+  check(input.approved===true&&input.consentVersion===consentVersion,'İzin koşulları güncellendi. Sayfayı yenileyip izni tekrar onayla.');
+}
+const context=(env,j)=>JSON.stringify([env.APP_ORIGIN,j.space,j.id,j.actor,j.source,j.label,j.priv,j.expiry,j.cutoff]);
+async function openGrant(env,j){
+  let x;
+  try{x=await openValue(env.MIGRATION_KEY,context(env,j),j.secret)}
+  catch{throw Object.assign(new Stop('Kayıtlı izin açılamadı.'),{login:true})}
+  if(x.uid!==j.actor||!allowed(env,x.email)||scopeOf(x)!==j.space)throw Object.assign(new Stop('Kayıtlı izin bu hesapla eşleşmiyor.'),{login:true});
+  return x;
+}
+async function addGrant(env,s,{source,label,priv,allowCreate=false}){
+  check(vaultReady(env),'İzinler için ayrı bir MIGRATION_KEY secret ekle.');
+  const db=env.DB,space=scopeOf(s),t=now();
+  const active=await db.prepare('SELECT id,terms FROM mc_jobs WHERE space=? AND actor=? AND source=? AND priv=? AND secret IS NOT NULL AND expiry>? ORDER BY terms DESC,expiry DESC LIMIT 1').bind(space,s.uid,source,priv,t).first();
+  // Approving again never slides an existing deadline. Only a permission under older terms is replaced.
+  if(active?.terms>=currentTerms)return {id:active.id};
+  const j={id:rand(),space,actor:s.uid,source,label,priv,expiry:t+WEEK};
+  j.cutoff=j.expiry+'.000000';
+  const secret=await lockValue(env.MIGRATION_KEY,context(env,j),{uid:s.uid,click:s.click,email:s.email,team:s.team,workspace:s.workspace,
+    st:s.rot?null:s.st,rot:s.rot,ct:s.ct,canFiles:s.canFiles,groups:s.groups,allowCreate,allowArchive:true});
+  await db.batch([
+    db.prepare("INSERT INTO mc_jobs(id,space,actor,source,label,priv,secret,expiry,cutoff,stage,marker,flag,until,updated,terms) VALUES(?,?,?,?,?,?,?,?,?,'scan','','İzin verildi',0,?,?)")
+      .bind(j.id,space,s.uid,source,label,priv,secret,j.expiry,j.cutoff,t,currentTerms),
+    db.prepare("UPDATE mc_jobs SET secret=NULL,stage='closed',flag='Yeni izinle değiştirildi',updated=? WHERE space=? AND actor=? AND source=? AND id!=? AND secret IS NOT NULL").bind(t,space,s.uid,source,j.id),
+    ...(s.rot?[db.prepare('INSERT INTO mc_slack_links(job,ref) VALUES(?,?)').bind(j.id,s.rot)]:[])
+  ]);
+  return {id:j.id,created:true};
+}
+async function dropGrant(db,s,id){
+  check(recordID(id),'Geçersiz izin.');
+  const row=await db.prepare('SELECT label,source FROM mc_jobs WHERE id=? AND space=? AND actor=? AND secret IS NOT NULL').bind(id,scopeOf(s),s.uid).first();
+  await db.prepare("UPDATE mc_jobs SET secret=NULL,stage='closed',flag='İzin kaldırıldı',lease=NULL,updated=? WHERE space=? AND actor=? AND id=?").bind(now(),scopeOf(s),s.uid,id).run();
+  return row;
+}
+
+// --- DM author permission -------------------------------------------------
+const dmContext=(env,g)=>JSON.stringify(['dm-author-v1',env.APP_ORIGIN,g.space,g.actor,g.login,g.expires]);
+async function grantDM(env,s){
+  check(vaultReady(env),'DM izinleri için MIGRATION_KEY gerekli.');
+  check(s.login&&s.ct&&s.exp>now()&&allowed(env,s.email)&&s.team===spaces(env).team&&s.workspace===spaces(env).workspace,'İzin vermek için iki hesabını yeniden bağla.');
+  const db=env.DB,g={space:scopeOf(s),actor:s.uid,login:'dm-'+rand(),expires:now()+WEEK};
+  const me=(await cuCall(s.ct,'v2/user','DM yazar hesabı')).user;
+  check(String(me?.id)===s.click&&mail(me?.email)===s.email,'ClickUp yazar hesabı doğrulanamadı.');
+  const secret=await lockValue(env.MIGRATION_KEY,dmContext(env,g),{ct:s.ct,click:s.click,email:s.email,uid:s.uid});
+  await db.prepare('DELETE FROM mc_dm_grants WHERE expires<=?').bind(now()).run();
+  // Retry or reconnect must not slide a previously granted deadline.
+  const put=await db.prepare('INSERT OR IGNORE INTO mc_dm_grants(space,actor,login,expires,secret) VALUES(?,?,?,?,?)').bind(g.space,g.actor,g.login,g.expires,secret).run();
+  if(put.meta.changes)await audit(db,g.space,s.uid,'DM yazar izni verildi · koşul '+consentVersion);
+}
+async function revokeDM(db,s){
+  const out=await db.prepare('DELETE FROM mc_dm_grants WHERE space=? AND actor=?').bind(scopeOf(s),s.uid).run();
+  if(out.meta.changes)await audit(db,scopeOf(s),s.uid,'DM yazar izni kaldırıldı');
+}
+async function activeDMs(db,space,ids){
+  const rows=await db.prepare('SELECT actor FROM mc_dm_grants WHERE space=? AND expires>? AND actor IN (SELECT value FROM json_each(?))').bind(space,now(),JSON.stringify(ids)).all();
+  return new Set(rows.results.map(r=>r.actor));
+}
+// Opens another author's ClickUp access for their own messages. Their Slack access is never stored here.
+async function dmWriter(env,space,account){
+  const g=await env.DB.prepare('SELECT * FROM mc_dm_grants WHERE space=? AND actor=? AND expires>?').bind(space,account.uid,now()).first();
+  if(!g)return null;
+  let x;
+  try{x=await openValue(env.MIGRATION_KEY,dmContext(env,g),g.secret)}catch{return null}
+  if(x.uid!==account.uid||x.click!==account.click||x.email!==account.email||!x.ct)return null;
+  return {uid:x.uid,ct:x.ct,click:x.click,email:x.email,grant:g.login,
+    live:()=>({sql:'EXISTS(SELECT 1 FROM mc_dm_grants WHERE space=? AND actor=? AND login=? AND expires>?)',args:[g.space,g.actor,g.login,now()]})};
+}
+// Read-only check for the person who gave the permission. Does not touch the deadline.
+async function verifyOwnGrant(env,s,id,readable){
+  const db=env.DB,space=scopeOf(s);
+  let account,expires,live;
+  if(id===undefined){
+    const g=await db.prepare('SELECT * FROM mc_dm_grants WHERE space=? AND actor=? AND expires>?').bind(space,s.uid,now()).first();
+    check(g,'Aktif DM izni bulunamadı.');
+    account=await openValue(env.MIGRATION_KEY,dmContext(env,g),g.secret);expires=g.expires;
+    live=()=>db.prepare('SELECT 1 FROM mc_dm_grants WHERE space=? AND actor=? AND login=? AND expires>?').bind(space,s.uid,g.login,now()).first();
+  }else{
+    check(recordID(id),'Geçersiz izin.');
+    const lookup=()=>db.prepare('SELECT * FROM mc_jobs WHERE id=? AND space=? AND actor=? AND expiry>? AND secret IS NOT NULL').bind(id,space,s.uid,now()).first();
+    const j=await lookup();
+    check(j,'Aktif kanal izni bulunamadı.');
+    account=await openGrant(env,j);expires=j.expiry;live=lookup;
+    if(account.rot)await hydrateSlack(env,account,id);
+    if(j.source!==dmSource)await readable(account,j.source,!!j.priv);
+  }
+  check(account.uid===s.uid&&account.email===s.email&&account.click===s.click,'İzin farklı bir hesaba ait.');
+  const me=(await cuCall(account.ct,'v2/user','izin kontrolü')).user;
+  check(String(me?.id)===s.click&&mail(me?.email)===s.email,'ClickUp hesabı doğrulanamadı.');
+  check(await live(),'Kontrol sırasında izin kapandı.');
+  return {ok:true,expires};
+}
+
+// ── sources ───────────────────────────────────────────────────────────────
+// Slack conversations a person may pick, and the ClickUp conversation each of them goes to.
+// Isolation rule: nobody can end up in the ClickUp conversation who was not in the Slack one.
+
+// --- Signed choices: a browser can only send back what Slack listed for this very session ---
+const signKey=s=>crypto.subtle.importKey('raw',enc.encode(s.session),{name:'HMAC',hash:'SHA-256'},false,['sign','verify']);
+const proofData=(s,entry)=>enc.encode(JSON.stringify(['entry-3',s.team,s.uid,s.click,s.workspace,entry]));
+async function signEntries(s,entries){
+  const key=await signKey(s);
+  return Promise.all(entries.map(async entry=>{
+    const sig=await crypto.subtle.sign('HMAC',key,proofData(s,entry));
+    return {entry,proof:[...new Uint8Array(sig)].map(v=>v.toString(16).padStart(2,'0')).join('')};
+  }));
 }
 async function verifiedEntry(s,source){
   const {entry,proof}=source||{};
   check(entry&&typeof proof==='string'&&/^[a-f0-9]{64}$/.test(proof)&&
-    await crypto.subtle.verify('HMAC',await sourceKey(s),Uint8Array.from(proof.match(/../g),v=>parseInt(v,16)),proofData(s,entry)),
-    'Sohbet seçimi doğrulanamadı. Sayfayı yenile.');
+    await crypto.subtle.verify('HMAC',await signKey(s),Uint8Array.from(proof.match(/../g),v=>parseInt(v,16)),proofData(s,entry)),
+    'Seçim doğrulanamadı. Sayfayı yenile.');
   return entry;
 }
-async function chooseSource(s,input){
-  const entry=await verifiedEntry(s,input.source);
-  check(entry.id&&!entry.groupPage,'Bir sohbet seç.');
-  s.dm=entry.id;s.source=entry;
+
+// --- Channels -------------------------------------------------------------
+const chatRoot=s=>'v3/workspaces/'+s.workspace+'/chat/channels';
+const sameName=(a,b)=>normalize(a)===normalize(b);
+const normalize=n=>String(n||'').normalize('NFC').trim().replace(/^#/,'').toLowerCase();
+const isChannel=c=>!!c&&c.type==='CHANNEL'&&clickID(c.id)&&['PUBLIC','PRIVATE'].includes(c.visibility)&&!c.archived&&!c.is_archived;
+const memberID=m=>String(m?.user_id??m?.user?.id??m?.id??m);
+async function listChannels(s){
+  const list=await slackPages(s.st,'conversations.list',{types:'public_channel,private_channel',exclude_archived:'false'},'channels');
+  const entries=list.filter(c=>/^[CG][A-Z0-9]+$/.test(c.id)&&c.name&&!c.is_mpim&&!c.is_im&&typeof c.is_private==='boolean'&&(!c.is_private||c.is_member))
+    .map(c=>({id:c.id,label:'#'+cleanName(c.name),channel:true,private:c.is_private,archived:!!c.is_archived,shared:!!(c.is_ext_shared||c.is_pending_ext_shared)}));
+  return entries.sort(byLabel);
 }
-const groupBatchSize=10;
-const slackUID=id=>typeof id==='string'&&/^[UW][A-Z0-9]+$/.test(id);
-async function groupMembers(s,id){
-  const r=await stCall(s.st,'conversations.members',{channel:id,limit:100});
-  const ids=r.members;
-  // A partial roster must never authorize a preview or a transfer.
-  check(Array.isArray(ids)&&!r.response_metadata?.next_cursor&&!r.has_more&&ids.every(slackUID)&&
-    new Set(ids).size===ids.length,'Grup üyeleri doğrulanamadı. Listeyi yenile.');
-  return ids.length>=3&&ids.includes(s.uid)?ids.sort():null;
+// Current Slack state of a channel, read with the given person's access.
+async function slackChannel(token,id){
+  const c=(await stCall(token,'conversations.info',{channel:id})).channel;
+  if(c?.id!==id||c.is_im||c.is_mpim||typeof c.is_private!=='boolean'||c.is_private&&c.is_member!==true)
+    throw Object.assign(new Stop('Slack kanalına erişim yok.'),{rejected:true,code:'not_in_channel'});
+  return {name:cleanName(c.name),priv:c.is_private,archived:!!c.is_archived};
 }
-async function recordLogin(db,s){
-  await db.prepare('CREATE TABLE IF NOT EXISTS mc_login(space TEXT,actor TEXT,login TEXT,expires INTEGER,PRIMARY KEY(space,actor,login))').run();
-  await db.prepare('DELETE FROM mc_login WHERE expires<=?').bind(now()).run();
-  await db.prepare('INSERT OR REPLACE INTO mc_login VALUES(?,?,?,?)').bind(scopeOf(s),s.uid,s.login,s.exp).run();
-}
-// Only used when Slack returns rotating user credentials. Sessions and channel
-// grants from the same authorization must share a single refresh-token chain.
-const oauthSchema=[
- 'CREATE TABLE IF NOT EXISTS mc_login(space TEXT,actor TEXT,login TEXT,expires INTEGER,PRIMARY KEY(space,actor,login))',
- 'CREATE TABLE IF NOT EXISTS mc_slack_tokens(ref TEXT PRIMARY KEY,space TEXT NOT NULL,actor TEXT NOT NULL,secret TEXT NOT NULL,ver INTEGER NOT NULL DEFAULT 1,lease TEXT,until INTEGER NOT NULL DEFAULT 0)',
- 'CREATE TABLE IF NOT EXISTS mc_slack_links(job TEXT PRIMARY KEY,ref TEXT NOT NULL)',
- 'CREATE INDEX IF NOT EXISTS mc_slack_by_ref ON mc_slack_links(ref)'
-];
-function readRotation(a,token){
- const seconds=Number(a?.expires_in);
- check(typeof token==='string'&&token&&typeof a?.refresh_token==='string'&&a.refresh_token&&
-  Number.isSafeInteger(seconds)&&seconds>0&&(!a.token_type||a.token_type==='user'),'Slack erişim süresi veya yenileme bilgisi alınamadı. Yeniden bağlan.');
- return {token,refresh:a.refresh_token,expires:now()+seconds};
-}
-async function rotationVault(env,s,version,value){
- check(vaultReady(env),'Slack yenileme anahtarı kullanılamıyor.');
- const key=await keyFor({SESSION_SECRET:env.MIGRATION_KEY});
- const additionalData=enc.encode(JSON.stringify(['slack-user-rotation-v1',env.APP_ORIGIN,scopeOf(s),s.uid,s.rot,version]));
- if(value){
-   const iv=crypto.getRandomValues(new Uint8Array(12));
-   const bytes=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData},key,enc.encode(JSON.stringify(value)));
-   return btoa(String.fromCharCode(...iv,...new Uint8Array(bytes)));
- }
- const bytes=Uint8Array.from(atob(s.secret),c=>c.charCodeAt(0));
- return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:bytes.slice(0,12),additionalData},key,bytes.slice(12))));
-}
-async function storeRotation(env,s,rotation){
- await init(env.DB);
- s.rot=s.login;
- const secret=await rotationVault(env,s,1,rotation);
- await env.DB.prepare('INSERT INTO mc_slack_tokens(ref,space,actor,secret) VALUES(?,?,?,?)')
-   .bind(s.rot,scopeOf(s),s.uid,secret).run();
- // No refresh token is kept in the completed browser session or copied into a job.
- s.st=null;
-}
-async function cleanupOAuth(db){
- await db.prepare('DELETE FROM mc_slack_links WHERE NOT EXISTS (SELECT 1 FROM mc_jobs j WHERE j.id=mc_slack_links.job AND j.secret IS NOT NULL AND j.expiry>?)').bind(now()).run();
- await db.prepare(`DELETE FROM mc_slack_tokens WHERE NOT EXISTS
-  (SELECT 1 FROM mc_login l WHERE l.login=mc_slack_tokens.ref AND l.actor=mc_slack_tokens.actor AND l.space=mc_slack_tokens.space AND l.expires>?)
-  AND NOT EXISTS (SELECT 1 FROM mc_slack_links r JOIN mc_jobs j ON j.id=r.job WHERE r.ref=mc_slack_tokens.ref
-   AND j.actor=mc_slack_tokens.actor AND j.space=mc_slack_tokens.space AND j.secret IS NOT NULL AND j.expiry>?)`).bind(now(),now()).run();
-}
-async function hydrateSlack(env,s,job=null){
- const db=env.DB,space=scopeOf(s);
- const active=()=>job
-   ?db.prepare('SELECT 1 AS ok FROM mc_slack_links r JOIN mc_jobs j ON j.id=r.job WHERE r.ref=? AND j.id=? AND j.actor=? AND j.space=? AND j.secret IS NOT NULL AND j.expiry>?').bind(s.rot,job,s.uid,space,now()).first()
-   :db.prepare('SELECT 1 AS ok FROM mc_login WHERE login=? AND actor=? AND space=? AND expires>?').bind(s.rot,s.uid,space,now()).first();
- const retry=()=>{const e=new Stop('Slack erişimi yenileniyor. Birkaç saniye sonra tekrar dene.');e.wait=3;throw e};
- let lock='';
- try{
-   check(await active(),'Süre doldu veya izin kaldırıldı.');
-   const row=await db.prepare('SELECT secret,ver FROM mc_slack_tokens WHERE ref=? AND space=? AND actor=?').bind(s.rot,space,s.uid).first();
-   check(row,'Slack oturumu kapandı.');
-   const current=await rotationVault(env,{...s,secret:row.secret},row.ver);
-   if(current.expires>now()+120){s.st=current.token;return}
-   // Compare-and-swap excludes other Workers using this single-use refresh token.
-   const lease=rand();
-   const claim=await db.prepare('UPDATE mc_slack_tokens SET lease=?,until=? WHERE ref=? AND ver=? AND until<=?')
-     .bind(lease,now()+60,s.rot,row.ver,now()).run();
-   if(claim.meta.changes!==1)retry();
-   lock=lease;
-   check(await active(),'İzin kapalı.');
-   const data=await requestJSON('https://slack.com/api/oauth.v2.access',{
-     method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded',Accept:'application/json'},
-     body:new URLSearchParams({client_id:env.SLACK_CLIENT_ID,client_secret:env.SLACK_CLIENT_SECRET,grant_type:'refresh_token',refresh_token:current.refresh}).toString()
-   },'Slack erişim yenileme');
-   const a=data.authed_user?.access_token?data.authed_user:data;
-   check(data.ok===true&&(!a.id||a.id===s.uid)&&(!data.team?.id||data.team.id===s.team),'Slack yenileme doğrulanamadı.');
-   const next=readRotation(a,a.access_token);
-   const secret=await rotationVault(env,s,row.ver+1,next);
-   const put=await db.prepare('UPDATE mc_slack_tokens SET secret=?,ver=ver+1,lease=NULL,until=0 WHERE ref=? AND ver=? AND lease=?')
-     .bind(secret,s.rot,row.ver,lease).run();
-   check(put.meta.changes===1&&await active(),'İzin değişti.');
-   lock='';s.st=next.token;
- }catch(e){
-   if(e.wait)throw e;
-   const error=new Stop('Slack erişimi yenilenemedi. Hesabı yeniden bağla ve gerekiyorsa kanal iznini yeniden ver.');
-   error.rotation=true;throw error;
- }finally{
-   if(lock)await db.prepare('UPDATE mc_slack_tokens SET lease=NULL,until=0 WHERE ref=? AND lease=?').bind(s.rot,lock).run().catch(()=>{});
- }
+async function privateIndex(s){
+  const channels=await slackPages(s.st,'users.conversations',{user:s.uid,types:'private_channel',exclude_archived:'false'},'channels');
+  const map=new Map();
+  for(const c of channels)if(/^[CG][A-Z0-9]+$/.test(c.id)&&c.name&&c.is_private===true&&c.is_member!==false&&!c.is_im&&!c.is_mpim)
+    map.set(c.id,{id:c.id,label:'#'+cleanName(c.name),archived:!!c.is_archived});
+  return [...map.values()];
 }
 
-const initializedDMs=new WeakSet();
-async function initDM(db){
- if(initializedDMs.has(db))return;
- await db.prepare("CREATE TABLE IF NOT EXISTS mc_dm_grants(space TEXT NOT NULL,actor TEXT NOT NULL,login TEXT NOT NULL,expires INTEGER NOT NULL,secret TEXT NOT NULL,PRIMARY KEY(space,actor))").run();
- initializedDMs.add(db);
+// --- Direct and group messages --------------------------------------------
+const groupBatch=10;
+async function groupMembers(token,id,uid){
+  const ids=await slackPages(token,'conversations.members',{channel:id},'members');
+  // A partial roster must never authorise a preview or a transfer.
+  check(ids.every(slackUID)&&new Set(ids).size===ids.length,'Grup üyeleri doğrulanamadı. Listeyi yenile.');
+  return ids.length>=2&&ids.includes(uid)?ids.sort():null;
 }
-async function dmVault(env,g,value){
- check(vaultReady(env),'Ortak DM yazar izinleri için MIGRATION_KEY gerekli.');
- const key=await keyFor({SESSION_SECRET:env.MIGRATION_KEY});
- const additionalData=enc.encode(JSON.stringify(['dm-author-v1',env.APP_ORIGIN,g.space,g.actor,g.login,g.expires]));
- if(value){
-  const iv=crypto.getRandomValues(new Uint8Array(12));
-  const bytes=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData},key,enc.encode(JSON.stringify(value)));
-  return btoa(String.fromCharCode(...iv,...new Uint8Array(bytes)));
- }
- const raw=Uint8Array.from(atob(g.secret),c=>c.charCodeAt(0));
- return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:raw.slice(0,12),additionalData},key,raw.slice(12))));
-}
-// Read-only check for the signed-in grant owner. Does not touch the consent deadline.
-async function verifyOwnGrant(env,s,id){
- const db=env.DB,space=scopeOf(s);
- let account,expires,live;
- if(id===undefined){
-  await initDM(db);
-  const g=await db.prepare('SELECT * FROM mc_dm_grants WHERE space=? AND actor=? AND expires>?').bind(space,s.uid,now()).first();
-  check(g,'Aktif DM izni bulunamadı.');
-  account=await dmVault(env,g);expires=g.expires;
-  live=()=>db.prepare('SELECT 1 FROM mc_dm_grants WHERE space=? AND actor=? AND login=? AND expires>?').bind(space,s.uid,g.login,now()).first();
- }else{
-  check(typeof id==='string'&&/^[a-f0-9]{32}$/.test(id),'Geçersiz izin.');
-  await init(db);
-  const lookup=()=>db.prepare('SELECT * FROM mc_jobs WHERE id=? AND space=? AND actor=? AND expiry>? AND secret IS NOT NULL').bind(id,space,s.uid,now()).first();
-  const j=await lookup();
-  check(j,'Aktif kanal izni bulunamadı.');
-  account=await vault(env,j);expires=j.expiry;live=lookup;
-  check(account.uid===s.uid&&scopeOf(account)===space,'Kanal hesabı değişti.');
-  if(account.rot)await hydrateSlack(env,account,id);
-  await checkSlackChannel({...account,dm:j.source,source:{private:!!j.priv,label:j.label}});
- }
- check(account.uid===s.uid&&account.email===s.email&&account.click===s.click,'İzin farklı bir hesaba ait.');
- const me=(await cuCall(account.ct,'v2/user','izin kontrolü')).user;
- check(String(me?.id)===s.click&&mail(me?.email)===s.email,'ClickUp hesabı doğrulanamadı.');
- check(await live(),'Kontrol sırasında izin kapandı.');
- return {ok:true,expires};
-}
-async function grantDM(env,s){
- check(s.login&&s.ct&&s.exp>now()&&allowed(env,s.email)&&s.team===spaces(env).team&&s.workspace===spaces(env).workspace,'İzin vermek için iki hesabını yeniden bağla.');
- const db=env.DB;
- // Keep the old encrypted row format. The login column is now a unique grant ID.
- const g={space:scopeOf(s),actor:s.uid,login:'dm-'+rand(),expires:now()+DM_SECONDS};
- const me=(await cuCall(s.ct,'v2/user','DM yazar hesabı')).user;
- check(String(me?.id)===s.click&&mail(me?.email)===s.email,'ClickUp yazar hesabı doğrulanamadı.');
- const secret=await dmVault(env,g,{ct:s.ct,click:s.click,email:s.email,uid:s.uid});
- await initDM(db);
- await db.prepare('DELETE FROM mc_dm_grants WHERE expires<=?').bind(now()).run();
- // Retry / reconnect must not slide a previously granted deadline.
- await db.prepare('INSERT OR IGNORE INTO mc_dm_grants(space,actor,login,expires,secret) VALUES(?,?,?,?,?)').bind(g.space,g.actor,g.login,g.expires,secret).run();
-}
-async function revokeDM(db,s,all=false){
- await initDM(db);
- if(all)await db.prepare('DELETE FROM mc_dm_grants WHERE space=? AND actor=?').bind(scopeOf(s),s.uid).run();
- else if(s.login)await db.prepare('DELETE FROM mc_dm_grants WHERE space=? AND actor=? AND login=?').bind(scopeOf(s),s.uid,s.login).run();
-}
-async function activeDMs(db,s,ids){
- await initDM(db);
- const active=new Set();
- for(let i=0;i<ids.length;i+=90){
-  const part=ids.slice(i,i+90);
-  const rows=await db.prepare('SELECT actor FROM mc_dm_grants WHERE space=? AND expires>? AND actor IN ('+part.map(()=>'?').join(',')+')').bind(scopeOf(s),now(),...part).all();
-  for(const row of rows.results)active.add(row.actor);
- }
- return active;
-}
-async function annotateLogins(db,s,entries,enabled=true){
- let active;
- try{
-  const ids=[...new Set(entries.flatMap(e=>Object.keys(e.people)))].filter(id=>id!==s.uid);
-  active=enabled?await activeDMs(db,s,ids):new Set();
- }catch{for(const e of entries)if(!e.self)e.permission='İzin durumu bilinmiyor';return}
- for(const e of entries)if(!e.self){
-    const others=Object.keys(e.people).filter(id=>id!==s.uid);
-    const count=others.filter(id=>active.has(id)).length;
-    e.permission=(count===others.length?'İzin var':'İzin bekleniyor')+(e.group?' ('+count+'/'+others.length+')':'');
- }
-}
-// Requester supplies the Slack history and files. Only the actual recorded author can
-// supply the ClickUp write identity; the other user's Slack token is never stored.
-async function dmWriter(s,env,uid){
- const acct=s.accounts?.[uid];
- check(acct&&allowed(env,acct.email),'Slack mesajının gerçek yazar hesabı eşleşmedi.');
- let ct=s.ct,guard;
- if(uid!==s.uid){
-  check(vaultReady(env),'DM yazar izinleri için MIGRATION_KEY gerekli.');
-  await initDM(env.DB);
-  const g=await env.DB.prepare('SELECT * FROM mc_dm_grants WHERE space=? AND actor=? AND expires>?').bind(scopeOf(s),uid,now()).first();
-  check(g,'Yazar izni yok veya süresi dolmuş · '+s.source.people[uid]+'. DM yazar izni vermesi gerekiyor.');
-  let x;
-  try{x=await dmVault(env,g)}catch{throw new Stop('Yazarın DM izni doğrulanamadı. Hesabını bağlayıp DM iznini yeniden vermeli.')}
-  check(x.uid===uid&&x.click===acct.id&&x.email===acct.email&&typeof x.ct==='string'&&x.ct,'Yazarın DM hesabı değişti. Hesabını bağlayıp DM iznini yeniden vermeli.');
-  ct=x.ct;
-  guard=async()=>{
-    const live=await env.DB.prepare('SELECT login FROM mc_dm_grants WHERE space=? AND actor=? AND login=? AND expires>?').bind(g.space,g.actor,g.login,now()).first();
-    check(live,'Yazarın DM aktarım izni kaldırıldı veya süresi doldu.');
-  };
- }else check(acct.id===s.click&&acct.email===s.email,'Kendi ClickUp hesabın eşleşmedi.');
- const me=(await cuCall(ct,'v2/user','gerçek DM yazarı')).user;
- check(String(me?.id)===acct.id&&mail(me?.email)===acct.email,'ClickUp gönderen hesabı doğrulanamadı. Gönderim durdu.');
- if(guard)await guard();
- return {...s,ct,click:acct.id,email:acct.email,guard,strictAuthor:true};
-}
-async function listDMs(s,env,batch){
-  const access=groupAccess(s,env),channels=new Map(),names=new Map(),bots=new Set();
-  const warnings=new Set(),key=await sourceKey(s);
-  let groupIds=[];
-  async function pages(op,params,field,accept){
-    let cursor='';
-    for(let page=0;page<18;page++){
-      const j=await stCall(s.st,op,{...params,limit:200,...(cursor?{cursor}:{})});
-      check(Array.isArray(j[field]),'Slack listesi okunamadı.');
-      for(const row of j[field])accept(row);
-      const next=j.response_metadata?.next_cursor;
-      if(!next)return;
-      check(next!==cursor,'Slack listesi ilerlemedi.');
-      cursor=next;
-    }
-    warnings.add('Liste kısmi. Slack sayfa sınırına ulaşıldı.');
-  }
+async function listDMs(env,s,batch){
+  const access=groupAccess(s,env),warnings=new Set(),entries=[],dir=await directory(env,s);
+  let groups=[];
   if(batch){
     check(access.read,access.note);
     const page=await verifiedEntry(s,batch);
-    check(Array.isArray(page.groupPage)&&page.groupPage.length<=groupBatchSize&&!page.id,'Geçersiz grup sayfası.');
-    groupIds=page.groupPage;
+    check(Array.isArray(page.groupPage)&&page.groupPage.length<=groupBatch,'Geçersiz grup sayfası.');
+    groups=page.groupPage;
   }else{
-    const scan=read=>pages('users.conversations',{types:read?'im,mpim':'im',user:s.uid},'channels',c=>{
-      if(c.is_member===false)return;
-      if(c.is_im&&!c.is_mpim&&/^D[A-Z0-9]+$/.test(c.id)&&slackUID(c.user))channels.set(c.id,c.user);
-      else if(read&&c.is_mpim&&!c.is_im&&/^[GC][A-Z0-9]+$/.test(c.id))groupIds.push(c.id);
-    });
-    try{await scan(access.read)}
+    const read=async types=>{
+      for(const c of await slackPages(s.st,'users.conversations',{types,user:s.uid,exclude_archived:'false'},'channels')){
+        if(c.is_member===false)continue;
+        if(c.is_im&&!c.is_mpim&&/^D[A-Z0-9]+$/.test(c.id)&&slackUID(c.user)){
+          if(dir.bots.has(c.user))continue;
+          const self=c.user===s.uid;
+          entries.push({id:c.id,self,group:false,label:self?'Kendime mesajlar':dir.names[c.user]||c.user,people:{[s.uid]:dir.names[s.uid]||s.uid,[c.user]:dir.names[c.user]||c.user}});
+        }else if(c.is_mpim&&!c.is_im&&/^[GC][A-Z0-9]+$/.test(c.id))groups.push(c.id);
+      }
+    };
+    try{await read(access.read?'im,mpim':'im')}
     catch(e){
       if(!access.read||e.code!=='missing_scope')throw e;
-      groupIds=[];channels.clear();
-      access.read=access.history=false;access.note='Grup DM’leri alınamadı. mpim:read iznini kontrol edip yeniden bağlan.';
-      await scan(false);
+      entries.length=0;groups=[];access.read=access.history=false;
+      access.note='Grup DM’leri alınamadı. mpim:read iznini kontrol edip yeniden bağlan.';
+      await read('im');
     }
-    groupIds=[...new Set(groupIds)];
+    groups=[...new Set(groups)];
   }
-  try{
-    await pages('users.list',{},'members',u=>{
-      if(u.is_bot||u.id==='USLACKBOT'||u.is_app_user)bots.add(u.id);
-      names.set(u.id,cleanName(u.profile?.real_name||u.real_name||u.profile?.display_name||u.name)||u.id);
-    });
-  }catch{warnings.add('Bazı isimler yerine Slack kimlikleri gösteriliyor.')}
-  const entries=[],name=id=>names.get(id)||id;
-  for(const [id,peer] of channels){
-    if(bots.has(peer)||peer==='USLACKBOT')continue;
-    const self=peer===s.uid,people={[s.uid]:name(s.uid),[peer]:name(peer)};
-    entries.push({id,self,group:false,label:self?'Kendime mesajlar':name(peer),people});
-  }
-  // Page proofs bind further roster lookups to the original user's Slack result.
-  const batches=[];
-  for(let i=groupBatchSize;i<groupIds.length;i+=groupBatchSize){
-    batches.push(await signEntry(s,key,{groupPage:groupIds.slice(i,i+groupBatchSize)}));
-  }
-  const ids=groupIds.slice(0,groupBatchSize);
+  // Signed pages bind later roster lookups to the original Slack result.
+  const pages=[];
+  for(let i=groupBatch;i<groups.length;i+=groupBatch)pages.push({groupPage:groups.slice(i,i+groupBatch)});
+  const ids=groups.slice(0,groupBatch);
   let wait=0;
-  for(let i=0;i<ids.length;i+=3){
-    await Promise.all(ids.slice(i,i+3).map(async id=>{
-      try{
-        const members=await groupMembers(s,id);
-        if(!members)return;
-        const people=Object.fromEntries(members.map(uid=>[uid,name(uid)]));
-        const label=members.filter(uid=>uid!==s.uid).map(name).sort((a,b)=>a.localeCompare(b,'tr')).join(', ');
-        entries.push({id,self:false,group:true,label,people});
-      }catch(e){
-        if(e.wait){wait=Math.max(wait,e.wait);return}
-        warnings.add('Üyeliği doğrulanamayan bazı gruplar gösterilmedi. Listeyi yenileyebilirsin.');
+  for(let i=0;i<ids.length&&!wait;i+=3)await Promise.all(ids.slice(i,i+3).map(async id=>{
+    try{
+      const members=await groupMembers(s.st,id,s.uid);
+      if(members)entries.push({id,self:false,group:true,label:members.filter(u=>u!==s.uid).map(u=>dir.names[u]||u).sort((a,b)=>a.localeCompare(b,'tr')).join(', '),
+        people:Object.fromEntries(members.map(u=>[u,dir.names[u]||u]))});
+    }catch(e){
+      if(e.wait)wait=Math.max(wait,e.wait);
+      else warnings.add('Üyeliği doğrulanamayan bazı gruplar gösterilmedi. Listeyi yenileyebilirsin.');
+    }
+  }));
+  if(wait){const left=ids.filter(id=>!entries.some(e=>e.id===id));if(left.length)pages.unshift({groupPage:left})}
+  const twins=new Map();
+  for(const e of entries)twins.set(e.label,(twins.get(e.label)||0)+1);
+  for(const e of entries)if(!e.self&&twins.get(e.label)>1)e.label+=' · '+e.id.slice(-4);
+  entries.sort((a,b)=>Number(b.self)-Number(a.self)||Number(a.group)-Number(b.group)||byLabel(a,b));
+  const granted=await activeDMs(env.DB,scopeOf(s),entries.flatMap(e=>Object.keys(e.people)));
+  const signed=await signEntries(s,entries);
+  const sources=signed.map(x=>({...x,...standing(x.entry,s,dir,granted)}));
+  return {sources,batches:await signEntries(s,pages),wait,access,warning:[...warnings].join(' ')};
+}
+// What the other side of a conversation looks like right now, for the list only.
+function standing(e,s,dir,granted){
+  if(e.self)return {status:'self'};
+  const others=Object.keys(e.people).filter(u=>u!==s.uid),why=others.map(u=>whyArchive(dir,u));
+  const here=others.filter((u,i)=>!why[i]),stuck=others.filter((u,i)=>why[i]==='noclick');
+  if(stuck.length)return {status:'noclick',who:stuck.map(u=>e.people[u])};
+  if(!here.length)return {status:'vault'};
+  const waiting=here.filter(u=>!granted.has(u));
+  return waiting.length?{status:'wait',who:waiting.map(u=>e.people[u])}:{status:'ready'};
+}
+
+// Resolves the people of a private conversation. Those who left or belong to another company are
+// not invited anywhere; their messages stay with the remaining participants.
+function placePrivate(s,entry,dir){
+  const uids=Object.keys(entry.people).sort(),me=dir.people.get(s.uid);
+  check(uids.includes(s.uid)&&me?.click===s.click&&me.email===s.email,'Oturum hesabı değişti. Yeniden bağlan.');
+  const self={slack:s.uid,dm:entry.id,click:s.click,workspace:s.workspace,team:s.team};
+  if(entry.self)return {mode:'self',ids:[s.click],owner:self,recipients:[s.email]};
+  const why=uids.map(u=>whyArchive(dir,u)),here=uids.filter((u,i)=>!why[i]),stuck=uids.filter((u,i)=>why[i]==='noclick');
+  if(stuck.length)throw Object.assign(new Stop(stuck.map(u=>entry.people[u]).join(', ')+' için ClickUp hesabı yok. Hesap açılınca devam edilir.'),{hold:'noclick'});
+  if(here.length<2)return {mode:'vault',ids:[s.click],owner:{vault:1,team:s.team,dm:entry.id,workspace:s.workspace,slack:s.uid,click:s.click},recipients:[s.email],
+    partner:uids.filter(u=>u!==s.uid).map(u=>entry.people[u]).join(', ')};
+  const ids=here.map(u=>dir.people.get(u).click).sort();
+  check(new Set(ids).size===ids.length&&ids.length<=15,'Sohbet katılımcıları ClickUp ile birebir eşleşmedi.');
+  return {mode:entry.group?'group':'dm',ids,recipients:here.map(u=>dir.people.get(u).email).sort(),
+    owner:{shared:1,team:s.team,dm:entry.group?entry.id:uids,workspace:s.workspace,participants:ids}};
+}
+const routeKey=owner=>hash(JSON.stringify(['route',owner]));
+async function pinnedTarget(db,owner){
+  const state=(await db.prepare('SELECT state FROM sent WHERE k=?').bind(await routeKey(owner)).first())?.state;
+  return state?.match(/^channel:([A-Za-z0-9_-]+)$/)?.[1]||'';
+}
+const pinTarget=async(db,owner,id)=>db.prepare('INSERT OR REPLACE INTO sent(k,state) VALUES(?,?)').bind(await routeKey(owner),'channel:'+id).run();
+
+// Opens the private ClickUp conversation with exactly these participants, or a channel only this person can see.
+// A conversation that already received messages stays the place for the rest, also after someone left.
+async function openPrivate(db,s,place,entry){
+  const root=chatRoot(s),{mode,ids,owner}=place;
+  const data=j=>j.data??j;
+  let id=await pinnedTarget(db,owner),info;
+  if(id)try{info=data(await cuCall(s.ct,root+'/'+id,'önceki hedef'))}
+  catch(e){if(!e.rejected||e.status===401)throw e;id=''}   // deleted in ClickUp: the rest gets a new one
+  if(!id&&mode==='vault'){
+    const name='Slack DM · '+place.partner.slice(0,50)+' · '+(entry.people[s.uid]||s.email).slice(0,30);
+    const open=n=>cuCall(s.ct,root,'kişisel arşiv',{name:n,visibility:'PRIVATE',description:'Slack geçmişi. Yalnızca sen görürsün.'});
+    // Channel names are unique in ClickUp, also against channels this person cannot see.
+    try{info=data(await open(name))}catch(e){if(!e.rejected||e.status===401)throw e;info=data(await open(name+' · '+entry.id.slice(-4)))}
+  }else if(!id)info=data(await cuCall(s.ct,root+'/direct_message','hedef DM',{user_ids:ids.filter(x=>x!==s.click)}));
+  const types=id?['DM','SELF_DM','GROUP_DM','CHANNEL']:mode==='self'?['DM','SELF_DM']:mode==='vault'?['CHANNEL']:ids.length>2?['GROUP_DM']:['DM'];
+  check(clickID(info?.id)&&types.includes(info.type)&&(!info.visibility||info.visibility==='PRIVATE'),'Hedef özel sohbet doğrulanamadı. Gönderim durdu.');
+  const j=await cuCall(s.ct,root+'/'+info.id+'/members?limit=50','katılımcı kontrolü');
+  const actual=rowsOf(j,'members').map(memberID),known=new Set([...ids,...id?owner.participants||[owner.click]:[]]);
+  if(nextCursor(j)||!actual.every(x=>known.has(x))||!ids.every(x=>actual.includes(x)))
+    throw Object.assign(new Stop('ClickUp katılımcıları Slack ile eşleşmedi. Mesaj gönderilmedi.'),{hold:'members'});
+  if(!id)await pinTarget(db,owner,info.id);
+  return {id:info.id,name:cleanName(info.name)};
+}
+
+// ── moves ─────────────────────────────────────────────────────────────────
+// The engine. One row in mc_moves is one Slack conversation on its way to ClickUp. Work happens in
+// short slices, driven by the cron trigger and, while a panel is open, by the browser as well.
+
+// "hold" stops a run with a reason the panel understands. It is checked again by itself after "again"
+// seconds, so most of them clear without anyone pressing a button. "stop" waits for a person.
+const hold=(code,text,extra={})=>{throw Object.assign(new Stop(text),{hold:code,...extra})};
+const names=(list,max=3)=>list.slice(0,max).join(', ')+(list.length>max?' ve '+(list.length-max)+' kişi':'');
+const isDM=mv=>mv.kind!=='channel';
+const breakerLimit=8;
+
+async function ensureMove(db,{space,kind,source,actor='',label,priv},goal='scan'){
+  const t=now();
+  await db.prepare('INSERT OR IGNORE INTO mc_moves(id,space,kind,source,actor,label,priv,goal,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?)').bind(rand(),space,kind,source,actor,label,priv,goal,t,t).run();
+  return db.prepare('SELECT * FROM mc_moves WHERE space=? AND kind=? AND source=? AND actor=?').bind(space,kind,source,actor).first();
+}
+// A new permission may unblock waiting work. It is looked at right away, so the regular checks can be
+// rare: hundreds of waiting conversations must not use up the quota of the ones that move.
+const wake=(db,space,source)=>db.prepare("UPDATE mc_moves SET next=0 WHERE space=? AND source=? AND kind='channel' AND run=1 AND code IN ('perm','reader','archive')").bind(space,source).run();
+const wakeDMs=(db,space,actor)=>db.batch([
+  db.prepare("UPDATE mc_moves SET next=0 WHERE space=? AND kind!='channel' AND run=1 AND code='perm' AND id IN (SELECT move FROM mc_authors WHERE actor=? AND pending>0)").bind(space,actor),
+  db.prepare("UPDATE mc_moves SET next=0 WHERE space=? AND kind!='channel' AND run=1 AND code='reader' AND actor=?").bind(space,actor)
+]);
+// Someone without a ClickUp account at the time of the scan has one now, so their permission is asked for.
+// Private channels wait for the next run, which also knows who is still a member.
+const arrived=(db,s)=>db.prepare("UPDATE mc_authors SET why='' WHERE actor=? AND why='noclick' AND move IN (SELECT id FROM mc_moves WHERE space=? AND kind='channel' AND priv=0)").bind(s.uid,scopeOf(s)).run();
+const seldom=1800;
+
+// --- Slices ---------------------------------------------------------------
+const more=run=>Date.now()<run.end&&run.db.used<850&&meter.http-run.http<8000;
+const say=(run,level,code,text)=>run.events.push({level,code,text,move:run.mv.id});
+const label=mv=>isDM(mv)?'DM':mv.label;   // private conversations stay unnamed in the owner's log
+
+async function runMove(env,id,ms){
+  const db=env.DB.raw?env.DB:metered(env.DB),lease=rand(),t=now();
+  const got=await db.prepare("UPDATE mc_moves SET lease=?,until=? WHERE id=? AND run=1 AND stage!='done' AND until<=? AND next<=?").bind(lease,t+Math.ceil(ms/1000)+180,id,t,t).run();
+  if(got.meta.changes!==1)return false;
+  const mv=await db.prepare('SELECT * FROM mc_moves WHERE id=? AND lease=?').bind(id,lease).first();
+  if(!mv)return false;
+  mv.next=0;
+  const run={env:Object.create(env,{DB:{value:db}}),db,mv,lease,opts:JSON.parse(mv.opts),stats:JSON.parse(mv.stats),end:Date.now()+ms,began:Date.now(),http:meter.http,events:[],sent:0,before:mv.code};
+  try{
+    await openReader(run);
+    if(mv.stage==='scan'||mv.stage==='threads')await scan(run);
+    if(mv.stage==='send'){
+      if(mv.goal==='send')await send(run);
+      else{mv.run=0;mv.code='ready';mv.flag='Tarama bitti. Başlatılabilir.'}
+    }
+    mv.fails=0;
+  }catch(e){settleError(run,e)}
+  await close(run);
+  return true;
+}
+function settleError(run,e){
+  const {mv}=run,t=now();
+  const later=seconds=>{mv.next=t+Math.min(3600,Math.max(1,Math.ceil(seconds)))};
+  if(e.hold){mv.code=e.hold;mv.flag=e.message;if(e.stop)mv.run=0;else later(e.again||300)}
+  else if(e.identity){mv.code='identity';mv.flag=e.message;mv.run=0}
+  else if(e.lost){later(1);return}
+  else if(e.wait){mv.code='quota';later(e.wait);mv.flag='API kotası doldu. '+clock(mv.next)+' sularında devam edecek.'}
+  else if(e.again){mv.code='retry';mv.flag=e.message;later(e.again)}
+  // Slack closed this login in the middle of a slice. The next slice picks another reader or explains.
+  else if(deadLogin.has(e.code)){mv.code='retry';mv.flag='Slack erişimi yeniden kontrol ediliyor.';later(5)}
+  else if(platformLimit(e)){later(5);return}
+  else{
+    const known=e instanceof Stop;
+    mv.fails++;mv.code=e.rejected?'error':'retry';
+    later(e.rejected?600:[15,30,60,120,300,600][Math.min(5,mv.fails-1)]);
+    mv.flag=(known?e.message:'Beklenmeyen hata.')+' '+clock(mv.next)+' sularında yeniden denenecek.';
+    say(run,known&&!e.rejected?'warn':'error',mv.code,label(mv)+' · '+(known?e.message:'Beklenmeyen hata')+(e.detail||!known?' · '+(e.detail||String(e?.message)).slice(0,200):''));
+    return;
+  }
+  // The same obstacle is written down once, not at every check.
+  if(mv.code!==run.before&&!['quota','retry'].includes(mv.code))say(run,['perm','reader'].includes(mv.code)?'info':'warn',mv.code,label(mv)+' · '+(isDM(mv)&&['perm','noclick'].includes(mv.code)?'Karşı taraf bekleniyor':mv.flag));
+}
+// Counters for the panel, kept on the row so that nobody has to scan the message list to draw a bar.
+async function count(db,id){
+  const rows=(await db.prepare("SELECT state,CASE WHEN instr(note,'|')>0 THEN substr(note,1,instr(note,'|')-1) ELSE note END code,COUNT(*) n FROM mc_items WHERE move=? GROUP BY 1,2").bind(id).all()).results;
+  const sum={total:0,left:0,ok:0,skip:0,fix:0,look:0,why:{}};
+  for(const r of rows){
+    sum.total+=r.n;
+    if(r.state==='new')sum.left+=r.n;
+    else{sum[r.state]+=r.n;if(r.state==='ok'&&r.code)sum.look+=r.n;if(r.code)sum.why[r.state+':'+r.code]=(sum.why[r.state+':'+r.code]||0)+r.n}
+  }
+  return sum;
+}
+async function tally(db,mv){
+  const old=JSON.parse(mv.stats),sum={...await count(db,mv.id),rate:old.rate||0,streak:0};
+  await db.prepare("UPDATE mc_moves SET stats=?,flag=CASE WHEN stage='done' THEN ? ELSE flag END WHERE id=?").bind(JSON.stringify(sum),doneText(sum),mv.id).run();
+}
+const doneText=sum=>sum.fix?'Bitti. '+sum.fix+' mesaj kontrol bekliyor.':'Bitti';
+async function close(run){
+  const {db,mv,stats}=run,t=now(),sum=await count(db,mv.id);
+  const minutes=(Date.now()-run.began)/60000;
+  sum.rate=run.sent?Math.round(((stats.rate||run.sent/Math.max(minutes,.05))*2+run.sent/Math.max(minutes,.05))/3):stats.rate||0;
+  sum.streak=run.streak||0;
+  if(mv.stage==='send'&&!sum.left&&!mv.code){mv.stage='done';mv.run=0;mv.finished=t}
+  if(mv.stage==='done'){
+    mv.code='';mv.flag=doneText(sum);
+    say(run,'info','done',label(mv)+' · Bitti · '+sum.ok+' mesaj taşındı'+(sum.fix?' · '+sum.fix+' kontrol bekliyor':''));
+  }
+  const put=await db.prepare('UPDATE mc_moves SET label=?,priv=?,target=?,target_name=?,roster=?,stage=?,marker=?,run=?,code=?,flag=?,stats=?,fails=?,next=?,finished=?,updated=?,lease=NULL,until=0 WHERE id=? AND lease=?')
+    .bind(mv.label,mv.priv,mv.target,mv.target_name,mv.roster,mv.stage,mv.marker,mv.run,mv.code,mv.flag,JSON.stringify(sum),mv.fails,mv.next,mv.finished,t,mv.id,run.lease).run();
+  if(put.meta.changes===1&&mv.stage!=='scan')await countAuthors(run);
+  if(run.sent)await db.prepare('INSERT INTO mc_hours(space,hour,sent) VALUES(?,?,?) ON CONFLICT(space,hour) DO UPDATE SET sent=sent+excluded.sent').bind(mv.space,Math.floor(t/3600),run.sent).run();
+  await record(db,mv.space,run.events);
+}
+async function countAuthors(run){
+  const {db,mv}=run;
+  await db.batch([
+    db.prepare("UPDATE mc_authors SET pending=0 WHERE move=? AND pending!=0 AND actor NOT IN (SELECT DISTINCT actor FROM mc_items WHERE move=? AND state='new')").bind(mv.id,mv.id),
+    db.prepare("INSERT INTO mc_authors(move,actor,label,pending,last) SELECT move,actor,actor,COUNT(*),MAX(ts) FROM mc_items WHERE move=? AND state='new' GROUP BY actor ON CONFLICT(move,actor) DO UPDATE SET pending=excluded.pending,last=excluded.last").bind(mv.id)
+  ]);
+}
+
+// --- Reading side ---------------------------------------------------------
+// Any valid permission for the channel can read it. If one stops working, the next one takes over.
+async function openReader(run){
+  const {env,db,mv}=run,private_=isDM(mv);
+  const rows=(await db.prepare('SELECT * FROM mc_jobs WHERE space=? AND source=? AND secret IS NOT NULL AND expiry>?'+(private_?' AND actor=?':'')+' ORDER BY terms DESC,expiry DESC')
+    .bind(mv.space,private_?dmSource:mv.source,now(),...(private_?[mv.actor]:[])).all()).results;
+  const boss=ownerEmail(env),grants=[];
+  for(const row of rows)try{grants.push({row,x:await openGrant(env,row)})}catch{}
+  grants.sort((a,b)=>Number(b.x.email===boss)-Number(a.x.email===boss)||b.row.terms-a.row.terms||b.row.expiry-a.row.expiry);
+  run.grants=grants;
+  let trouble='';
+  for(const g of grants){
+    try{
+      if(g.x.rot)await hydrateSlack(env,g.x,g.row.id);
+      await sameClickUp(g.x);
+      const dir=run.dir=await directory(env,g.x);
+      if(!private_){
+        const c=await slackChannel(g.x.st,mv.source);
+        if(Number(c.priv)!==g.row.priv){trouble='Kanalın gizliliği değişti. Yeni izin gerekli.';continue}
+        mv.label='#'+c.name;mv.priv=Number(c.priv);
+        run.members=c.priv?new Set(await channelRoster(g.x.st,mv.source)):null;
+        run.owner={center:2,team:g.x.team,dm:mv.source,workspace:g.x.workspace};
+        run.source={people:dir.names,bots:dir.bots};
+      }else{
+        const entry=await privateEntry(g.x,mv,dir),place=placePrivate(g.x,entry,dir);
+        // Receipts belong to the first roster. Someone leaving later must not start the history again.
+        if(mv.roster&&!entry.self)place.owner=JSON.parse(mv.roster);else mv.roster=JSON.stringify(place.owner);
+        run.entry=entry;run.place=place;run.owner=place.owner;
+        run.source={people:dir.names,bots:dir.bots,self:entry.self,origin:place.mode==='vault'&&entry.group||entry.group&&place.ids.length===2?'grup: '+entry.label:''};
       }
-    }));
-    if(wait){
-      const pending=ids.slice(i).filter(id=>!entries.some(e=>e.id===id));
-      if(pending.length)batches.unshift(await signEntry(s,key,{groupPage:pending}));
-      break;
+      run.s={...g.x,grant:g.row.id};run.cutoff=g.row.terms>=2?'':g.row.cutoff;
+      return;
+    }catch(e){
+      if(!(e instanceof Stop)||e.wait||e.hold||e.transient||e.again)throw e;
+      trouble=e.message;
+      say(run,'warn','login',label(mv)+' · Okuma izni kullanılamadı · '+(e.detail||e.code||e.message));
     }
   }
-  const counts=new Map();
-  for(const e of entries)counts.set(e.label,(counts.get(e.label)||0)+1);
-  for(const e of entries)if(!e.self&&!e.group&&counts.get(e.label)>1)e.label+=' · '+e.id;
-  entries.sort((a,b)=>Number(b.self)-Number(a.self)||Number(a.group)-Number(b.group)||a.label.localeCompare(b.label,'tr'));
-  await annotateLogins(env.DB,s,entries,vaultReady(env));
-  const sources=await Promise.all(entries.map(entry=>signEntry(s,key,entry)));
-  return {sources,batches,wait,access,warning:[...warnings].join(' ')};
+  hold('reader',private_?'DM aktarım iznin bitti veya kaldırıldı. Yeniden başlat.':grants.length?'Kanalı okuyabilen izin kalmadı. '+trouble:'Bu kanal için geçerli izin yok. Bir üye yeniden izin vermeli.',{again:seldom});
 }
-async function preview(s,input,db){
-  const owner=ownerOf(s);
-  const n=input.remaining;
-  check(n==='all'||(Number.isSafeInteger(n)&&n>0),'Pozitif bir tam sayı gir.');
-  const limit=n==='all'?50:Math.min(50,n);
-  check(!input.before||/^\d{10}\.\d{6}$/.test(input.before),'Tarih sınırı geçersiz.');
-  const thread=input.parent;
+const identities=new Map();
+async function sameClickUp(x){
+  if(identities.get(x.ct)>now())return;
+  const me=(await cuCall(x.ct,'v2/user','hesap doğrulama')).user;
+  if(String(me?.id)!==x.click||mail(me?.email)!==x.email)throw Object.assign(new Stop('ClickUp hesabı izin verenle eşleşmiyor.'),{rejected:true});
+  if(identities.size>400)identities.clear();
+  identities.set(x.ct,now()+120);
+}
+async function channelRoster(token,id){
+  const out=[];let cursor='';
+  do{
+    const j=await stCall(token,'conversations.members',{channel:id,limit:200,...(cursor?{cursor}:{})});
+    check(Array.isArray(j.members),'Slack kanal üyeleri okunamadı.');
+    out.push(...j.members);cursor=j.response_metadata?.next_cursor||'';
+  }while(cursor);
+  return out;
+}
+async function privateEntry(x,mv,dir){
+  const c=(await stCall(x.st,'conversations.info',{channel:mv.source})).channel,name=u=>dir.names[u]||u;
+  check(c?.id===mv.source&&(c.is_im||c.is_mpim),'Slack sohbetine erişilemedi.');
+  if(c.is_im)return {id:c.id,self:c.user===x.uid,group:false,label:name(c.user),people:{[x.uid]:name(x.uid),[c.user]:name(c.user)}};
+  if(!x.groups)hold('scope','Grup DM’leri için Slack’te mpim:history izni gerekli.',{again:seldom});
+  const ids=await groupMembers(x.st,c.id,x.uid);
+  check(ids,'Bu grubun üyesi değilsin.');
+  return {id:c.id,self:false,group:true,label:ids.filter(u=>u!==x.uid).map(name).join(', '),people:Object.fromEntries(ids.map(u=>[u,name(u)]))};
+}
+
+// --- Scan: who wrote when. No text is stored. ------------------------------
+async function scan(run){
+  const {db,mv,s}=run;
+  while(more(run)){
+    let parent='';
+    const p={channel:mv.source,limit:200,...(run.cutoff?{latest:run.cutoff}:{})};
+    if(mv.stage==='threads'){
+      const t=await db.prepare('SELECT ts,marker FROM mc_replies WHERE move=? AND open=1 ORDER BY ts LIMIT 1').bind(mv.id).first();
+      if(!t){
+        mv.stage='send';mv.marker='';
+        const n=await db.prepare("SELECT COUNT(*) n,COALESCE(SUM(state='new'),0) rest FROM mc_items WHERE move=?").bind(mv.id).first();
+        say(run,'info','scan',label(mv)+' · Tarama bitti · '+n.n+' kayıt, '+n.rest+' taşınacak');
+        if(!n.rest){mv.stage='done';mv.run=0;mv.finished=now()}
+        return;
+      }
+      parent=t.ts;p.ts=t.ts;if(t.marker)p.cursor=t.marker;
+    }else if(mv.marker)p.cursor=mv.marker;
+    let h;
+    try{h=await stCall(s.st,parent?'conversations.replies':'conversations.history',p)}
+    catch(e){
+      if(parent&&e.code==='thread_not_found')h={messages:[]};
+      else if(e.code==='invalid_cursor'){mv.marker='';if(parent)await db.prepare("UPDATE mc_replies SET marker='' WHERE move=? AND ts=?").bind(mv.id,parent).run();continue}
+      else throw e;
+    }
+    check(Array.isArray(h.messages),'Slack geçmişi okunamadı.');
+    const next=h.response_metadata?.next_cursor||'';
+    check(next||!h.has_more,'Slack geçmişi eksik döndü.');
+    await enqueue(run,h.messages,parent,next);
+    if(!parent){mv.marker=next;if(!next)mv.stage='threads'}
+    mv.code='';mv.flag=mv.stage==='scan'?'Geçmiş taranıyor':'Yanıtlar taranıyor';
+  }
+}
+async function enqueue(run,messages,parent,next){
+  const {db,mv,dir,source,opts}=run,people=source.people,rows=[],threads=[],authors=new Map();
+  const list=messages.filter(m=>stamp(m.ts)&&m.ts!==parent&&(!run.cutoff||m.ts<run.cutoff));
+  const keys=await Promise.all(list.map(m=>receiptKey(run.owner,m.ts)));
+  const known=new Map((await db.prepare('SELECT k,state FROM sent WHERE k IN (SELECT value FROM json_each(?))').bind(JSON.stringify(keys)).all()).results.map(r=>[r.k,r.state]));
+  list.forEach((m,i)=>{
+    const row=item(m,source),kind=kindOf(m,dir.bots),actor=actorOf(m),was=known.get(keys[i]);
+    const root=parent||(stamp(m.thread_ts)&&m.thread_ts!==m.ts?m.thread_ts:m.ts);
+    let state='new',note='';
+    if(finished(was)||was==='done'&&!row.files.length)state='ok';
+    else if(row.skip){state='skip';note=row.code}
+    // App messages stay out unless asked for, but never when people replied to them.
+    else if(kind==='bot'){note=m.reply_count>0?'thread':'bot';if(note==='bot'&&!opts.bots&&!was)state='skip'}
+    rows.push([m.ts,root,actor,state,note]);
+    if(!parent&&m.reply_count>0&&root===m.ts)threads.push([m.ts,String(m.latest_reply||m.reply_count)]);
+    if(!authors.has(actor)&&kind!=='system'){
+      const p=dir.people.get(actor);
+      authors.set(actor,[actor,kind==='bot'?appName(m,people):p?.name||personName(m,people),p?.email||'',kind==='bot'?'bot':isDM(mv)?whyArchive(dir,actor):whyArchive(dir,actor,run.members)]);
+    }
+  });
+  const mine='EXISTS(SELECT 1 FROM mc_moves WHERE id=? AND lease=?)',guard=[mv.id,run.lease],json=x=>JSON.stringify(x),col=n=>"json_extract(value,'$["+n+"]')";
+  const jobs=[];
+  if(rows.length)jobs.push(db.prepare('INSERT OR IGNORE INTO mc_items(move,ts,root,actor,state,note) SELECT ?,'+[0,1,2,3,4].map(col).join(',')+' FROM json_each(?) WHERE '+mine).bind(mv.id,json(rows),...guard));
+  if(authors.size)jobs.push(db.prepare('INSERT INTO mc_authors(move,actor,label,email,why) SELECT ?,'+[0,1,2,3].map(col).join(',')+' FROM json_each(?) WHERE '+mine+' ON CONFLICT(move,actor) DO UPDATE SET label=excluded.label,email=excluded.email,why=excluded.why').bind(mv.id,json([...authors.values()]),...guard));
+  if(threads.length)jobs.push(db.prepare("INSERT INTO mc_replies(move,ts,latest) SELECT ?,"+[0,1].map(col).join(',')+" FROM json_each(?) WHERE "+mine+" ON CONFLICT(move,ts) DO UPDATE SET open=CASE WHEN excluded.latest!=mc_replies.latest THEN 1 ELSE mc_replies.open END,marker=CASE WHEN excluded.latest!=mc_replies.latest THEN '' ELSE mc_replies.marker END,latest=excluded.latest").bind(mv.id,json(threads),...guard));
+  if(parent)jobs.push(db.prepare('UPDATE mc_replies SET marker=?,open=? WHERE move=? AND ts=? AND '+mine).bind(next,next?1:0,mv.id,parent,...guard));
+  if(jobs.length)await db.batch(jobs);
+}
+
+// --- Writing side ---------------------------------------------------------
+async function send(run){
+  const {db,mv,s}=run;
+  await assignWriters(run);
+  if(isDM(mv)){const t=await openPrivate(db,s,run.place,run.entry);mv.target=t.id;mv.target_name=t.name}
+  else await channelTarget(run);
+  mv.code='';mv.flag='Aktarılıyor';
+  const parents=new Map(),done=[];
+  // Results are written together. If a slice dies first, the receipts already say what was delivered.
+  const flush=async()=>{if(done.length)await db.batch(done.splice(0))};
+  const job={db,reader:s.st,workspace:s.workspace,target:mv.target,owner:run.owner,source:run.source,names:!isDM(mv),born:mv.created,
+    live:()=>({sql:'EXISTS(SELECT 1 FROM mc_moves WHERE id=? AND lease=? AND run=1)',args:[mv.id,run.lease]}),
+    parentID:async ts=>{
+      if(!parents.has(ts))parents.set(ts,(await db.prepare('SELECT msg FROM mc_posts WHERE k=?').bind(await receiptKey(run.owner,ts)).first())?.msg||'');
+      return parents.get(ts);
+    },
+    notice:(kind,e)=>say(run,'warn','file',label(mv)+' · Dosya aktarılamadı · '+[e.status&&'HTTP '+e.status,e.detail].filter(Boolean).join(' · '))};
+  run.streak=run.stats.streak||0;
+  try{
+    while(more(run)){
+      const batch=(await db.prepare("SELECT ts,root,actor,tries FROM mc_items WHERE move=? AND state='new' ORDER BY root,ts LIMIT ?").bind(mv.id,run.end-Date.now()>15000?40:12).all()).results;
+      if(!batch.length)return;
+      const found=await fetchBatch(run,batch);
+      const keys=new Map(await Promise.all([...new Set(batch.flatMap(i=>[i.ts,i.root]))].map(async t=>[t,await receiptKey(run.owner,t)]))),receipts=await loadMany(db,[...keys.values()]);
+      for(const it of batch){const msg=receipts.get(keys.get(it.root))?.msg;if(msg&&!parents.get(it.root))parents.set(it.root,msg)}
+      for(const it of batch){
+        if(!more(run))return;
+        const m=found.get(it.ts)||await fetchOne(run,it);
+        if(!m){done.push(mark(run,it,'skip','deleted'));continue}
+        const writer=run.writers.get(actorOf(m));
+        if(!writer){   // not the author the scan saw: record the right one and start over with permissions
+          await db.prepare('UPDATE mc_items SET actor=? WHERE move=? AND ts=?').bind(actorOf(m),mv.id,it.ts).run();
+          return;
+        }
+        const pause=quotaWait(writer.ct);
+        if(pause)await nap(run,pause);
+        let r,hint=receipts.get(keys.get(it.ts));
+        for(;;){
+          try{r=await deliver(job,m,async()=>writer,hint);break}
+          catch(e){
+            const first=hint;
+            hint=null;   // whatever happened, the next attempt reads the receipt again
+            if(e.wait){await nap(run,e.wait);continue}
+            if(e.taken&&first)continue;   // the other participant was faster with this one
+            r=await judge(run,it,writer,e);break;
+          }
+        }
+        if(it.root===it.ts&&r.msg)parents.set(it.ts,r.msg);
+        done.push(mark(run,it,r.state,r.note));
+        if(r.state==='ok'&&!r.old)run.sent++;
+        if(r.state==='fix')run.streak++;else if(r.state==='ok'&&!r.old)run.streak=0;
+        if(run.streak>=breakerLimit){run.streak=0;hold('breaker','Art arda '+breakerLimit+' mesaj taşınamadı. Nedenlerine bakıp devam ettir.',{stop:true})}
+      }
+      await flush();
+    }
+  }finally{await flush().catch(()=>{})}
+}
+// Short quota pauses are waited out here, longer ones release the slice.
+async function nap(run,seconds){
+  if(run.end-Date.now()<(seconds+2)*1000||(run.naps=(run.naps||0)+1)>5)throw Object.assign(new Stop('Kota'),{wait:seconds});
+  await sleep(seconds*1000);
+}
+const mark=(run,it,state,note='')=>run.db.prepare('UPDATE mc_items SET state=?,note=? WHERE move=? AND ts=? AND EXISTS(SELECT 1 FROM mc_moves WHERE id=? AND lease=?)').bind(state,note,run.mv.id,it.ts,run.mv.id,run.lease);
+// One message must never hold up the rest. Certain refusals are set aside, unclear ones are retried a few times.
+async function judge(run,it,writer,e){
+  if(e.lost||e.hold||e.identity)throw e;
+  if(e.rejected&&e.status===401){
+    identities.delete(writer.ct);
+    await run.db.prepare("UPDATE mc_authors SET checked='' WHERE move=? AND actor=?").bind(run.mv.id,it.actor).run();
+    throw Object.assign(new Stop('ClickUp bağlantısı geçersiz. Hesap yeniden doğrulanacak.'),{again:5});
+  }
+  if(e.rejected&&e.status===404){if(!isDM(run.mv))run.mv.target_name='';hold('target','ClickUp hedefi bulunamadı. Kanal silinmiş veya arşivlenmiş olabilir.')}
+  if(e.rejected&&!deadLogin.has(e.code)){
+    const why=['HTTP '+(e.status||'?'),e.detail].filter(Boolean).join(' · ');
+    say(run,'warn','rejected',label(run.mv)+' · Mesaj reddedildi · '+why);
+    return {state:'fix',note:(e.status===403?'denied':'rejected')+'|'+why};
+  }
+  if(e.rejected)throw e;
+  const tries=it.tries+1;
+  await run.db.prepare('UPDATE mc_items SET tries=? WHERE move=? AND ts=?').bind(tries,run.mv.id,it.ts).run();
+  if(tries>=5)return {state:'fix',note:(e.again?'unsure':'net')+'|'+(e.detail||'')};
+  throw e;
+}
+async function fetchBatch(run,batch){
+  const {s,mv}=run,found=new Map(),want=new Set(batch.map(i=>i.ts));
+  const pages=async(op,p,limit)=>{
+    let cursor='';
+    for(let n=0;n<limit;n++){
+      const h=await stCall(s.st,op,{channel:mv.source,inclusive:'true',limit:200,...p,...(cursor?{cursor}:{})});
+      for(const m of h.messages||[])if(want.has(m.ts))found.set(m.ts,m);
+      cursor=h.response_metadata?.next_cursor||'';
+      if(!cursor)return;
+    }
+  };
+  const mains=batch.filter(i=>i.root===i.ts).map(i=>i.ts).sort();
+  if(mains.length)await pages('conversations.history',{oldest:mains[0],latest:mains.at(-1)},2);
+  const threads=new Map();
+  for(const i of batch)if(i.root!==i.ts)threads.set(i.root,[...(threads.get(i.root)||[]),i.ts]);
+  for(const [root,list] of threads){
+    list.sort();
+    try{await pages('conversations.replies',{ts:root,oldest:list[0],latest:list.at(-1)},5)}
+    catch(e){if(e.code!=='thread_not_found')throw e}
+  }
+  return found;
+}
+// The certain answer for a message the window did not contain. Missing here means deleted in Slack.
+async function fetchOne(run,it){
+  const {s,mv}=run,reply=it.root!==it.ts;
+  try{
+    const h=await stCall(s.st,reply?'conversations.replies':'conversations.history',{channel:mv.source,...(reply?{ts:it.root}:{}),oldest:it.ts,latest:it.ts,inclusive:'true',limit:5});
+    return h.messages?.find(m=>m.ts===it.ts);
+  }catch(e){if(e.code==='thread_not_found')return undefined;throw e}
+}
+
+// Everyone writes from their own account. People who cannot sign in any more are posted by the
+// archive account, a member of the same conversation, with their name and the original time.
+async function assignWriters(run){
+  const {db,mv,s,dir,opts}=run,waiting=[],archived=[];
+  const rows=(await db.prepare("SELECT i.actor,COUNT(*) n,MAX(i.ts) last,COALESCE(MAX(a.label),i.actor) label,COALESCE(MAX(a.checked),'') checked,COALESCE(MAX(a.why),'') was FROM mc_items i LEFT JOIN mc_authors a ON a.move=i.move AND a.actor=i.actor WHERE i.move=? AND i.state='new' GROUP BY i.actor").bind(mv.id).all()).results;
+  run.writers=new Map();
+  for(const r of rows)r.why=whyArchive(dir,r.actor,isDM(mv)?null:run.members);
+  // Accounts open and close after the scan. The lists of who still has to act follow.
+  const moved=rows.filter(r=>r.why!==r.was&&r.was!=='bot');
+  if(moved.length)await db.batch(moved.map(r=>db.prepare('UPDATE mc_authors SET why=? WHERE move=? AND actor=?').bind(r.why,mv.id,r.actor)));
+  for(const r of rows){
+    const why=r.why;
+    if(!why){
+      const w=await ownWriter(run,r);
+      if(w){run.writers.set(r.actor,w);continue}
+      if(!opts.archive){waiting.push(r.label);continue}
+    }
+    archived.push(r);
+  }
+  if(waiting.length)hold('perm','İzin bekleniyor · '+names(waiting),{again:seldom});
+  if(!archived.length)return;
+  const a=await archiveAccount(run,()=>true);
+  if(!a)hold('archive','Giriş yapamayan '+archived.length+' yazarın mesajı için bu kanala güncel koşullarla izin veren bir üye gerekli.',{again:seldom});
+  for(const r of archived)run.writers.set(r.actor,{...a,archive:r.actor!==a.uid});
+}
+// The reader comes first, then any other member whose permission includes posting for absent authors.
+async function archiveAccount(run,fits){
+  const {mv,s}=run,own={x:s,row:{id:s.grant}};
+  for(const g of isDM(mv)?[own]:[own,...run.grants.filter(g=>g.x.click!==s.click)]){
+    if(!g.x.allowArchive||!fits(g.x.click))continue;
+    try{await sameClickUp(g.x)}catch(e){if(!e.rejected)throw e;continue}
+    return {uid:g.x.uid,ct:g.x.ct,click:g.x.click,archive:true,
+      live:()=>({sql:'EXISTS(SELECT 1 FROM mc_jobs WHERE id=? AND secret IS NOT NULL AND expiry>?)',args:[g.row.id,now()]})};
+  }
+  return null;
+}
+async function ownWriter(run,r){
+  const {env,db,mv,s,dir}=run,p=dir.people.get(r.actor);
+  if(isDM(mv)){
+    if(p.uid===s.uid)return {uid:s.uid,ct:s.ct,click:s.click};
+    const w=await dmWriter(env,mv.space,p);
+    if(!w)return null;
+    if(r.checked!==w.grant)try{await sameClickUp(w);await checked(run,r,w.grant)}catch(e){if(!e.rejected)throw e;return null}
+    return w;
+  }
+  const g=run.grants.find(g=>g.row.actor===p.uid&&g.row.priv===mv.priv&&g.x.click===p.click&&g.x.email===p.email&&(g.row.terms>=2||g.row.cutoff>r.last));
+  if(!g)return null;
+  if(r.checked!==g.row.id)try{await sameClickUp(g.x);await checked(run,r,g.row.id)}
+  catch(e){
+    if(!e.rejected)throw e;
+    say(run,'warn','login',mv.label+' · '+r.label+' ClickUp bağlantısını yenilemeli');
+    return null;
+  }
+  // Checked again in the same statement that claims each message, so a withdrawal takes effect at once.
+  return {uid:p.uid,ct:g.x.ct,click:g.x.click,
+    live:ts=>({sql:'EXISTS(SELECT 1 FROM mc_jobs WHERE id=? AND secret IS NOT NULL AND expiry>? AND (terms>=2 OR cutoff>?))',args:[g.row.id,now(),ts]})};
+}
+const checked=(run,r,id)=>run.db.prepare('UPDATE mc_authors SET checked=? WHERE move=? AND actor=?').bind(id,run.mv.id,r.actor).run();
+
+async function channelTarget(run){
+  const {db,mv,s,dir,opts}=run,root=chatRoot(s),want=mv.priv?'PRIVATE':'PUBLIC',kind=mv.priv?'özel':'herkese açık';
+  const pinned=await pinnedTarget(db,run.owner),id=mv.target||pinned;
+  const again=!!mv.target_name&&mv.target===pinned;
+  let info;
+  if(id){
+    try{const j=await cuCall(s.ct,root+'/'+id,'hedef kanal');info=j.data??j}catch(e){if(!e.rejected||e.status===401)throw e}
+    if(!isChannel(info))hold('target','Seçili ClickUp kanalı açılamıyor. Silinmiş, arşivlenmiş veya '+(s.email||'okuyan hesap')+' üye değil. Hedefi seç.');
+  }else{
+    const hits=(await clickPages(s.ct,root,'channels','&channel_types=CHANNEL')).filter(c=>sameName(c.name,mv.label));
+    if(hits.length>1)hold('target','ClickUp’ta '+mv.label+' adında birden fazla kanal var. Hedefi seç.');
+    info=hits[0]||await createChannel(run,want);
+  }
+  if(!isChannel(info)||info.visibility!==want)hold('target','ClickUp’taki '+(cleanName(info?.name)||mv.label)+' kanalı '+kind+' değil. Aynı gizlilikte bir hedef seç.');
+  if(mv.priv&&(info.location?.id||info.location_id||info.parent_id))hold('target','Özel kanal için Space veya List’e bağlı olmayan bir ClickUp kanalı seç.');
+  let list;
+  try{list=await clickPages(s.ct,root+'/'+info.id+'/members','members')}
+  catch(e){
+    if(!e.rejected||e.status===401||mv.priv)throw e;
+    if(!opts.guests)hold('guests','Hedef kanalın üyeleri okunamadı. Şirket dışından üye olmadığını ClickUp’ta kontrol edip onayla.');
+    list=[];
+  }
+  const who=m=>dir.nameBy.get(memberID(m))||cleanName(m.name||m.username||m.user?.username)||memberID(m);
+  if(mv.priv){
+    const inSlack=new Set([...run.members].map(u=>dir.people.get(u)?.click).filter(Boolean));
+    const extra=list.filter(m=>!inSlack.has(memberID(m)));
+    if(extra.length)hold('members','Hedefte Slack kanalının üyesi olmayan hesap var · '+names(extra.map(who))+'. Çıkarılınca devam eder.');
+    const ids=new Set(list.map(memberID)),missing=[...inSlack].filter(x=>!ids.has(x));
+    if(!ids.has(s.click))hold('members','Okuyan hesap ('+s.email+') hedef kanalın üyesi değil. ClickUp’ta ekle.');
+    if(missing.length&&!again)say(run,'warn','missing',mv.label+' · ClickUp kanalında olmayan Slack üyeleri · '+names(missing.map(x=>dir.nameBy.get(x)||x),10));
+    // Someone who is not in the ClickUp channel cannot post there. The archive account does it with their name.
+    for(const [actor,w] of run.writers)if(!ids.has(w.click)){
+      const a=await archiveAccount(run,click=>ids.has(click));
+      if(!a)hold('archive','Hedef kanalda üye olmayan yazarlar için güncel koşullarla izin veren bir kanal üyesi gerekli.',{again:seldom});
+      run.writers.set(actor,a);
+    }
+  }else if(!opts.guests){
+    const outside=list.filter(m=>{const e=mail(m.email??m.user?.email)||dir.mailBy.get(memberID(m));return e&&!colleague(e,s)});
+    if(outside.length)hold('guests','Hedef kanalda şirket dışından hesap var · '+names(outside.map(who))+'. Çıkarılınca veya geçiş sorumlusu onaylayınca sürer.');
+  }
+  mv.target=info.id;mv.target_name=cleanName(info.name)||info.id;
+  if(pinned!==info.id)await pinTarget(db,run.owner,info.id);
+}
+async function createChannel(run,visibility){
+  const {mv,s,dir}=run,root=chatRoot(s);
+  if(!s.allowCreate)hold('target','ClickUp’ta '+mv.label+' yok. Hedefi seç veya kanala yeniden izin ver.');
+  const members=run.members||new Set(await channelRoster(s.st,mv.source));
+  let ids=[...new Set([...members].map(u=>dir.people.get(u)?.click).filter(x=>x&&x!==s.click))];
+  if(ids.length>100){
+    if(visibility==='PRIVATE')hold('target','Kanalda 100’den fazla üye var. ClickUp kanalını elle açıp hedef olarak seç.');
+    ids=ids.slice(0,100);
+  }
+  let c;
+  try{const j=await cuCall(s.ct,root,'kanal oluşturma',{name:mv.label.slice(1),visibility,user_ids:ids});c=j.data??j}
+  catch(e){
+    if(!e.rejected||e.status===401)throw e;
+    hold('target','ClickUp '+mv.label+' kanalını açmadı (HTTP '+e.status+'). Aynı adda göremediğin bir kanal olabilir. Hedefi seç.');
+  }
+  check(clickID(c?.id),'Yeni kanal kimliği alınamadı.');
+  say(run,'audit','created',mv.label+' · ClickUp kanalı açıldı · '+(visibility==='PRIVATE'?'özel':'herkese açık')+' · '+(ids.length+1)+' üye');
+  const j=await cuCall(s.ct,root+'/'+c.id,'hedef kanal');
+  return j.data??j;
+}
+
+// --- Scheduling -----------------------------------------------------------
+const runnable="SELECT id,actor FROM mc_moves WHERE run=1 AND stage!='done' AND next<=? AND until<=?";
+// All slices of one invocation share a single D1 allowance.
+async function runAll(outer,ms){
+  const db=metered(outer.DB),env=Object.create(outer,{DB:{value:db}}),end=Date.now()+ms;
+  for(let n=0;n<400&&Date.now()<end-3000&&db.used<800;n++){
+    // "next" is zero for work that can go on and set for obstacles that are due for another look.
+    // Three places go to the former and one to the latter, so neither can starve the other.
+    const [free,late]=(await db.batch([" AND next=0 ORDER BY updated LIMIT 16"," AND next>0 ORDER BY next LIMIT 4"].map(sql=>db.prepare(runnable+sql).bind(now(),now())))).map(r=>r.results);
+    // Private conversations of one person share that person's quota, so they take turns.
+    const pick=[],busy=new Set(),take=(list,limit)=>{for(const m of list)if(pick.length<limit&&!pick.includes(m)&&!(m.actor&&busy.has(m.actor))){pick.push(m);busy.add(m.actor)}};
+    take(free,3);take(late,pick.length+1);take(free,4);take(late,4);
+    if(pick.length){
+      await Promise.all(pick.map(m=>runMove(env,m.id,Math.min(45000,end-Date.now())).catch(e=>console.error(JSON.stringify({level:'error',code:'slice',move:m.id,text:String(e?.message).slice(0,200)})))));
+      continue;
+    }
+    // Nothing is due yet. Stay for work that becomes due while this invocation still has time.
+    const due=(await db.prepare("SELECT MIN(MAX(next,until)) t FROM mc_moves WHERE run=1 AND stage!='done'").first())?.t;
+    if(!due||due*1000>end-5000)return;
+    await sleep(Math.max(1000,due*1000-Date.now()));
+  }
+}
+// One slice of whatever this person may drive. Returns false when there is nothing to do right now.
+async function runOne(env,s,all,id,ms){
+  const list=(await env.DB.prepare(runnable+" AND space=? AND (actor=? OR kind='channel' AND ?=1)"+(id?' AND id=?':'')+' ORDER BY updated LIMIT 1').bind(now(),now(),scopeOf(s),s.uid,Number(all),...(id?[id]:[])).all()).results;
+  return list.length?runMove(env,list[0].id,ms):false;
+}
+
+// --- Buttons --------------------------------------------------------------
+// Continue with messages that were put back in line, without reading the history again.
+const requeue=(db,id)=>db.prepare("UPDATE mc_moves SET updated=?,goal='send',run=1,next=0,code='',fails=0,flag='Sırada',stage=CASE WHEN stage='done' THEN 'send' ELSE stage END WHERE id=?").bind(now(),id).run();
+async function moveFor(db,s,id,isAdmin){
+  check(recordID(id),'Geçersiz kayıt.');
+  const mv=await db.prepare('SELECT * FROM mc_moves WHERE id=? AND space=?').bind(id,scopeOf(s)).first();
+  check(mv&&(isDM(mv)?mv.actor===s.uid:isAdmin),'Kayıt bulunamadı.');
+  return mv;
+}
+async function control(env,s,input,isAdmin){
+  const db=env.DB,mv=await moveFor(db,s,input.id,isAdmin),t=now(),opts=JSON.parse(mv.opts),done=JSON.parse(mv.stats).ok||0;
+  const set=(sql,...a)=>db.prepare('UPDATE mc_moves SET updated=?,'+sql+' WHERE id=?').bind(t,...a,mv.id).run();
+  const note=text=>audit(db,mv.space,s.uid,label(mv)+' · '+text,mv.id);
+  switch(input.op){
+    case 'start':
+      check(mv.stage!=='out','Önce kanalı kapsama al.');
+      await set("goal='send',run=1,next=0,code='',fails=0,started=COALESCE(started,?),started_by=?,stage=CASE WHEN stage='done' THEN 'scan' ELSE stage END",t,s.uid);
+      return note('Aktarım başlatıldı');
+    case 'pause':
+      await set("run=0,lease=NULL,until=0,code='paused',flag='Duraklatıldı'");
+      return note('Duraklatıldı');
+    // Reads the history again. Receipts keep everything that already arrived in place.
+    case 'sync':
+      check(!['out'].includes(mv.stage)&&mv.until<=t,'Şu anda işleniyor. Birazdan yeniden dene.');
+      await set("stage='scan',marker='',run=1,next=0,code='',fails=0,flag='Yeni mesajlar aranıyor'");
+      return note('Yeniden tarama istendi');
+    case 'retry':
+      await db.prepare("UPDATE mc_items SET state='new',tries=0,note='' WHERE move=? AND state='fix'").bind(mv.id).run();
+      await requeue(db,mv.id);
+      return note('Taşınamayanlar yeniden deneniyor');
+    case 'options':{
+      const next={...opts};
+      for(const k of ['archive','bots','guests'])if(typeof input[k]==='boolean')next[k]=input[k];
+      // The one way messages could reach someone outside the company, so it is not every administrator's to open.
+      check(!next.guests||opts.guests||owner(s,env),'Şirket dışından üyeleri yalnızca geçiş sorumlusu onaylayabilir.');
+      await set("opts=?,next=0,code=CASE WHEN code IN ('perm','guests','archive') THEN '' ELSE code END",JSON.stringify(next));
+      if(next.bots!==opts.bots)await db.batch([
+        next.bots?db.prepare("UPDATE mc_items SET state='new' WHERE move=? AND state='skip' AND note='bot'").bind(mv.id):db.prepare("UPDATE mc_items SET state='skip' WHERE move=? AND state='new' AND note='bot'").bind(mv.id),
+        db.prepare("UPDATE mc_moves SET stage='send',run=CASE WHEN goal='send' THEN 1 ELSE run END WHERE id=? AND stage='done' AND EXISTS(SELECT 1 FROM mc_items WHERE move=? AND state='new')").bind(mv.id,mv.id)
+      ]);
+      const on=k=>next[k]?'açık':'kapalı';
+      return note('Seçenekler · izin vermeyenleri arşivden gönder '+on('archive')+' · uygulama mesajları '+on('bots')+' · harici üye onayı '+on('guests'));
+    }
+    case 'target':
+      check(!isDM(mv)&&clickID(input.target),'Bir ClickUp kanalı seç.');
+      check(!done||mv.code==='target','Aktarım başladıktan sonra hedef değiştirilemez.');
+      await set("target=?,target_name=?,next=0,code=CASE WHEN code='target' THEN '' ELSE code END",input.target,cleanName(input.name));
+      return note('Hedef seçildi · '+cleanName(input.name));
+    case 'out':
+      check(!isDM(mv)&&!done,'Aktarımı başlamış kanal kapsam dışına alınamaz.');
+      await set("stage='out',run=0,code='',flag='Kapsam dışı'");
+      return note('Kapsam dışına alındı');
+    case 'in':
+      check(mv.stage==='out','Kanal zaten kapsamda.');
+      await set("stage='scan',marker='',goal='scan',run=1,next=0,flag=''");
+      return note('Kapsama alındı');
+    default:throw new Stop('Geçersiz işlem.');
+  }
+}
+async function listTargets(env,s,id){
+  const mv=await moveFor(env.DB,s,id,true);
+  check(!isDM(mv),'Hedef yalnızca kanallar için seçilir.');
+  const run={env,db:env.DB,mv:{...mv},events:[]};
+  await openReader(run);
+  const want=run.mv.priv?'PRIVATE':'PUBLIC';
+  const all=ct=>clickPages(ct,chatRoot(run.s),'channels','&channel_types=CHANNEL');
+  let list=(await all(run.s.ct)).filter(c=>isChannel(c)&&c.visibility===want);
+  // The reader's private channels are not every administrator's business.
+  if(run.mv.priv&&!owner(s,env)){const own=new Set((await all(s.ct)).map(c=>c.id));list=list.filter(c=>own.has(c.id)||sameName(c.name,run.mv.label))}
+  return {targets:list.map(c=>({id:c.id,label:cleanName(c.name)||c.id})).sort((a,b)=>a.label.localeCompare(b.label,'tr')),private:want==='PRIVATE'};
+}
+
+// ── dm ────────────────────────────────────────────────────────────────────
+// Direct messages: background transfer of whole conversations, and a preview for hand-picked messages.
+// Message text is only ever shown to the person who can already read it in Slack.
+
+async function chosen(env,s,source){
+  const entry=await verifiedEntry(s,source);
+  check(entry.id&&entry.people&&!entry.channel,'Bir sohbet seç.');
+  if(entry.group){const access=groupAccess(s,env);check(access.history,access.note)}
+  return entry;
+}
+async function moveDMs(env,s,input){
+  checkConsent(input);
+  check(Array.isArray(input.sources)&&input.sources.length>0&&input.sources.length<=60,'En az bir sohbet seç.');
+  check(s.canFiles,'Dosyalar için Slack’te files:read izni gerekli.');
+  const entries=[];
+  for(const source of input.sources)entries.push(await chosen(env,s,source));
+  // The person's own Slack and ClickUp access is kept encrypted for this work, at most seven days.
+  await addGrant(env,s,{source:dmSource,label:'DM aktarımı',priv:1});
+  await wakeDMs(env.DB,scopeOf(s),s.uid);
+  for(const e of entries){
+    const kind=e.self?'self':e.group?'group':'dm';
+    const mv=await ensureMove(env.DB,{space:scopeOf(s),kind,source:e.id,actor:s.uid,label:e.label,priv:1},'send');
+    await env.DB.prepare("UPDATE mc_moves SET label=?,goal='send',run=1,next=0,code='',fails=0,flag='Sırada',opts=?,started=COALESCE(started,?),started_by=?,stage=CASE WHEN stage='done' THEN 'scan' ELSE stage END WHERE id=? AND until<=?")
+      .bind(e.label,JSON.stringify({archive:input.archive===true}),now(),s.uid,mv.id,now()).run();
+  }
+  await audit(env.DB,scopeOf(s),s.uid,entries.length+' özel sohbet için aktarım başlatıldı'+(input.archive===true?' · izin vermeyenler arşiv olarak':''));
+  return {count:entries.length};
+}
+
+// Receipts belong to the people the transfer started with, so a preview after someone left still knows what moved.
+async function placed(env,s,entry,dir){
+  const place=placePrivate(s,entry,dir);
+  if(entry.self)return place;
+  const mv=await env.DB.prepare("SELECT roster FROM mc_moves WHERE space=? AND kind!='channel' AND source=? AND actor=?").bind(scopeOf(s),entry.id,s.uid).first();
+  return mv?.roster?{...place,owner:JSON.parse(mv.roster)}:place;
+}
+const receipts=async(db,keys)=>new Map((await db.prepare('SELECT s.k,s.state,p.miss FROM sent s LEFT JOIN mc_posts p ON p.k=s.k WHERE s.k IN (SELECT value FROM json_each(?))').bind(JSON.stringify(keys)).all()).results.map(r=>[r.k,r]));
+const revision=(s,place,row)=>hash(JSON.stringify([s.session,place.owner,place.recipients,row]));
+async function preview(env,s,input){
+  const db=env.DB,entry=await chosen(env,s,input.source),dir=await directory(env,s),place=await placed(env,s,entry,dir);
+  const n=input.remaining,thread=input.parent;
+  check(n==='all'||Number.isSafeInteger(n)&&n>0,'Pozitif bir tam sayı gir.');
+  check(!input.before||stamp(input.before),'Tarih sınırı geçersiz.');
   check(!thread||stamp(thread),'Geçersiz yanıt dizisi.');
   check(!input.cursor||typeof input.cursor==='string'&&input.cursor.length<1024,'Geçersiz sayfa.');
-  const h=thread?await stCall(s.st,'conversations.replies',{channel:s.dm,ts:thread,limit:50,
-    ...(input.cursor?{cursor:input.cursor}:{}),...(input.after?{oldest:input.after,inclusive:'false'}:{})}):
-    await stCall(s.st,'conversations.history',{channel:s.dm,limit,...(input.before?{latest:input.before,inclusive:'false'}:{})});
+  const limit=n==='all'?50:Math.min(50,n);
+  const h=await stCall(s.st,thread?'conversations.replies':'conversations.history',{channel:entry.id,limit:thread?50:limit,...(thread?{ts:thread}:{}),
+    ...(input.cursor?{cursor:input.cursor}:{}),...(!thread&&input.before?{latest:input.before,inclusive:'false'}:{})});
   check(Array.isArray(h.messages),'Geçmiş okunamadı.');
   const messages=thread?h.messages.filter(m=>m.ts!==thread&&m.thread_ts===thread):h.messages.slice(0,limit);
-  const threads=thread?[]:messages.filter(m=>m.reply_count>0&&(!m.thread_ts||m.thread_ts===m.ts)).map(m=>m.ts);
-  const rows=messages.map(m=>item(m,owner,s.source)).sort((a,b)=>b.ts.localeCompare(a.ts));
-  const more=!!(h.has_more||h.response_metadata?.next_cursor||rows.length===limit);
+  const source={people:dir.names,bots:dir.bots,self:entry.self};
+  const list=messages.map(m=>({m,row:item(m,source)})).sort((a,b)=>b.row.ts.localeCompare(a.row.ts));
+  const keys=await Promise.all(list.map(x=>receiptKey(place.owner,x.row.ts))),known=await receipts(db,keys);
+  const granted=await activeDMs(db,scopeOf(s),Object.keys(entry.people));
+  const rows=await Promise.all(list.map(async({m,row},i)=>{
+    const was=known.get(keys[i]),left=outstanding(was?.state,row.files,was?.miss),uid=actorOf(m),why=uid===s.uid?'':whyArchive(dir,uid);
+    const done=was&&!left.open&&!left.files.length,open=!!left.open;
+    const waiting=!entry.self&&uid!==s.uid&&!why&&!granted.has(uid);
+    const skip=row.skip||(done?'Önceden aktarılmış':open?'Gönderim sonucu belirsiz':waiting?'Yazar izni bekleniyor · '+row.author:'');
+    return {ts:row.ts,parent:row.parent,date:row.date,author:row.author,thread:row.thread,skip,done:!!done,open,archive:!!why,
+      text:skip?'':row.body,files:skip?[]:left.files.map(f=>({name:f.name,size:f.size,inline:f.inline})),onlyFiles:!!was&&!done&&!open,
+      lost:row.lost.map(x=>x.name+' · '+lostText[x.why]),rev:skip?'':await revision(s,place,row)};
+  }));
+  const more=!!(h.has_more||h.response_metadata?.next_cursor||messages.length===limit);
   const next=!thread&&rows.length&&more&&(n==='all'||n>rows.length)?rows.at(-1).ts:null;
   check(!next||!input.before||next<input.before,'Sayfalama ilerlemedi. Yeniden önizle.');
   const cursor=thread?h.response_metadata?.next_cursor||'':'';
-  const after=thread&&h.has_more&&!cursor?rows[0]?.ts:'';
-  check(!thread||!h.has_more||cursor||after,'Yanıtlar eksik. Tekrar önizle.');
   check(!cursor||cursor!==input.cursor,'Yanıt sayfası ilerlemedi.');
-  check(!after||!input.after||after>input.after,'Yanıt tarihi ilerlemedi.');
-  const states=[];
-  const keys=await Promise.all(rows.map(r=>hash(JSON.stringify([owner,r.ts]))));
-  if(rows.length){
-    const q="SELECT k,state FROM sent WHERE k IN ("+keys.map(()=>'?').join(',')+")";
-    const hit=await db.prepare(q).bind(...keys).all();
-    const known=new Map(hit.results.map(x=>[x.k,x.state]));
-    rows.forEach((r,i)=>{states[i]=known.get(keys[i])});
-  }
-  const usersByTS=new Map(messages.map(m=>[m.ts,m.user]));
-  let authorized=new Set();
-  if(!s.source.self)try{authorized=await activeDMs(db,s,Object.keys(s.source.people).filter(uid=>uid!==s.uid))}catch{}
-  const out=await Promise.all(rows.map(async (r,i)=>{
-    const plan=mediaPlan(r,states[i]);
-    const writer=usersByTS.get(r.ts);
-    const needsGrant=!s.source.self&&writer!==s.uid&&!authorized.has(writer);
-    const skip=plan.skip||(needsGrant?'Yazar izni bekleniyor · '+r.author:((r.files.length&&!s.canFiles&&!plan.verify)?canRead:''));
-    const review=imgState(states[i])?await reviewKey(s,keys[i],states[i]):'';
-    return {ts:r.ts,date:r.date,author:r.author,thread:r.thread,parent:r.parent,skip,review,deferred:plan.deferred||0,verify:!!plan.verify,only:!!plan.only,
-      files:skip?[]:r.files.map(p=>({name:p.name,size:p.size,inline:p.inline})),missing:r.missing,reason:r.reason,
-      text:skip||plan.only?'':r.body,rev:skip?'':await revision(s,owner,r,plan.only)};
-  }));
-  return {rows:out,next,threads,cursor,after,workspace:s.name,recipients:s.recipients};
+  return {rows,next,cursor,recipients:place.recipients,vault:place.mode==='vault',
+    threads:thread?[]:messages.filter(m=>m.reply_count>0&&(!m.thread_ts||m.thread_ts===m.ts)).map(m=>m.ts)};
 }
-async function send(s,input,db,env){
-  check(/^\d{10}\.\d{6}$/.test(input.ts),'Geçersiz mesaj.');
-  const owner=ownerOf(s);
-  check(!input.parent||stamp(input.parent),'Geçersiz yanıt.');
-  const h=input.parent?await stCall(s.st,'conversations.replies',{channel:s.dm,ts:input.parent,oldest:input.ts,latest:input.ts,inclusive:'true',limit:3}):
-    await stCall(s.st,'conversations.history',{channel:s.dm,latest:input.ts,inclusive:'true',limit:1});
-  const original=h.messages?.find(m=>m.ts===input.ts&&(!input.parent||m.thread_ts===input.parent));
-  check(original,'Kaynak mesaj bulunamadı. Tekrar önizle.');
-  check(!s.source.channel||s.requiredAuthor===original.user,'Kaynak mesaj yazarı değişti. Gönderim durdu.');
-  const row=item(original,owner,s.source);
-  const fingerprint=await hash(JSON.stringify([owner,row.ts]));
-  const previous=await db.prepare('SELECT state FROM sent WHERE k=?').bind(fingerprint).first();
-  const plan=mediaPlan(row,previous?.state);
-  if(plan.complete)return {status:'Önceden aktarılmış'};
-  if(['sending','sending:image'].includes(previous?.state))return {status:'Başka bir gönderim sürüyor veya doğrulama bekliyor.',locked:true};
-  check(!plan.skip,plan.skip);
-  check(input.rev===await revision(s,owner,row,plan.only),'Önizleme veya oturum değişti. Tekrar önizle.');
-  if(!s.source.self&&!s.source.channel)s=await dmWriter(s,env,original.user);
-  if(s.source.self)check(original.user===s.uid,'Kendi notunun yazarı doğrulanamadı.');
-  const click=(path,label,body)=>cuCall(s.ct,path,label,body);
-  const root='v3/workspaces/'+owner.workspace+'/chat/';
-  let dmRes;
-  if(s.source.channel)dmRes=await channelInfo(s,s.ct);
-  else{
-    // Reuse the canonical target rather than creating a conversation as a different author.
-    const routeKey=!s.source.self?await hash(JSON.stringify(['route',owner])):null;
-    const pinned=routeKey?await db.prepare('SELECT state FROM sent WHERE k=?').bind(routeKey).first():null;
-    if(pinned){
-      check(/^channel:[A-Za-z0-9_-]+$/.test(pinned.state),'Önceki DM hedefi doğrulanamadı.');
-      dmRes=await click(root+'channels/'+pinned.state.slice(8),'önceki DM hedefi');
-      const existing=dmRes.data??dmRes;
-      check(existing.id===pinned.state.slice(8),'Önceki DM hedefi değişti.');
-    }else{
-      if(s.guard)await s.guard();
-      dmRes=await click(root+'channels/direct_message','hedef DM',{user_ids:s.ids.filter(id=>id!==s.click)});
-    }
-  }
-  const dm=dmRes.data??dmRes;
-  check(typeof dm.id==='string' && /^[a-zA-Z0-9_-]+$/.test(dm.id) && targetType(s,dm), 'Hedef özel DM doğrulanamadı. Gönderim durdu.');
-  if(s.source.channel)check(normalize(dm.name)===normalize(s.source.label),'Hedef adı değişti.');
-  const path = root+'channels/'+dm.id;
-  await verifyTarget(click,path,s);
-  if(!s.source.self){
-    // Pin the first verified DM to this roster across different OAuth sessions.
-    const routeKey=await hash(JSON.stringify(['route',owner]));
-    await db.prepare('INSERT OR IGNORE INTO sent(k,state) VALUES(?,?)').bind(routeKey,'channel:'+dm.id).run();
-    const pinned=await db.prepare('SELECT state FROM sent WHERE k=?').bind(routeKey).first();
-    check(pinned?.state==='channel:'+dm.id,'Aynı kişilere farklı bir ClickUp DM’i döndü. Gönderim durdu.');
-  }
-  if(row.files.length && (!plan.verify||imgState(previous?.state))){
-    return attachmentMessage(s,db,dm,original,row,path,root,click,fingerprint,previous?.state,plan.only);
-  }
-  // Only v1.0/v1.1 pending records can have a visible legacy prefix.
-  if(previous?.state==='pending'){
-    const oldHeader='Slack · '+row.date+' TSİ · SLK-'+row.ts.replace('.','')+'\n';
-    const history=await click(path+'/messages?limit=100&content_format=text%2Fplain','önceki sürüm kontrolü');
-    const matches=array(history,'messages').filter(m=>m.content?.trim()===oldHeader+row.text);
-    check(matches.length===1,'Eski aktarım doğrulanamadı. Yeni mesaj gönderilmedi. ClickUp’ı kontrol et.');
-    await db.prepare("UPDATE sent SET state='done' WHERE k=? AND state='pending'").bind(fingerprint).run();
-    return {status:'Önceden aktarılmış'};
-  }
-  let id;
-  if(previous){
-    // Only verify the exact ID returned by ClickUp. Equal message bodies are not evidence of delivery.
-    check(/^verify:[a-zA-Z0-9_-]+$/.test(previous.state),'Gönderim sonucu belirsiz. Tekrar gönderilmedi. ClickUp’ı kontrol et.');
-    id=previous.state.slice(7);
-  }else{
-    const lock=await db.prepare("INSERT OR IGNORE INTO sent(k,state) VALUES(?, 'sending')").bind(fingerprint).run();
-    if(lock.meta.changes!==1)return {status:'Eşzamanlı işlem nedeniyle tekrar gönderilmedi.',locked:true};
-    let post;
-    try{
-      if(s.guard){try{await s.guard()}catch(e){e.rejected=true;throw e}}
-      post=await click(path+'/messages','mesaj gönderimi',{type:'message',content_format:'text/plain',content:row.text});
-    }catch(e){
-      if(e.wait||e.rejected)await db.prepare("DELETE FROM sent WHERE k=? AND state='sending'").bind(fingerprint).run();
-      throw e;
-    }
-    id=(post.data??post).id;
-    check(id && /^[a-zA-Z0-9_-]+$/.test(id),'Gönderim belirsiz. Önce ClickUp’ı kontrol et.');
-    const receipt=await db.prepare("UPDATE sent SET state=? WHERE k=? AND state='sending'").bind('verify:'+id,fingerprint).run();
-    check(receipt.meta.changes===1,'Gönderim kaydı doğrulanamadı. Önce ClickUp’ı kontrol et.');
-  }
-  const read=await click(root+'messages/'+id+'?content_format=text%2Fplain','gönderim doğrulaması');
-  const msg=read.data??read;
-  check(String(msg.id)===String(id) && msg.content?.trim()===row.text &&
-    (!msg.channel_id || msg.channel_id===dm.id) && ((s.source.channel||s.strictAuthor)?String(messageAuthor(msg))===s.click:(!msg.user_id || s.ids.includes(String(msg.user_id)))),
-    'Gönderim sonrası doğrulama başarısız. ClickUp’ı kontrol et.');
-  await db.prepare("UPDATE sent SET state='done' WHERE k=?").bind(fingerprint).run();
-  return {status:previous?'Önceden gönderildi ve doğrulandı':'Gönderildi ve doğrulandı'};
+async function sendPicked(env,s,input){
+  check(stamp(input.ts)&&(!input.parent||stamp(input.parent)),'Geçersiz mesaj.');
+  const db=env.DB,entry=await chosen(env,s,input.source),dir=await directory(env,s),place=await placed(env,s,entry,dir);
+  check(entry.self||input.share===true,'Ortak sohbet onayı gerekli.');
+  const h=await stCall(s.st,input.parent?'conversations.replies':'conversations.history',{channel:entry.id,...(input.parent?{ts:input.parent,oldest:input.ts}:{oldest:input.ts}),latest:input.ts,inclusive:'true',limit:3});
+  const m=h.messages?.find(x=>x.ts===input.ts&&(!input.parent||x.thread_ts===input.parent));
+  check(m,'Kaynak mesaj bulunamadı. Tekrar önizle.');
+  const source={people:dir.names,bots:dir.bots,self:entry.self,origin:place.mode==='vault'&&entry.group||entry.group&&place.ids.length===2?'grup: '+entry.label:''};
+  check(input.rev===await revision(s,place,item(m,source)),'Mesaj önizlemeden sonra değişti. Tekrar önizle.');
+  const target=await openPrivate(db,s,place,entry);
+  const job={db,reader:s.st,workspace:s.workspace,target:target.id,owner:place.owner,source,
+    parentID:async ts=>(await db.prepare('SELECT msg FROM mc_posts WHERE k=?').bind(await receiptKey(place.owner,ts)).first())?.msg||''};
+  const r=await deliver(job,m,async()=>{
+    const uid=actorOf(m);
+    if(uid===s.uid)return {uid,ct:s.ct,click:s.click};
+    if(whyArchive(dir,uid))return {uid:s.uid,ct:s.ct,click:s.click,archive:true};
+    const w=await dmWriter(env,scopeOf(s),dir.people.get(uid));
+    if(!w)throw new Stop('Yazar izni yok veya süresi dolmuş · '+(entry.people[uid]||uid)+'.');
+    return w;
+  });
+  return {state:r.state,old:!!r.old,status:r.state==='ok'?(r.old?'Önceden aktarılmış':r.note?'Gönderildi. ClickUp’ta bir göz at.':'Gönderildi ve doğrulandı')
+    :r.state==='skip'?'Atlandı':r.note==='unsure'?'Sonuç belirsiz. ClickUp’a bak ve aşağıdan seç.':'Eksik aktarıldı · '+(r.note.split('|')[1]||''),open:r.note==='unsure'};
 }
-const rootOf=s=>'v3/workspaces/'+s.workspace+'/chat/channels';
-const scopeOf=s=>s.team+'-'+s.workspace;
-const admin=(s,env)=>(env.MIGRATION_ADMINS??defaults.admins).split(',').map(mail).includes(s.email);
-const cID=x=>typeof x==='string'&&/^[a-zA-Z0-9_-]{1,128}$/.test(x);
-const isChannel=c=>c&&c.type==='CHANNEL'&&cID(c.id)&&['PUBLIC','PRIVATE'].includes(c.visibility)&&!c.archived&&!c.is_archived;
-async function slackPages(s,op,params,key){
-  const out=[];let cursor='';
-  for(let n=0;n<15;n++){
-    const j=await stCall(s.st,op,{...params,limit:200,...(cursor?{cursor}:{})});
-    check(Array.isArray(j[key]),'Slack listesi eksik.');
-    out.push(...j[key]);
-    const next=j.response_metadata?.next_cursor;
-    if(!next)return out;
-    check(next!==cursor,'Slack listesi ilerlemedi.');cursor=next;
-  }
-  throw new Stop('Slack sayfa sınırı aşıldı. Eksik liste kullanılmadı.');
-}
-async function clickPages(call,path,key,params=''){
-  const rows=[];let cursor='';
-  for(let n=0;n<14;n++){
-    const j=await call(path+'?limit=50'+params+(cursor?'&cursor='+encodeURIComponent(cursor):''),'ClickUp listesi');
-    const part=array(j,key);
-    rows.push(...part);
-    const next=j.next_cursor||j.pagination?.next_cursor||j.data?.next_cursor||j.data?.pagination?.next_cursor;
-    if(!next){
-      check(!j.has_more&&!j.data?.has_more&&!j.pagination?.has_more&&!j.data?.pagination?.has_more,'ClickUp üye listesi eksik.');
-      return rows;
-    }
-    check(next!==cursor,'ClickUp listesi ilerlemedi.');cursor=next;
-  }
-  throw new Stop('ClickUp sayfa sınırı aşıldı.');
-}
-async function channels(s){
-  const list=await slackPages(s,'conversations.list',{types:'public_channel,private_channel',exclude_archived:'false'},'channels');
-  const targets=await clickPages((p,l)=>cuCall(s.ct,p,l),rootOf(s),'channels','&channel_types=CHANNEL');
-  const key=await sourceKey(s);
-  const sources=[];
-  for(const c of list){
-    if(!/^[CG][A-Z0-9]+$/.test(c.id)||c.is_mpim||c.is_im||c.is_ext_shared||c.is_pending_ext_shared||typeof c.is_private!=='boolean'||(c.is_private&&!c.is_member))continue;
-    const entry={id:c.id,label:'#'+cleanName(c.name),channel:true,private:c.is_private,archived:!!c.is_archived};
-    sources.push(await signEntry(s,key,entry));
-  }
-  const sort=(a,b)=>a.label.localeCompare(b.label,'tr');
-  return {sources:sources.sort((a,b)=>sort(a.entry,b.entry)),targets:targets.filter(isChannel).map(c=>({id:c.id,label:cleanName(c.name)||c.id,private:c.visibility==='PRIVATE'})).sort(sort)};
-}
-async function checkSlackChannel(s){
-  const c=(await stCall(s.st,'conversations.info',{channel:s.dm})).channel;
-  check(c?.id===s.dm&&!c.is_mpim&&!c.is_im&&!c.is_ext_shared&&!c.is_pending_ext_shared&&
-    c.is_private===s.source.private&&(!c.is_private||c.is_member===true)&&'#'+cleanName(c.name)===s.source.label,
-    'Slack kanalına erişim veya kanal bilgisi değişti. Listeyi yenile.');
-}
-async function channelInfo(s,token){
-  const j=await cuCall(token,rootOf(s)+'/'+s.target,'hedef kanal');
-  const c=j.data??j;
-  check(isChannel(c)&&c.id===s.target&&c.visibility===(s.source.private?'PRIVATE':'PUBLIC'),'Kanal türü veya gizliliği eşleşmedi.');
-  check(!s.source.private||(!c.location?.id&&!c.location_id&&!c.parent_id),'Özel kanal için bağımsız bir ClickUp kanalı seç.');
-  return c;
-}
-async function channelMembers(s,call){
-  if(!s.source.private)return;
-  const list=await clickPages(call,rootOf(s)+'/'+s.target+'/members','members');
-  const ids=list.map(m=>String(m?.user_id??m?.user?.id??m?.id??m)).sort();
-  check(JSON.stringify(ids)===JSON.stringify(s.ids),'Özel kanalın üye listeleri birebir eşleşmedi. Aktarım durdu.');
-}
-async function matchChannel(s,input){
-  await mapMembers(s,false);
-  await inspectChannel(s,input);
-}
-async function inspectChannel(s,input){
-  check(cID(input.target),'Bir ClickUp kanalı seç.');
-  s.target=input.target;
-  await checkSlackChannel(s);
-  const c=await channelInfo(s,s.ct);
-  s.destination=cleanName(c.name)||s.target;
-  await channelMembers(s,(p,l)=>cuCall(s.ct,p,l));
-  s.recipients=[s.destination+' · '+(s.source.private?'Özel · '+s.ids.length+' üye':'Herkese açık')+' · '+s.target];
+async function settlePicked(env,s,input){
+  check(stamp(input.ts)&&['seen','resend'].includes(input.how),'Geçersiz seçim.');
+  const entry=await chosen(env,s,input.source),place=await placed(env,s,entry,await directory(env,s));
+  await decide(env.DB,place.owner,input.ts,input.how);
+  return {ok:true};
 }
 
-async function mapMembers(s,creating){
-  await checkSlackChannel(s);
-  const members=(s.source.private||creating)?new Set(await slackPages(s,'conversations.members',{channel:s.dm},'members')):null;
-  if(s.source.private)check(members.has(s.uid),'Özel kanal üyeliği doğrulanamadı.');
-  const users=await slackPages(s,'users.list',{},'members');
-  const team=(await cuCall(s.ct,'v2/team','üye eşleştirme')).teams?.find(t=>String(t.id)===s.workspace);
-  check(Array.isArray(team?.members),'ClickUp hesap listesi alınamadı.');
-  const emails=new Map();
-  for(const m of team.members){
-    const email=mail(m.user?.email);
-    if(email)emails.set(email,emails.has(email)?null:String(m.user.id));
+// ── board ─────────────────────────────────────────────────────────────────
+// What each person sees. Everybody gets their own work, administrators get channel transfers, and
+// only the migration owner gets the views that cut across people. No view contains message text.
+
+// A channel permission covers an author when it is active, matches the channel's visibility and reaches the last message.
+const covered="EXISTS(SELECT 1 FROM mc_jobs g WHERE g.space=m.space AND g.source=m.source AND g.actor=a.actor AND g.priv=m.priv AND g.secret IS NOT NULL AND g.expiry>? AND (g.terms>=2 OR g.cutoff>a.last))";
+const view=m=>({id:m.id,kind:m.kind,source:m.source,label:m.label,priv:!!m.priv,target:m.target_name||'',stage:m.stage,goal:m.goal,run:!!m.run,busy:m.until>now(),code:m.code,flag:m.flag,next:m.next,
+  stats:JSON.parse(m.stats),opts:JSON.parse(m.opts),started:m.started,updated:m.updated,finished:m.finished});
+// "full" adds the authors of every channel. An open page polls without them and keeps the last list.
+async function board(env,s,full=true){
+  const db=env.DB,space=scopeOf(s),isAdmin=admin(s,env),isOwner=owner(s,env),t=now();
+  const [jobs,moves,needs,authors,index,hours]=(await db.batch([
+    db.prepare('SELECT id,source,label,priv,expiry,terms,flag,updated,secret IS NOT NULL AND expiry>? AS active FROM mc_jobs WHERE space=? AND actor=? AND (secret IS NOT NULL OR updated>?) ORDER BY updated DESC').bind(t,space,s.uid,t-WEEK),
+    db.prepare("SELECT * FROM mc_moves m WHERE space=? AND (actor=? OR kind='channel' AND (?=1 OR EXISTS(SELECT 1 FROM mc_jobs g WHERE g.space=m.space AND g.source=m.source AND g.actor=? AND g.secret IS NOT NULL AND g.expiry>?))) ORDER BY label").bind(space,s.uid,Number(isAdmin),s.uid,t),
+    db.prepare("SELECT m.source,m.label,m.priv,a.pending FROM mc_authors a JOIN mc_moves m ON m.id=a.move WHERE m.space=? AND m.kind='channel' AND m.stage!='out' AND a.actor=? AND a.pending>0 AND a.why='' AND NOT "+covered+' ORDER BY m.label').bind(space,s.uid,t),
+    db.prepare("SELECT a.move,a.actor,a.label,a.why,a.pending,"+covered+" AS granted FROM mc_authors a JOIN mc_moves m ON m.id=a.move WHERE m.space=? AND m.kind='channel' AND a.pending>0 AND ?=1 ORDER BY a.pending DESC").bind(t,space,Number(isAdmin&&full)),
+    db.prepare('SELECT items,seen FROM mc_index WHERE space=? AND actor=? AND seen>?').bind(space,s.uid,t-WEEK),
+    db.prepare('SELECT hour,sent FROM mc_hours WHERE space=? AND hour>? AND ?=1 ORDER BY hour').bind(space,Math.floor(t/3600)-48,Number(isAdmin))
+  ])).map(r=>r.results);
+  const by=new Map();
+  for(const a of authors){
+    if(!by.has(a.move))by.set(a.move,[]);
+    by.get(a.move).push({name:a.label,n:a.pending,why:a.why,state:a.why==='bot'?'bot':a.why?'archive':a.granted?'ok':'wait'});
   }
-  const people={},accounts={},ids=[];
-  for(const u of users){
-    if(!/^[UW][A-Z0-9]+$/.test(u.id)||(members&&!members.has(u.id)))continue;
-    if(u.is_bot||u.is_app_user||u.id==='USLACKBOT'){members?.delete(u.id);continue}
-    const email=mail(u.profile?.email),id=emails.get(email);
-    if(!u.deleted&&!u.is_stranger&&(!u.team_id||u.team_id===s.team)&&colleague(email,s)&&/^\d+$/.test(id)){
-      check(!ids.includes(id),'Aynı ClickUp hesabıyla eşleşen birden fazla Slack hesabı var.');
-      ids.push(id);accounts[u.id]={id,email};members?.delete(u.id);
+  const mine=jobs.filter(j=>j.source!==dmSource),progress=new Map(moves.filter(m=>m.kind==='channel').map(m=>[m.source,view(m)]));
+  const asked=await signEntries(s,needs.map(n=>({id:n.source,label:n.label,channel:true,private:!!n.priv,archived:false,shared:false})));
+  return {now:t,full,admin:isAdmin,owner:isOwner,ownerSet:!!ownerEmail(env),
+    grants:mine.map(j=>({id:j.id,source:j.source,label:j.label,priv:!!j.priv,expiry:j.expiry,active:!!j.active,old:j.terms<2,flag:j.flag,move:j.active&&progress.has(j.source)?brief(progress.get(j.source)):null})),
+    needs:asked.map((x,i)=>({...x,n:needs[i].pending})),
+    dm:jobs.find(j=>j.source===dmSource&&j.active)||null,
+    dms:moves.filter(m=>m.kind!=='channel').map(view),
+    channels:isAdmin?moves.filter(m=>m.kind==='channel').map(m=>({...view(m),authors:by.get(m.id)||[]})):[],
+    index:index[0]?{count:JSON.parse(index[0].items).length,until:index[0].seen+WEEK}:null,
+    hours:hours.map(r=>[r.hour,r.sent]),
+    health:isAdmin?{cron:Number(await getMeta(db,'cron')||0),every:Number(await getMeta(db,'every')||0)}:null};
+}
+const brief=m=>({stage:m.stage,code:m.code,run:m.run,stats:{total:m.stats.total,ok:m.stats.ok,left:m.stats.left}});
+
+async function people(env,s){
+  const db=env.DB,space=scopeOf(s),t=now(),dir=await directory(env,s,true);
+  const [logins,dm,needs,moves]=(await db.batch([
+    db.prepare('SELECT actor,MAX(expires) until FROM mc_login WHERE space=? AND expires>? GROUP BY actor').bind(space,t),
+    db.prepare('SELECT actor,expires until FROM mc_dm_grants WHERE space=? AND expires>?').bind(space,t),
+    db.prepare("SELECT a.actor,m.label,a.pending FROM mc_authors a JOIN mc_moves m ON m.id=a.move WHERE m.space=? AND m.kind='channel' AND m.stage!='out' AND a.pending>0 AND a.why='' AND NOT "+covered+' ORDER BY a.pending DESC').bind(space,t),
+    db.prepare("SELECT actor,COUNT(*) n,SUM(stage='done') done,SUM(COALESCE(json_extract(stats,'$.ok'),0)) ok,SUM(COALESCE(json_extract(stats,'$.left'),0)) rest,SUM(COALESCE(json_extract(stats,'$.fix'),0)) fix FROM mc_moves WHERE space=? AND kind!='channel' GROUP BY actor").bind(space)
+  ])).map(r=>r.results);
+  const map=rows=>new Map(rows.map(r=>[r.actor,r])),a=map(logins),b=map(dm),c=map(moves),want=new Map();
+  for(const n of needs)want.set(n.actor,[...(want.get(n.actor)||[]),n.label]);
+  return {people:[...dir.people.values()].filter(p=>p.active&&!p.bot&&!p.outside&&allowed(env,p.email)).map(p=>{
+    const m=c.get(p.uid);
+    return {label:p.name,email:p.email,click:!!p.click,login:a.get(p.uid)?.until||0,dm:b.get(p.uid)?.until||0,needs:want.get(p.uid)||[],dms:m?{n:m.n,done:m.done,ok:m.ok,left:m.rest,fix:m.fix}:null};
+  }).sort(byLabel)};
+}
+async function events(env,s,input){
+  const before=Number.isSafeInteger(input.before)?input.before:Number.MAX_SAFE_INTEGER,level=['audit','info','warn','error'].includes(input.level)?input.level:'';
+  const rows=(await env.DB.prepare('SELECT id,at,level,actor,code,text FROM mc_events WHERE space=? AND id<?'+(level?' AND level=?':'')+' ORDER BY id DESC LIMIT 100').bind(scopeOf(s),before,...(level?[level]:[])).all()).results;
+  let names={};
+  if(rows.some(r=>r.actor))try{names=(await directory(env,s)).names}catch{}
+  return {events:rows.map(({actor,...r})=>({...r,who:actor?names[actor]||actor:''})),next:rows.length===100?rows.at(-1).id:null};
+}
+// Slack channels nobody has allowed yet. Private ones appear only when the owner is a member or a member shared their list.
+async function coverage(env,s){
+  const db=env.DB,space=scopeOf(s),t=now();
+  const known=new Set((await db.prepare("SELECT source FROM mc_moves WHERE space=? AND kind='channel'").bind(space).all()).results.map(r=>r.source));
+  const list=new Map((await listChannels(s)).map(c=>[c.id,{...c,mine:true,contacts:[]}]));
+  for(const r of (await db.prepare('SELECT email,items FROM mc_index WHERE space=? AND seen>?').bind(space,t-WEEK).all()).results){
+    if(!allowed(env,r.email))continue;
+    for(const c of JSON.parse(r.items)){
+      if(!list.has(c.id))list.set(c.id,{id:c.id,label:c.label,channel:true,private:true,archived:!!c.archived,shared:false,mine:false,contacts:[]});
+      list.get(c.id).contacts.push(r.email);
     }
-    people[u.id]=cleanName(u.profile?.real_name||u.real_name||u.profile?.display_name||u.name)||u.id;
   }
-  check(!members?.size,'Kaynak kanaldaki '+(members?.size||0)+' kullanıcı eşleşmedi. Üyelikleri kontrol et.');
-  if(creating&&!s.source.private&&!accounts[s.uid]){
-    check(emails.get(s.email)===s.click,'Kanalı açan hesap doğrulanamadı.');
-    accounts[s.uid]={id:s.click,email:s.email};ids.push(s.click);
+  const open=[...list.values()].filter(c=>!known.has(c.id)).sort(byLabel);
+  const signed=await signEntries(s,open.filter(c=>c.mine).map(({mine,contacts,...c})=>c)),proofs=new Map(signed.map(x=>[x.entry.id,x]));
+  return {channels:open.map(c=>({label:c.label,private:c.private,archived:c.archived,shared:c.shared,contacts:c.contacts,source:proofs.get(c.id)||null}))};
+}
+async function shareIndex(env,s){
+  const data=await privateIndex(s),body=JSON.stringify(data);
+  check(body.length<1500000,'Liste tek kayıt için çok büyük.');
+  await env.DB.prepare('INSERT OR REPLACE INTO mc_index(space,actor,email,items,seen) VALUES(?,?,?,?,?)').bind(scopeOf(s),s.uid,s.email,body,now()).run();
+  return {count:data.length};
+}
+
+// Messages that did not arrive, or arrived and deserve a glance. Slack opens the link only for people who may read it.
+async function issues(env,s,id){
+  const mv=await moveFor(env.DB,s,id,owner(s,env));
+  const rows=(await env.DB.prepare(`SELECT i.ts,i.root,i.state,i.note,COALESCE(a.label,i.actor) name FROM mc_items i LEFT JOIN mc_authors a ON a.move=i.move AND a.actor=i.actor
+    WHERE i.move=? AND (i.state='fix' OR i.state='ok' AND i.note!='' OR i.state='skip' AND i.note NOT IN ('system','bot')) ORDER BY i.state='fix' DESC,i.ts LIMIT 300`).bind(mv.id).all()).results;
+  let site='';
+  try{const u=new URL((await stCall(s.st,'auth.test')).url);if(u.protocol==='https:'&&u.hostname.endsWith('.slack.com'))site=u.origin}catch{}
+  return {rows:rows.map(r=>{
+    const cut=r.note.indexOf('|'),code=cut<0?r.note:r.note.slice(0,cut);
+    return {ts:r.ts,name:r.name,state:r.state,code,detail:cut<0?'':r.note.slice(cut+1),
+      link:site?site+'/archives/'+mv.source+'/p'+r.ts.replace('.','')+(r.root!==r.ts?'?thread_ts='+r.root+'&cid='+mv.source:''):''};
+  }),why:JSON.parse(mv.stats).why||{}};
+}
+async function resolve(env,s,input){
+  const db=env.DB,mv=await moveFor(db,s,input.id,owner(s,env));
+  check(stamp(input.ts),'Geçersiz mesaj.');
+  const keep=mv.kind==='channel'?{center:2,team:s.team,dm:mv.source,workspace:s.workspace}:JSON.parse(mv.roster);
+  const put=(state,note='')=>db.prepare('UPDATE mc_items SET state=?,note=?,tries=0 WHERE move=? AND ts=?').bind(state,note,mv.id,input.ts).run();
+  if(input.how==='seen'){await decide(db,keep,input.ts,'seen');await put('ok')}
+  else if(input.how==='leave')await put('skip','left-out');
+  else if(input.how==='retry'||input.how==='resend'){
+    if(input.how==='resend')await decide(db,keep,input.ts,'resend');
+    await put('new');
+    await requeue(db,mv.id);
+  }else check(false,'Geçersiz seçim.');
+  await tally(db,mv);
+  await audit(db,mv.space,s.uid,(mv.kind==='channel'?mv.label:'DM')+' · Bir mesaj için karar · '+({seen:'ClickUp’ta görüldü',leave:'taşınmayacak',retry:'yeniden denenecek',resend:'yeniden gönderilecek'})[input.how],mv.id);
+  return {ok:true};
+}
+
+// ── page ──────────────────────────────────────────────────────────────────
+// The interface is one self-contained document. The build script puts the files from src/ui here.
+const picture=svg=>'data:image/svg+xml;base64,'+btoa(svg);
+// Browser tab: the two bubbles of the interface, in the company's colour.
+const icon=accent=>picture('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><path fill="#9097a1" d="M2 7a4 4 0 0 1 4-4h12a4 4 0 0 1 4 4v3h-6a6 6 0 0 0-6 6v1H2z"/><path fill="'+accent+'" d="M12 16a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4v13H16a4 4 0 0 1-4-4z"/></svg>');
+const parts={
+  shell:`<!doctype html>
+<html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{name}} · Slack → ClickUp</title>
+<link rel="icon" href="{{icon}}">
+<style nonce="{{nonce}}">
+{{fonts}}
+{{style}}
+</style></head>
+<body>
+<header class="head"><div class="inner">
+<div class="brand"><img id="companyLogo" {{logo}} alt="" referrerpolicy="no-referrer"><strong>{{name}}</strong><span {{product}}>Migration Center</span></div>
+<nav id="nav" aria-label="Bölümler"></nav>
+<div id="account"></div>
+</div></header>
+<main id="main"><p class="quiet">Yükleniyor…</p></main>
+<footer class="foot"><p>İçerik yalnızca Slack, Cloudflare ve ClickUp arasında işlenir. Mesaj metni kaydedilmez.</p><p>v{{version}}</p></footer>
+<dialog id="box" aria-labelledby="boxTitle"></dialog>
+<div id="toasts" role="status" aria-live="polite"></div>
+<noscript><p class="quiet">Bu sayfa için JavaScript gerekli.</p></noscript>
+<script type="module" nonce="{{nonce}}">
+{{script}}
+</script>
+</body></html>`,
+  fonts:`/* Funnel Sans and Funnel Display, Copyright 2023 The Funnel Project Authors (https://github.com/Dicotype/Funnel).
+   SIL Open Font License 1.1, see OFL.txt. Reduced to European Latin and embedded, so no page view reaches a font host. */
+@font-face{font-family:"Center Sans";font-weight:400 700;font-display:swap;unicode-range:U+20-7E,U+A0-AC,U+AE-B4,U+B6-FF,U+102,U+131,U+152-153,U+2013-2014,U+2018-201A,U+201C-201E,U+2022,U+2026,U+2039-203A,U+20AC,U+2122,U+2212;src:url(data:font/woff2;base64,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) format("woff2")}
+@font-face{font-family:"Center Sans";font-weight:400 700;font-display:swap;unicode-range:U+20,U+41,U+A0,U+C1,U+100-107,U+10A-113,U+116-11B,U+11E-123,U+126-127,U+12A-12B,U+12E-130,U+132-133,U+136-137,U+139-13E,U+141-148,U+14A-14D,U+150-151,U+154-15B,U+15E-161,U+164-165,U+16A-17E,U+218-21B;src:url(data:font/woff2;base64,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) format("woff2")}
+@font-face{font-family:"Center Display";font-weight:500 700;font-display:swap;unicode-range:U+20-7E,U+A0-AC,U+AE-B4,U+B6-FF,U+102,U+131,U+152-153,U+2013-2014,U+2018-201A,U+201C-201E,U+2022,U+2026,U+2039-203A,U+20AC,U+2122,U+2212;src:url(data:font/woff2;base64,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) format("woff2")}
+@font-face{font-family:"Center Display";font-weight:500 700;font-display:swap;unicode-range:U+20,U+41,U+A0,U+C1,U+100-107,U+10A-113,U+116-11B,U+11E-123,U+126-127,U+12A-12B,U+12E-130,U+132-133,U+136-137,U+139-13E,U+141-148,U+14A-14D,U+150-151,U+154-15B,U+15E-161,U+164-165,U+16A-17E,U+218-21B;src:url(data:font/woff2;base64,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) format("woff2")}`,
+  style:`/* Black, white and chat grey. The company's colour is reserved for what has arrived and for the
+   one button that moves things forward. Amber appears only when somebody has to decide. */
+:root{
+  color-scheme:light;
+  --accent:{{accent}};--on:{{ink}};--mark:var(--accent);--link:var(--accent);--tint:#f0f1f4;
+  --ink:#000;--soft:#565d66;--line:#e1e4e8;--wash:#f4f5f7;--grey:#878e98;--greyfill:#dfe3e8;--greywash:#eceef1;
+  --amber:#f7a600;--amberink:#7a4a00;--amberwash:#fff5dc;--red:#c62b1f;--redwash:#fdefed;
+  --sans:"Center Sans",system-ui,-apple-system,"Segoe UI",sans-serif;--display:"Center Display","Center Sans",system-ui,-apple-system,"Segoe UI",sans-serif;
+  --gutter:max(20px,calc((100vw - 1160px)/2));
+}
+/* Any company colour works: marks and links are darkened just enough to stay readable on white. */
+@supports(color:oklch(from red l c h)){
+  :root{--mark:oklch(from var(--accent) min(l,.64) c h);--link:oklch(from var(--accent) min(l,.5) c h);--tint:oklch(from var(--accent) .965 min(c,.022) h)}
+}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html{scroll-padding-top:90px}
+body{margin:0;min-height:100vh;display:flex;flex-direction:column;background:#fff;color:var(--ink);font:400 15px/1.5 var(--sans);-webkit-font-smoothing:antialiased;overflow-wrap:anywhere}
+h1,h2,h3,p,ul,ol,dl,dd,figure{margin:0;padding:0}
+ul,ol{list-style:none}
+h1,h2{font-family:var(--display);text-wrap:balance}
+h1{font-size:clamp(32px,4.6vw,54px);line-height:1.04;font-weight:620;letter-spacing:-.022em;max-width:24ch}
+h2{font-size:23px;line-height:1.2;font-weight:600;letter-spacing:-.012em}
+h3{font-size:15px;font-weight:620}
+strong,b{font-weight:600}
+button,input,select,textarea{font:inherit;color:inherit}
+button{cursor:pointer}
+a{color:var(--link)}
+:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+.icon{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;transition:transform .2s}
+.icon.up{transform:rotate(180deg)}
+.quiet,.hint{color:var(--soft)}
+.quiet{padding:14px 0}
+.lead{font-size:18px;line-height:1.45;color:var(--soft);max-width:62ch;text-wrap:pretty}
+
+/* Frame */
+.head{position:sticky;top:0;z-index:5;background:#fff;border-bottom:1px solid var(--line)}
+.head .inner{display:flex;align-items:center;gap:32px;min-height:64px;padding:0 var(--gutter)}
+.brand{display:flex;align-items:center;gap:10px;font-size:17px;min-width:0}
+.brand strong{font-family:var(--display);letter-spacing:-.01em}
+.brand img{max-width:120px;height:34px;object-fit:contain}
+.brand span{color:var(--soft);font-size:14px;padding-left:10px;border-left:1px solid var(--line);white-space:nowrap}
+#nav{display:flex;gap:22px;align-self:stretch;margin-left:auto}
+#nav a{display:flex;align-items:center;gap:7px;color:var(--soft);text-decoration:none;font-weight:500;border-block:2px solid transparent;white-space:nowrap}
+#nav a:hover{color:var(--ink)}
+#nav a[aria-current]{color:var(--ink);border-bottom-color:var(--accent)}
+#nav .dot{min-width:20px;padding:0 6px;border-radius:10px;background:var(--amber);color:#000;font-size:12px;line-height:20px;text-align:center}
+#nav:empty+#account{margin-left:auto}
+#account{display:flex;align-items:center;gap:12px;color:var(--soft);font-size:13.5px;min-width:0}
+#account span{max-width:170px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#account .btn{min-height:34px;padding:0 12px}
+main{flex:1;width:100%;padding:44px var(--gutter) 72px}
+.foot{display:flex;justify-content:space-between;gap:20px;padding:18px var(--gutter);border-top:1px solid var(--line);color:var(--soft);font-size:13px}
+.top{display:grid;gap:14px;margin-bottom:38px}
+.actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:8px}
+@media(min-width:1000px){
+  .top.wide{grid-template-columns:minmax(0,1fr) auto;column-gap:40px}
+  .top.wide>:not(.actions){grid-column:1}
+  .top.wide .actions{grid-column:2;grid-row:1/3;align-self:end;justify-content:flex-end;max-width:520px}
+}
+.actions:empty{display:none}
+section{margin-top:52px}
+section>h2+*{margin-top:12px}
+section>.hint{max-width:76ch}
+section>.hint+*{margin-top:16px}
+
+/* Controls */
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:40px;padding:8px 16px;border:1px solid #c9ced5;border-radius:9px;background:#fff;color:var(--ink);font-weight:550;line-height:1.25;text-align:center;text-decoration:none;transition:background-color .15s,border-color .15s}
+.btn:hover:not(:disabled){background:var(--wash);border-color:#aeb5bf}
+.btn.main{background:var(--accent);border-color:var(--accent);color:var(--on)}
+.btn.main:hover:not(:disabled){background:color-mix(in oklab,var(--accent) 88%,#000);border-color:transparent}
+.btn.plain{min-height:32px;padding:4px 8px;margin-inline:-8px 0;border-color:transparent;background:none;color:var(--link)}
+.btn.plain:hover:not(:disabled){background:var(--tint)}
+.btn:disabled{cursor:default;opacity:.5}
+.btn[aria-busy]{opacity:.75}
+.btn[aria-busy]:after{content:"";width:13px;height:13px;border:2px solid;border-right-color:transparent;border-radius:50%;animation:turn .8s linear infinite}
+@keyframes turn{to{transform:rotate(1turn)}}
+.x{display:grid;place-items:center;width:36px;height:36px;padding:0;border:0;border-radius:9px;background:none;color:var(--soft)}
+.x:hover{background:var(--wash);color:var(--ink)}
+input[type=checkbox],input[type=radio]{width:18px;height:18px;margin:2px 0 0;accent-color:var(--mark);flex:none;cursor:pointer}
+input:disabled{cursor:default}
+.search{width:260px;max-width:100%;height:40px;padding:0 13px;border:1px solid #c9ced5;border-radius:9px;background:#fff}
+.search::placeholder{color:#6d747e}
+.tools{display:flex;flex-wrap:wrap;align-items:center;gap:12px 14px;margin-bottom:12px}
+.bulk{display:flex;flex-wrap:wrap;gap:10px;margin:16px 0 12px}
+.segments{display:flex;flex-wrap:wrap;gap:2px;padding:3px;border-radius:10px;background:var(--wash)}
+.segments button{min-height:34px;padding:5px 12px;border:0;border-radius:7px;background:none;color:var(--soft);font-weight:500}
+.segments button:hover{color:var(--ink)}
+.segments button[aria-pressed=true]{background:#fff;color:var(--ink);box-shadow:0 0 0 1px #d5d9df}
+.segments span{margin-left:6px;color:var(--soft);font-variant-numeric:tabular-nums}
+.tick{display:flex;gap:11px;cursor:pointer;font-weight:500}
+.tick[data-off]{cursor:default;color:var(--soft)}
+.tick small{display:block;color:var(--soft);font-size:13.5px;font-weight:400}
+.tick small:empty{display:none}
+.notice{padding:13px 16px;border-radius:10px;background:var(--wash);margin:14px 0}
+.notice[data-kind=warn]{background:var(--amberwash);color:#4a2e00}
+.notice[data-kind=bad]{background:var(--redwash);color:#7c1810}
+summary{display:flex;align-items:center;justify-content:space-between;gap:12px;cursor:pointer;font-weight:550;list-style:none}
+summary::-webkit-details-marker{display:none}
+summary:after{content:"";width:8px;height:8px;margin:-4px 5px 0 0;border:solid var(--soft);border-width:0 1.7px 1.7px 0;transform:rotate(45deg);transition:transform .2s;flex:none}
+[open]>summary:after{margin-top:4px;transform:rotate(225deg)}
+.terms{display:grid;gap:9px}
+.terms li{position:relative;padding-left:18px}
+.terms li:before{content:"";position:absolute;left:0;top:.62em;width:7px;height:6px;border-radius:2px 2px 2px 0;background:var(--grey)}
+
+/* Marks: grey and pointing left while it is still in Slack, coloured and pointing right once it is ours */
+.mark,.bubble{display:block;border:1.5px solid var(--grey);border-radius:28% 28% 28% 0/34% 34% 34% 0;background:#fff}
+.mark{width:16px;height:13px;flex:none}
+[data-s=wait]:is(.mark,.bubble),[data-s=paused]:is(.mark,.bubble){background:var(--greyfill)}
+[data-s=scan]:is(.mark,.bubble){border-style:dashed}
+[data-s=ready]:is(.mark,.bubble){border-color:var(--mark)}
+[data-s=move]:is(.mark,.bubble){border-color:var(--mark);background:linear-gradient(90deg,var(--mark) 50%,#fff 50%)}
+[data-s=done]:is(.mark,.bubble){border-color:var(--mark);background:var(--mark);border-radius:28% 28% 0 28%/34% 34% 0 34%}
+[data-s=stop]:is(.mark,.bubble){border-color:var(--amber);background:var(--amber)}
+[data-s=look]:is(.mark,.bubble){border-color:var(--amber);background:var(--amber);border-radius:28% 28% 0 28%/34% 34% 0 34%}
+[data-s=out]:is(.mark,.bubble){border-color:var(--line)}
+
+/* The crossing */
+.top+.crossing,.top+section:not(.crossing):first-of-type{margin-top:0}
+.sea{position:relative;height:var(--h);transition:height .7s cubic-bezier(.3,.7,.2,1)}
+.land,.lane,.bubble,.tip{position:absolute;left:0;top:0}
+.land{display:grid;align-content:start;width:var(--w);height:var(--h);padding:22px 24px;transform:translate(var(--x),var(--y));transition:transform .7s cubic-bezier(.3,.7,.2,1),width .7s cubic-bezier(.3,.7,.2,1),height .7s}
+.land[data-side=slack]{border-radius:26px 26px 26px 4px;background:var(--greywash)}
+.land[data-side=click]{justify-items:end;text-align:right;border-radius:26px 26px 4px 26px;background:var(--accent);color:var(--on)}
+.where{display:flex;align-items:center;gap:8px;font-weight:550}
+.where img{width:18px;height:18px}
+.land[data-side=click] img{width:26px;height:26px;margin:-4px 0;padding:4px;border-radius:7px;background:#fff}
+.land strong{display:flex;align-items:baseline;gap:8px;margin-top:3px;font:620 38px/1.08 var(--display);letter-spacing:-.022em}
+.land strong span{font:500 16px var(--sans);letter-spacing:0}
+.unit{font-size:14px}
+.land[data-side=slack] .unit{color:var(--soft)}
+.lane{display:flex;justify-content:space-between;gap:12px;width:var(--w);transform:translate(var(--x),var(--y));font-size:14.5px;transition:transform .9s cubic-bezier(.3,.7,.2,1),width .7s}
+.laneName{font-weight:560;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.laneNote{color:var(--soft);white-space:nowrap;font-variant-numeric:tabular-nums}
+.track{position:absolute;left:0;right:0;top:29px;height:3px;border-radius:2px;background:var(--greyfill)}
+.wake{position:absolute;inset:0 auto 0 0;width:calc(var(--p)*100%);border-radius:2px;background:var(--grey);transition:width .9s cubic-bezier(.3,.7,.2,1)}
+.lane[data-s=move] .wake{background:repeating-linear-gradient(90deg,var(--mark) 0 10px,transparent 10px 14px);animation:flow .6s linear infinite}
+@keyframes flow{from{background-position-x:0}to{background-position-x:14px}}
+.lane[data-s=stop] .wake,.lane[data-s=look] .wake{background:var(--amber)}
+.bubble{width:var(--size);height:calc(var(--size)*.82);transform:translate(var(--x),var(--y));cursor:pointer;transition:transform .9s cubic-bezier(.3,.7,.2,1),width .6s,height .6s,background-color .6s}
+.bubble[data-s=done]{border-color:var(--on);background:var(--on)}
+.bubble[data-s=look]{border-color:var(--on)}
+.bubble:hover{outline:2px solid var(--ink);outline-offset:2px}
+.tip{z-index:2;padding:5px 10px;border-radius:7px;background:#000;color:#fff;font-size:13px;white-space:nowrap;pointer-events:none;transform:translate(calc(var(--x) - 50%),calc(var(--y) - 100% - 8px));max-width:min(320px,80vw);overflow:hidden;text-overflow:ellipsis}
+.legend{display:flex;flex-wrap:wrap;gap:4px 8px;margin:16px 0 0 -8px}
+.legend button{display:flex;align-items:center;gap:8px;min-height:32px;padding:4px 8px;border:0;border-radius:7px;background:none;font-size:14px}
+.legend button:hover{background:var(--wash)}
+.legend b{font-variant-numeric:tabular-nums}
+
+/* Messages per hour */
+.hours{position:relative;display:flex;align-items:flex-end;gap:2px;height:210px;padding:34px 0 26px}
+.hours:after{content:"";position:absolute;inset:auto 0 25px;border-top:1px solid #b9bfc7}
+.hour{position:relative;display:flex;align-items:flex-end;flex:1;height:100%}
+.hour i{display:block;width:100%;max-width:24px;height:calc(var(--p)*100%);border-radius:4px 4px 0 0;background:var(--mark)}
+.hour[data-on] i{background:var(--ink)}
+.value{position:absolute;z-index:1;left:50%;bottom:calc(var(--p)*100% + 6px);transform:translateX(-50%);font-size:14px;white-space:nowrap}
+.value[data-side=start]{left:0;transform:none}
+.value[data-side=end]{left:auto;right:0;transform:none}
+.hour[data-on] .value{padding:3px 9px;border-radius:7px;background:#000;color:#fff}
+.when{position:absolute;top:calc(100% + 6px);left:0;color:var(--soft);font-size:13px;white-space:nowrap}
+.when[data-side=end]{left:auto;right:0}
+.numbers{margin-top:14px}
+.numbers summary{justify-content:flex-start;color:var(--link)}
+.numbers .scroll{max-height:300px;max-width:340px;margin-top:8px;overflow-y:auto}
+
+/* Lists */
+.rows>li{display:flex;align-items:center;gap:14px;min-height:60px;padding:11px 0;border-bottom:1px solid var(--line)}
+.rows>li>div:not(.acts,.progress){flex:1;min-width:0}
+.rows>li>div>strong,.rows>li>div>span{display:block}
+.rows strong{display:flex;align-items:center;gap:5px;font-weight:560}
+.rows strong .icon,.title .icon{width:15px;height:15px;color:var(--soft);display:inline-block;vertical-align:-2px;margin-left:5px}
+.rows span{color:var(--soft);font-size:14px}
+.rows .tick{flex:1;padding:2px 0}
+.rows .tick span{color:inherit;font-size:15px}
+.rows.picks>li{min-height:52px;padding:8px 0}
+.acts{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:6px 12px}
+.acts:empty{display:none}
+.acts a{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
+.acts a .icon{width:15px;height:15px}
+.box{display:grid;place-items:center;width:24px;height:24px;border:1.5px solid var(--grey);border-radius:7px;flex:none}
+.box .icon{width:16px;height:16px;stroke-width:2.4}
+li[data-ok=true] .box{background:var(--mark);border-color:var(--mark);color:#fff}
+li[data-ok=true] strong{font-weight:500}
+.progress{display:grid;gap:5px;width:180px;flex:none}
+.rows .progress+.acts{width:250px}
+.bar{position:relative;display:flex;gap:2px;height:6px;border-radius:3px;background:var(--greyfill);overflow:hidden}
+.bar i{width:var(--w);background:var(--mark);transition:width .6s}
+.bar .fix{background:var(--amber)}
+.count{color:var(--soft);font-size:13px;font-variant-numeric:tabular-nums}
+.channels>li{border-bottom:1px solid var(--line)}
+.line{display:grid;grid-template-columns:16px minmax(0,1fr) 180px 190px 36px;align-items:center;gap:16px;min-height:66px;padding:10px 0}
+.line>.acts:empty{display:flex}
+.title{padding:0;border:0;background:none;text-align:left}
+.title strong,.title span{display:block}
+.title strong{font-weight:560}
+.title span{color:var(--soft);font-size:14px}
+.more{display:grid;gap:18px;padding:4px 52px 26px 32px}
+.facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:14px 24px}
+.facts dt{color:var(--soft);font-size:13.5px}
+.facts dd{font-weight:560}
+.authors ul{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:0 32px;margin-top:6px}
+.authors li{display:flex;align-items:baseline;gap:14px;padding:8px 0;border-bottom:1px solid var(--line);font-size:14px}
+.authors li>div{flex:1;min-width:0}
+.authors b{display:block;font-weight:550}
+.authors span{color:var(--soft)}
+.authors li[data-s=wait] div span{color:var(--amberink);font-weight:550}
+.options{display:grid;gap:12px}
+.more>.acts{justify-content:flex-start;padding-left:8px}
+.sticky{position:sticky;bottom:16px;z-index:3;display:flex;align-items:center;justify-content:space-between;gap:16px;margin-top:18px;padding:10px 10px 10px 18px;border-radius:12px;background:#000;color:#fff}
+.sticky .btn.main{border-color:#ffffff59}
+.asked .btn.main{margin-top:16px}
+.scroll{overflow-x:auto}
+table{width:100%;border-collapse:collapse;text-align:left}
+th,td{padding:12px 16px 12px 0;border-bottom:1px solid var(--line);font-weight:400;vertical-align:top}
+thead th{color:var(--soft);font-size:13.5px;white-space:nowrap}
+tbody th strong,tbody th span{display:block}
+tbody th span{color:var(--soft);font-size:13.5px}
+th:last-child,td:last-child{padding-right:0;text-align:right}
+.yes{display:inline-flex;align-items:center;gap:5px;color:var(--soft)}
+.yes[data-on]{color:var(--ink)}
+.yes .icon{width:16px;height:16px;color:var(--mark);stroke-width:2.3}
+.events li{display:grid;grid-template-columns:112px minmax(0,1fr) auto;gap:16px;padding:10px 0;border-bottom:1px solid var(--line)}
+.events time,.who{color:var(--soft);font-size:14px;font-variant-numeric:tabular-nums}
+.events li[data-level=warn]{box-shadow:inset 3px 0 var(--amber);padding-left:12px;margin-left:-12px}
+.events li[data-level=error]{box-shadow:inset 3px 0 var(--red);padding-left:12px;margin-left:-12px}
+.events+.quiet+.btn,.events+.btn{margin-top:18px}
+
+/* Signing in */
+.start{display:grid;grid-template-columns:minmax(0,1.12fr) minmax(0,1fr);gap:clamp(32px,6vw,84px);align-items:center;margin-top:8px}
+.pitch{display:grid;gap:18px}
+.pitch h1{font-size:clamp(38px,5.6vw,68px);max-width:11ch}
+.steps{display:grid;margin-top:10px;border-top:1px solid var(--line)}
+.steps>li{display:flex;gap:16px;padding:20px 0;border-bottom:1px solid var(--line)}
+.steps>li>img{width:26px;height:26px;margin-top:8px;flex:none}
+.steps>li>div{flex:1;min-width:0}
+.steps strong,.steps div>span{display:block}
+.steps strong{font-size:17px}
+.steps div>span{color:var(--soft)}
+.steps li[data-state=later]{color:var(--soft)}
+.steps li[data-state=later] img{filter:grayscale(1);opacity:.55}
+.steps>li>.btn{align-self:center}
+.ok{align-self:center;display:grid;place-items:center;width:32px;height:32px;border-radius:50%;background:var(--mark);color:#fff}
+.choice{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:14px 0}
+.choice .btn{min-height:48px}
+.steps details{margin-top:4px}
+.steps details>*+*{margin-top:10px;font-size:14px}
+.talk{display:grid;gap:14px}
+.say{display:grid;gap:10px;width:88%;padding:24px 28px 28px;border-radius:26px 26px 26px 4px;background:var(--greywash);font-size:19px;line-height:1.4}
+.say .by{font-size:14.5px;font-weight:600}
+.say time{font-weight:400;color:var(--soft)}
+.say.ours{justify-self:end;border-radius:26px 26px 4px 26px;background:var(--accent);color:var(--on);transform-origin:100% 100%;animation:arrive .6s .5s cubic-bezier(.2,1.1,.4,1) backwards}
+.say.ours .by{font-weight:500}
+@keyframes arrive{from{opacity:0;transform:translate(-14%,-46%) scale(.92)}}
+.file{display:inline-flex;align-items:center;gap:8px;justify-self:start;padding:6px 12px;border:1px solid;border-radius:9px;font-size:14px;line-height:1.4;border-color:color-mix(in srgb,currentColor 30%,transparent)}
+.file:before{content:"";width:10px;height:13px;border:1.5px solid;border-radius:2px 5px 2px 2px}
+figcaption{color:var(--soft);font-size:14px;margin-top:4px;max-width:52ch}
+.answers{margin-top:72px}
+.answers>div{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,440px),1fr));gap:0 48px}
+.answers details{padding:15px 0;border-bottom:1px solid var(--line)}
+.answers p{margin-top:8px;color:var(--soft);max-width:60ch}
+
+/* Dialogs and messages */
+dialog{width:min(560px,calc(100vw - 32px));max-height:min(820px,calc(100dvh - 32px));padding:0;border:0;border-radius:16px;color:var(--ink);box-shadow:0 24px 80px #0000004d}
+dialog[open]{display:flex;flex-direction:column;animation:rise .18s ease-out}
+dialog[data-wide=yes]{width:min(860px,calc(100vw - 32px))}
+dialog::backdrop{background:#0009}
+@keyframes rise{from{opacity:0;transform:translateY(8px)}}
+.boxhead{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;padding:22px 18px 6px 26px}
+.boxhead h2{padding-top:4px}
+.boxbody{display:grid;gap:14px;align-content:start;padding:8px 26px 24px;overflow-y:auto}
+.boxfoot{display:flex;align-items:center;justify-content:flex-end;gap:10px;padding:14px 26px;border-top:1px solid var(--line)}
+.boxfoot>span{margin-right:auto}
+.names{font-weight:550}
+.text{width:100%;padding:12px;border:1px solid #c9ced5;border-radius:9px}
+.issues h3{margin-top:8px}
+.messages>li{display:grid;gap:7px;padding:14px 0;border-bottom:1px solid var(--line)}
+.messages label{display:flex;gap:11px;cursor:pointer}
+.messages .by{color:var(--soft)}
+.messages .by b{color:var(--ink)}
+.messages li>:not(label){margin-left:29px}
+.messages p{white-space:pre-wrap;max-height:190px;overflow:auto}
+.messages li[data-off] p:not(.state){color:var(--soft)}
+.messages .state{color:var(--soft);font-size:14px}
+.messages .state[data-bad],.lost{color:var(--amberink)}
+#toasts{position:fixed;z-index:9;left:50%;bottom:24px;display:grid;gap:8px;width:min(460px,calc(100vw - 32px));transform:translateX(-50%);pointer-events:none}
+.toast{padding:12px 18px;border-radius:14px 14px 3px 14px;background:#000;color:#fff;animation:rise .2s ease-out}
+.toast[data-kind=bad]{background:var(--red);border-radius:14px 14px 14px 3px}
+
+@media(max-width:980px){
+  .head .inner{flex-wrap:wrap;gap:0 16px;min-height:58px;padding-top:10px}
+  .brand{flex:1}
+  #nav{order:3;width:calc(100% + var(--gutter)*2);margin:4px calc(var(--gutter)*-1) 0;padding:0 var(--gutter);overflow-x:auto;scrollbar-width:none}
+  #nav a{min-height:44px}
+  #nav:empty{display:none}
+  .start{grid-template-columns:1fr;align-items:start}
+  .line{grid-template-columns:16px minmax(0,1fr) 150px auto 36px}
+}
+@media(max-width:700px){
+  main{padding-top:28px}
+  section{margin-top:42px}
+  .lead{font-size:16px}
+  .brand span,#account span{display:none}
+  .search{width:100%}
+  .btn{min-height:44px}
+  .btn.plain{min-height:40px}
+  .line{grid-template-columns:16px minmax(0,1fr) auto;gap:8px 12px;padding:12px 0}
+  .line .x{grid-column:3;grid-row:1;justify-self:end}
+  .line .progress{grid-column:2;grid-row:2;width:auto}
+  .line>.acts{grid-column:3;grid-row:2}
+  .line>.acts:empty{display:none}
+  .more{padding:4px 0 24px}
+  .rows>li{flex-wrap:wrap;gap:8px 12px}
+  .rows>li>.acts{width:100%;justify-content:flex-start;padding-left:var(--indent,0)}
+  .rows.exit>li,.rows.moves>li{--indent:36px}
+  .rows.moves>li{--indent:28px}
+  .rows.moves .progress{width:100%;padding-left:28px}
+  .rows .progress+.acts{width:100%}
+  .hours{gap:1px;height:180px}
+  .rows .acts .btn:not(.plain){min-height:40px}
+  .choice{grid-template-columns:1fr}
+  .steps>li{flex-wrap:wrap}
+  .steps>li>.btn{width:100%}
+  .say{width:94%;padding:18px 20px 20px;font-size:17px}
+  .land{padding:16px 18px}
+  .events li{grid-template-columns:1fr auto;gap:2px 12px}
+  .people thead{position:absolute;clip-path:inset(50%)}
+  .people tr{display:grid;grid-template-columns:1fr 1fr;gap:8px 16px;padding:16px 0;border-bottom:1px solid var(--line)}
+  .people th,.people td,.people td:last-child{padding:0;border:0;text-align:left}
+  .people tbody th,.people .last{grid-column:1/-1}
+  .people .last:empty{display:none}
+  .people td:not(.last):before{content:attr(data-label);display:block;color:var(--soft);font-size:13px}
+  .events li>span:nth-child(2){grid-column:1/-1;grid-row:2}
+  .foot{flex-direction:column;gap:4px}
+  .sticky{bottom:10px;padding-left:14px}
+  .boxhead,.boxbody,.boxfoot{padding-inline:18px}
+  .boxfoot{flex-wrap:wrap}
+  .boxfoot .btn{flex:1}
+  .boxfoot>span{width:100%}
+  .boxfoot>span:empty{display:none}
+  input[type=search],textarea{font-size:16px}
+}
+@media(prefers-reduced-motion:reduce){*,*:before,*:after,dialog::backdrop{animation:none!important;transition:none!important}}
+@media(forced-colors:active){.mark,.bubble,.bar i,.wake,.box{forced-color-adjust:none}}`,
+  script:[`// ── Requests ───────────────────────────────────────────────────────────────
+// Every request goes through this one line. The offline preview replaces it with sample data.
+const send=body=>fetch('/api',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+const consentVersion='{{consent}}';
+async function api(action,extra={}){
+  let r,j;
+  try{r=await send({action,...extra})}catch{throw Error('Bağlantı kurulamadı. İnternetini kontrol edip yeniden dene.')}
+  try{j=await r.json()}catch{throw Error('Sunucu yanıtı okunamadı. Birazdan yeniden dene.')}
+  if(r.status===401){location.reload();throw Error(j.error)}
+  if(j.error)throw Object.assign(Error(j.error),{wait:j.wait||0});
+  return j;
+}
+const pause=ms=>new Promise(done=>setTimeout(done,ms));
+// Long lists run into provider quotas. The answer says how long to wait, so waiting is all it takes.
+async function patient(action,extra,stopped=()=>false){
+  for(;;)try{return await api(action,extra)}
+  catch(e){
+    if(!e.wait||e.wait>120)throw e;
+    for(let s=e.wait+1;s>0;s--){if(stopped())throw e;await pause(1000)}
   }
-  check(accounts[s.uid]?.id===s.click&&accounts[s.uid].email===s.email,'Kendi hesap eşleşmen doğrulanamadı.');
-  s.ids=ids.sort();s.accounts=accounts;s.source.people=people;
 }
-// One replaceable snapshot per volunteer. No OAuth token or Slack message is stored here.
-async function privateIndex(s){
- const channels=await slackPages(s,'users.conversations',{user:s.uid,types:'private_channel',exclude_archived:'false'},'channels');
- const map=new Map();
- for(const c of channels){
-  if(!/^[CG][A-Z0-9]+$/.test(c.id)||!c.name||c.is_private!==true||c.is_member===false||c.is_im||c.is_mpim||c.is_ext_shared||c.is_pending_ext_shared)continue;
-  map.set(c.id,{id:c.id,label:'#'+cleanName(c.name),archived:!!c.is_archived});
- }
- return [...map.values()];
+
+// ── View layer ─────────────────────────────────────────────────────────────
+// h() describes an element, paint() changes only what differs on the page. Text enters as text
+// nodes only, so a name or a message can never become markup.
+const el=id=>document.getElementById(id);
+const svgTags=new Set(['svg','path','g','circle','rect']);
+const states=new Set(['value','checked','disabled','indeterminate','hidden']);
+function h(sel,props,...kids){
+  if(props===null||typeof props!=='object'||Array.isArray(props)||props.sel){if(props!==undefined)kids.unshift(props);props={}}
+  const [tag,...names]=sel.split('.');
+  return {sel,tag,key:props.key,props:{...props,class:[...names,props.class].filter(Boolean).join(' ')||null},
+    kids:kids.flat(9).filter(x=>x||x===0).map(x=>typeof x==='object'?x:String(x))};
 }
-async function shareIndex(s,db){
- const data=await privateIndex(s);
- const body=JSON.stringify(data);
- check(enc.encode(body).length<1500000,'Liste tek kayıt için çok büyük.');
- await db.prepare('INSERT OR REPLACE INTO mc_index(space,actor,email,items,seen) VALUES(?,?,?,?,?)').bind(scopeOf(s),s.uid,s.email,body,now()).run();
- return {count:data.length};
-}
-async function inventory(s,env,rows){
- const records=await env.DB.prepare('SELECT actor,email,items,seen FROM mc_index WHERE space=? AND seen>? AND (actor=? OR ?=1) ORDER BY seen DESC').bind(scopeOf(s),now()-WEEK,s.uid,Number(admin(s,env))).all();
- const own=records.results.find(r=>r.actor===s.uid);
- const meta=own?{count:JSON.parse(own.items).length,seen:own.seen}:null;
- if(!admin(s,env))return {meta};
- let myIds=null;
- try{if(s.st)myIds=new Set((await privateIndex(s)).map(c=>c.id))}catch{}
- const groups=new Map();
- function entry(c,seen){
-   if(!groups.has(c.id))groups.set(c.id,{label:c.label,seen,archived:!!c.archived,contacts:[],member:myIds?myIds.has(c.id):null,state:'none',ids:[]});
-   return groups.get(c.id);
- }
- for(const r of records.results){
-  if(!allowed(env,r.email))continue;
-  for(const c of JSON.parse(r.items)){
-   const e=entry(c,r.seen);
-   if(!e.contacts.includes(r.email))e.contacts.push(r.email);
+function dress(node,old,props){
+  for(const k of new Set([...Object.keys(old),...Object.keys(props)])){
+    const v=props[k];
+    if(k==='key'||k==='born')continue;
+    if(k.startsWith('on')){
+      const acts=node.acts??={};
+      if(!(k in acts))node.addEventListener(k.slice(2),e=>acts[k]?.(e));
+      acts[k]=v;
+    }else if(k==='css'){
+      for(const name in {...old.css,...v})if(old.css?.[name]!==v?.[name]){if(v?.[name]===undefined)node.style.removeProperty(name);else node.style.setProperty(name,v[name])}
+    }else if(states.has(k)){
+      const to=k==='value'?v??'':!!v;
+      if(node[k]!==to)node[k]=to;
+    }else if(old[k]!==v){
+      if(v===undefined||v===null||v===false)node.removeAttribute(k);else node.setAttribute(k,v===true?'':v);
+    }
   }
- }
- for(const j of rows){
-  if(!j.priv)continue;
-  const e=entry({id:j.source,label:j.label},j.updated);
-  e.ids.push(j.id);
-  if(j.stage==='done')e.state='done';
-  else if(j.active&&j.expiry>now()&&e.state!=='done')e.state='requested';
-  else if(e.state==='none')e.state='closed';
- }
- return {meta,index:[...groups.values()].sort((a,b)=>a.label.localeCompare(b.label,'tr')),membershipKnown:!!myIds};
 }
-const vaultReady=env=>env.MIGRATION_KEY?.length>=32&&env.MIGRATION_KEY!==env.SESSION_SECRET;
-const initializedDBs=new WeakSet();
-async function init(db){
- if(initializedDBs.has(db))return;
- for(const sql of [
-  ...oauthSchema,
-  "CREATE TABLE IF NOT EXISTS mc_index(space TEXT,actor TEXT,email TEXT,items TEXT,seen INTEGER,PRIMARY KEY(space,actor))",
-  "CREATE TABLE IF NOT EXISTS mc_create(space TEXT,source TEXT,stamp INTEGER,PRIMARY KEY(space,source))",
-  "CREATE TABLE IF NOT EXISTS sent(k TEXT PRIMARY KEY,state TEXT NOT NULL)",
-  "CREATE TABLE IF NOT EXISTS mc_jobs(id TEXT PRIMARY KEY,space TEXT NOT NULL,actor TEXT NOT NULL,source TEXT NOT NULL,label TEXT NOT NULL,priv INTEGER NOT NULL,secret TEXT,expiry INTEGER,cutoff TEXT,target TEXT,roster TEXT,stage TEXT,marker TEXT,flag TEXT,lease TEXT,until INTEGER,updated INTEGER)",
-  "CREATE INDEX IF NOT EXISTS mc_space ON mc_jobs(space,actor)",
-  "CREATE TABLE IF NOT EXISTS mc_queue(job TEXT,ts TEXT,parent TEXT,thread TEXT,state TEXT,PRIMARY KEY(job,ts))",
-  "CREATE INDEX IF NOT EXISTS mc_next ON mc_queue(job,state,ts)",
-  "CREATE INDEX IF NOT EXISTS mc_threads ON mc_queue(job,thread,ts)",
-  "CREATE TABLE IF NOT EXISTS mc_author_scan(job TEXT PRIMARY KEY,complete INTEGER NOT NULL DEFAULT 0)",
-  "CREATE TABLE IF NOT EXISTS mc_author_rows(job TEXT,ts TEXT,actor TEXT NOT NULL,label TEXT NOT NULL,email TEXT NOT NULL,PRIMARY KEY(job,ts))",
-  "CREATE INDEX IF NOT EXISTS mc_author_actor ON mc_author_rows(job,actor,ts)",
-  "CREATE TABLE IF NOT EXISTS mc_author_checks(job TEXT,actor TEXT,grant_id TEXT,PRIMARY KEY(job,actor))",
-  "CREATE INDEX IF NOT EXISTS mc_grants ON mc_jobs(space,source,actor,expiry)"
- ])await db.prepare(sql).run();
- initializedDBs.add(db);
-}
-async function purge(db){
- await db.prepare('DELETE FROM mc_index WHERE seen<=?').bind(now()-WEEK).run();
- await db.prepare('DELETE FROM mc_create WHERE stamp<=?').bind(now()-300).run();
- await db.prepare("UPDATE mc_jobs SET secret=NULL,updated=?,flag=CASE WHEN stage='done' THEN flag ELSE 'Süre doldu' END,stage=CASE WHEN stage='done' THEN stage ELSE 'closed' END WHERE secret IS NOT NULL AND expiry<=?").bind(now(),now()).run();
- await db.prepare("DELETE FROM mc_queue WHERE job NOT IN (SELECT id FROM mc_jobs WHERE updated>=?)").bind(now()-7*86400).run();
- await db.prepare("DELETE FROM mc_author_rows WHERE job NOT IN (SELECT id FROM mc_jobs WHERE secret IS NOT NULL AND expiry>?)").bind(now()).run();
- await db.prepare("DELETE FROM mc_author_scan WHERE job NOT IN (SELECT id FROM mc_jobs WHERE secret IS NOT NULL AND expiry>?)").bind(now()).run();
- await db.prepare("DELETE FROM mc_author_checks WHERE job NOT IN (SELECT id FROM mc_jobs WHERE secret IS NOT NULL AND expiry>?)").bind(now()).run();
- await db.prepare("DELETE FROM mc_jobs WHERE secret IS NULL AND updated<?").bind(now()-7*86400).run();
-}
-async function vault(env,j,value){
- check(vaultReady(env),'MIGRATION_KEY ayrı bir Worker secret olarak tanımlanmalı.');
- const key=await keyFor({SESSION_SECRET:env.MIGRATION_KEY});
- const additionalData=enc.encode(JSON.stringify([env.APP_ORIGIN,j.space,j.id,j.actor,j.source,j.label,j.priv,j.expiry,j.cutoff]));
- if(value){
-  const iv=crypto.getRandomValues(new Uint8Array(12));
-  const out=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData},key,enc.encode(JSON.stringify(value)));
-  return btoa(String.fromCharCode(...iv,...new Uint8Array(out)));
- }
- const bytes=Uint8Array.from(atob(j.secret),c=>c.charCodeAt(0));
- return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:bytes.slice(0,12),additionalData},key,bytes.slice(12))));
-}
-const normalize=n=>String(n||'').trim().replace(/^#/,'').toLowerCase();
-async function grant(s,env,input){
- check(input.approved===true&&s.source.channel===true&&s.canFiles,'Kanal ve dosya yetkisi gerekli.');
- await checkSlackChannel(s);
- const db=env.DB,space=scopeOf(s);
- const active=await db.prepare("SELECT id FROM mc_jobs WHERE space=? AND actor=? AND source=? AND secret IS NOT NULL AND expiry>?").bind(space,s.uid,s.dm,now()).first();
- if(active)return {id:active.id};
- const j={id:rand(),space,actor:s.uid,source:s.dm,label:s.source.label,priv:Number(s.source.private),expiry:now()+CHANNEL_SECONDS,cutoff:now()+'.000000'};
- const secret=await vault(env,j,{uid:s.uid,click:s.click,email:s.email,team:s.team,workspace:s.workspace,st:s.rot?null:s.st,rot:s.rot,ct:s.ct,canFiles:s.canFiles,allowCreate:input.allowCreate===true});
- const insert=db.prepare("INSERT INTO mc_jobs(id,space,actor,source,label,priv,secret,expiry,cutoff,stage,marker,flag,until,updated) VALUES(?,?,?,?,?,?,?,?,?,'scan','','İzin verildi',0,?)")
-   .bind(j.id,j.space,j.actor,j.source,j.label,j.priv,secret,j.expiry,j.cutoff,now());
- if(s.rot){
-   await db.batch([insert,db.prepare("INSERT INTO mc_slack_links(job,ref) VALUES(?,?)").bind(j.id,s.rot)]);
- }else await insert.run();
- return {id:j.id};
-}
-async function stats(db,id){
- const q=await db.prepare("SELECT COUNT(*) total,COALESCE(SUM(state='ok'),0) done,COALESCE(SUM(state='skip'),0) skipped,COALESCE(SUM(state='review'),0) review FROM mc_queue WHERE job=?").bind(id).first();
- return q;
-}
-// Only eligible, not-yet-delivered message authors participate in the gate.
-const authorQuery=`WITH writers AS (
-  SELECT r.job,r.actor,MAX(r.label) label,MAX(r.email) email,MAX(r.ts) last,COUNT(*) messages
-  FROM mc_author_rows r JOIN mc_author_scan a ON a.job=r.job AND a.complete=1
-  JOIN mc_jobs j ON j.id=r.job
-  WHERE j.space=? AND (j.actor=? OR ?=1) AND j.secret IS NOT NULL AND j.expiry>?
-    AND j.stage IN ('send','done') AND (? IS NULL OR j.id=?)
-    AND (? IS NULL OR (j.lease=? AND j.until>?))
-  GROUP BY r.job,r.actor
- ) SELECT w.*, (SELECT g.id FROM mc_jobs g WHERE g.space=j.space AND g.source=j.source AND g.actor=w.actor
-   AND g.label=j.label AND g.priv=j.priv AND g.expiry>? AND g.cutoff>w.last AND g.secret IS NOT NULL
-   AND (g.target IS NULL OR COALESCE(?,j.target) IS NULL OR g.target=COALESCE(?,j.target)) ORDER BY g.expiry DESC,g.id LIMIT 1) AS grant_id, (SELECT c.grant_id FROM mc_author_checks c WHERE c.job=w.job AND c.actor=w.actor) AS checked_id
- FROM writers w JOIN mc_jobs j ON j.id=w.job
- ORDER BY w.label,w.actor`;
-function summarizeAuthors(rows,scanned,env){
- const authors=scanned?rows.map(r=>({name:r.label,allowed:!!r.grant_id&&allowed(env,r.email),messages:r.messages})):[];
- const authorized=authors.filter(a=>a.allowed).length;
- return {scanned,required:authors.length,authorized,ready:scanned&&authorized===authors.length,authors};
-}
-async function authorStatus(db,j,env){
- const scan=await db.prepare("SELECT complete FROM mc_author_scan WHERE job=?").bind(j.id).first();
- const scanned=scan?.complete===1&&['send','done'].includes(j.stage);
- const rows=scanned?(await db.prepare(authorQuery).bind(j.space,j.actor,0,now(),j.id,j.id,null,null,now(),now(),j.target??null,j.target??null).all()).results:[];
- return {...summarizeAuthors(rows,scanned,env),rows};
-}
-async function requireAuthors(db,j,env,verified=false){
- const status=await authorStatus(db,j,env);
- if(!status.scanned||!status.ready){
-  const e=new Stop('Tüm mesaj yazarlarının geçerli kanal izni gerekli.');
-  e.stage=status.scanned?'Yazar izinleri eksik · '+status.authorized+'/'+status.required:'Önce kanal geçmişini tara';
-  e.rejected=true;throw e;
- }
- if(verified&&status.rows.some(r=>r.checked_id!==r.grant_id)){
-  const e=new Stop('Yazar yetkisi değişti. Hesapları yeniden doğrula.');
-  e.stage='Yazar izinleri değişti · tekrar doğrula';e.rejected=true;throw e;
- }
- return status;
-}
-async function authorWriteGuard(db,j,env,actor,grantID){
- const rows=(await db.prepare(authorQuery).bind(j.space,j.actor,0,now(),j.id,j.id,j.lease,j.lease,now(),now(),j.target??null,j.target??null).all()).results;
- if(!rows.length||rows.some(r=>!r.grant_id||r.checked_id!==r.grant_id||!allowed(env,r.email))||
-    actor&&!rows.some(r=>r.actor===actor&&r.grant_id===grantID)){
-  const e=new Stop('Yazar izni veya işlem durumu değişti.');e.stage='Yazar izinleri değişti · tekrar doğrula';e.rejected=true;throw e;
- }
-}
-async function board(s,env){
- const db=env.DB;
- const rows=await db.prepare("SELECT j.id,j.space,j.source,j.label,j.priv,j.expiry,j.flag,j.stage,j.actor,j.target,j.secret IS NOT NULL AS active,j.updated,COALESCE(a.complete,0) AS complete FROM mc_jobs j LEFT JOIN mc_author_scan a ON a.job=j.id WHERE j.space=? AND (j.actor=? OR ?=1) ORDER BY j.updated DESC").bind(scopeOf(s),s.uid,Number(admin(s,env))).all();
- const counts=await db.prepare("SELECT job,COUNT(*) total,SUM(state='ok') done,SUM(state='skip') skipped,SUM(state='review') review FROM mc_queue WHERE job IN (SELECT id FROM mc_jobs WHERE space=? AND (actor=? OR ?=1)) GROUP BY job").bind(scopeOf(s),s.uid,Number(admin(s,env))).all();
- const map=new Map(counts.results.map(x=>[x.job,x]));
- const isAdmin=admin(s,env);
- const authorRows=(await db.prepare(authorQuery).bind(scopeOf(s),s.uid,Number(isAdmin),now(),null,null,null,null,now(),now(),null,null).all()).results;
- const byJob=new Map();
- for(const r of authorRows){if(!byJob.has(r.job))byJob.set(r.job,[]);byJob.get(r.job).push(r)}
- const jobs=rows.results.map(j=>{
-  const {actor,source,space,target,complete,...x}=j;
-  const active=!!x.active&&x.expiry>now();
-  const {authors,...summary}=summarizeAuthors(byJob.get(j.id)||[],active&&complete===1&&['send','done'].includes(j.stage),env);
-  return {...x,...map.get(x.id),...summary,...(isAdmin?{authors}:{}),mine:actor===s.uid,active,flag:x.active&&x.expiry<=now()?'Süre doldu':x.flag};
- });
- return {...await inventory(s,env,rows.results),jobs,admin:isAdmin};
-}
-async function stopJob(s,env,input){
- const db=env.DB;
- if(input.action==='revoke'){
-  await db.prepare("UPDATE mc_jobs SET secret=NULL,stage='closed',flag='İzin kaldırıldı',lease=NULL,updated=? WHERE space=? AND actor=? AND id=?").bind(now(),scopeOf(s),s.uid,input.id).run();
-  for(const table of ['mc_queue','mc_author_rows','mc_author_scan','mc_author_checks'])
-   await db.prepare("DELETE FROM "+table+" WHERE job=? AND EXISTS(SELECT id FROM mc_jobs WHERE id=? AND secret IS NULL AND actor=?)").bind(input.id,input.id,s.uid).run();
- }else{
-  check(admin(s,env),'Yönetici yetkisi gerekli.');
-  await db.prepare("UPDATE mc_jobs SET flag='Duraklatıldı',lease=NULL,until=0 WHERE id=? AND space=? AND secret IS NOT NULL AND stage!='done'").bind(input.id,scopeOf(s)).run();
- }
- return {ok:true};
-}
-async function assertLive(db,j){
- const live=await db.prepare("SELECT id FROM mc_jobs WHERE id=? AND lease=? AND expiry>? AND secret IS NOT NULL AND until>?").bind(j.id,j.lease,now(),now()).first();
- check(live,'Yetki veya işlem süresi doldu.');
-}
-async function targetFor(s,j,db,canCreate){
- const rows=await clickPages((p,l)=>cuCall(s.ct,p,l),rootOf(s),'channels','&channel_types=CHANNEL');
- const hits=rows.filter(c=>normalize(c.name)===normalize(j.label));
- const visibility=j.priv?'PRIVATE':'PUBLIC';
- if(hits.length===1&&isChannel(hits[0])&&hits[0].visibility===visibility)return hits[0].id;
- const fail=stage=>{const e=new Stop('Hedef');e.stage=stage;throw e};
- if(hits.length)fail('Hedef adı çakışıyor veya gizlilik farklı');
- if(!canCreate)fail('Otomatik açılış için yeni aktarım izni gerekli');
- const owner={center:2,team:s.team,dm:s.dm,workspace:s.workspace};
- const key=await hash(JSON.stringify(['route',owner]));
- if(await db.prepare('SELECT state FROM sent WHERE k=?').bind(key).first())fail('Önceki hedef görünmüyor. Yeni kanal açılmadı.');
- await mapMembers(s,true);
- const ids=s.ids.filter(id=>id!==s.click);
- if(ids.length>100)fail('100 üye sınırı aşıldı. Hedefi elle hazırla.');
- const lock=await db.prepare('INSERT OR IGNORE INTO mc_create(space,source,stamp) VALUES(?,?,?)').bind(j.space,j.source,now()).run();
- if(!lock.meta.changes)fail('Kanal açma isteği bekliyor. Listeyi yeniden kontrol et.');
- await s.guard();
- let result;
- try{result=await cuCall(s.ct,rootOf(s),'kanal oluşturma',{name:j.label.slice(1),visibility,user_ids:ids})}
- catch{fail('Kanal oluşturma doğrulanamadı. ClickUp’ı kontrol et.')}
- const c=result.data??result;
- if(!cID(c.id))fail('Yeni kanal kimliği doğrulanamadı');
- s.target=c.id;
- const confirmed=await channelInfo(s,s.ct);
- if(normalize(confirmed.name)!==normalize(j.label))fail('Yeni kanal adı doğrulanamadı');
- const roster=await clickPages((p,l)=>cuCall(s.ct,p,l),rootOf(s)+'/'+s.target+'/members','members');
- const users=roster.map(m=>String(m?.user_id??m?.user?.id??m?.id??m)).sort();
- if(JSON.stringify(users)!==JSON.stringify(s.ids))fail('Yeni kanalda üye eşleşmesi bekleniyor');
- return c.id;
-}
-async function enqueue(s,j,db,rows,parent){
- // Read only author metadata; the message body and attachment names never enter D1.
- const users=await slackPages(s,'users.list',{},'members');
- const people={},emails={},bots=new Set();
- for(const u of users){
-  if(!slackUID(u.id))continue;
-  if(u.is_bot||u.is_app_user||u.id==='USLACKBOT'){bots.add(u.id);continue}
-  people[u.id]=cleanName(u.profile?.real_name||u.real_name||u.profile?.display_name||u.name)||u.id;
-  emails[u.id]=mail(u.profile?.email);
- }
- for(const m of rows)if(slackUID(m.user)&&!bots.has(m.user)&&!Object.hasOwn(people,m.user))people[m.user]=m.user;
- s.source.people=people;
- const records=[],authors=[];
- const owner=ownerOf(s);
- const relevant=rows.filter(m=>stamp(m.ts)&&m.ts<j.cutoff&&m.ts!==parent);
- const keys=await Promise.all(relevant.map(m=>hash(JSON.stringify([owner,m.ts]))));
- const hits=keys.length?await db.prepare("SELECT k,state FROM sent WHERE k IN ("+keys.map(()=>'?').join(',')+")").bind(...keys).all():{results:[]};
- const known=new Map(hits.results.map(r=>[r.k,r.state]));
- const fingerprints=new Map(relevant.map((m,i)=>[m.ts,keys[i]]));
- for(const m of rows){
-  check(stamp(m.ts),'Tarih okunamadı.');
-  if(m.ts>=j.cutoff||m.ts===parent)continue;
-  if(parent)check(m.thread_ts===parent,'Yanıt eşleşmedi.');
-  const row=item(m,owner,s.source),old=known.get(fingerprints.get(m.ts)),plan=mediaPlan(row,old);
-  const state=plan.complete?'ok':plan.skip?(old||row.missing?'review':'skip'):'new';
-  records.push([m.ts,parent||((stamp(m.thread_ts)&&m.thread_ts!==m.ts)?m.thread_ts:''),!parent&&m.reply_count>0?'open':'',state]);
-  if(state==='new')authors.push([m.ts,m.user,people[m.user]||m.user,emails[m.user]||'']);
- }
- // Insert metadata first. If a step is interrupted before queue insert, retry is idempotent.
- if(authors.length)await db.prepare("INSERT OR IGNORE INTO mc_author_rows(job,ts,actor,label,email) SELECT ?,json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]'),json_extract(value,'$[3]') FROM json_each(?) WHERE EXISTS (SELECT id FROM mc_jobs WHERE id=? AND lease=? AND secret IS NOT NULL)").bind(j.id,JSON.stringify(authors),j.id,j.lease).run();
- if(records.length)await db.prepare("INSERT OR IGNORE INTO mc_queue(job,ts,parent,thread,state) SELECT ?,json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]'),json_extract(value,'$[3]') FROM json_each(?) WHERE EXISTS (SELECT id FROM mc_jobs WHERE id=? AND lease=? AND secret IS NOT NULL)").bind(j.id,JSON.stringify(records),j.id,j.lease).run();
-}
-async function scan(s,j,db){
- const parent=j.stage==='threads'?(await db.prepare("SELECT ts FROM mc_queue WHERE job=? AND thread='open' ORDER BY ts LIMIT 1").bind(j.id).first())?.ts:'';
- if(j.stage==='threads'&&!parent){
-  await db.prepare("UPDATE mc_author_scan SET complete=1 WHERE job=? AND EXISTS(SELECT id FROM mc_jobs WHERE id=? AND lease=? AND secret IS NOT NULL)").bind(j.id,j.id,j.lease).run();
-  j.stage='send';j.marker='';return
- }
- const p={channel:s.dm,limit:50,latest:j.cutoff,inclusive:'false'};
- if(j.marker&&j.marker.startsWith('c:'))p.cursor=j.marker.slice(2);
- else if(j.marker){if(parent)p.oldest=j.marker;else p.latest=j.marker}
- if(parent)p.ts=parent;
- const h=await stCall(s.st,parent?'conversations.replies':'conversations.history',p);
- check(Array.isArray(h.messages),'Slack geçmişi okunamadı.');
- await enqueue(s,j,db,h.messages,parent);
- const cursor=h.response_metadata?.next_cursor;
- let next=cursor?'c:'+cursor:'';
- if(!next&&h.has_more){
-  next=h.messages.filter(m=>m.ts!==parent).at(-1)?.ts;
-  check(stamp(next),'Eksik sayfa.');
- }
- check(!next||next!==j.marker,'Sayfa ilerlemedi.');
- j.marker=next;
- if(!next&&parent)await db.prepare("UPDATE mc_queue SET thread='' WHERE job=? AND ts=?").bind(j.id,parent).run();
- else if(!next)j.stage='threads';
-}
-// A second participant can permit their own messages only for the same selected source.
-// Keep the operator out of the read and send credentials, even for public channels.
-async function channelAuthor(s,j,env,m){
- const acct=s.accounts[m.user];
- const fail=()=>{const e=new Stop('Yazarın kanal izni veya hesap eşleşmesi geçersiz.');e.stage='Yazarın izni veya hesabı doğrulanamadı';e.rejected=true;throw e};
- if(!acct||!allowed(env,acct.email))fail();
- const candidate=await env.DB.prepare("SELECT * FROM mc_jobs WHERE space=? AND source=? AND actor=? AND label=? AND priv=? AND expiry>? AND cutoff>? AND secret IS NOT NULL AND (target IS NULL OR ? IS NULL OR target=?) ORDER BY expiry DESC,id LIMIT 1")
-  .bind(j.space,j.source,m.user,j.label,j.priv,now(),m.ts,j.target??null,j.target??null).first();
- if(!candidate)fail();
- const who=await vault(env,candidate);
- if(who.uid!==m.user||who.email!==acct.email||who.click!==acct.id||scopeOf(who)!==j.space||!who.canFiles)fail();
- if(who.rot)await hydrateSlack(env,who,candidate.id);
- const author={...s,rot:who.rot,uid:who.uid,click:who.click,ct:who.ct,email:who.email,st:who.st,canFiles:who.canFiles,requiredAuthor:m.user,grantID:candidate.id};
- await checkSlackChannel(author);
- const me=(await cuCall(author.ct,'v2/user','yazar doğrulama')).user;
- if(String(me?.id)!==author.click||mail(me?.email)!==author.email)fail();
- author.guard=async()=>{
-  if(s.authorWrites)return authorWriteGuard(env.DB,j,env,m.user,candidate.id);
-  await s.guard();
-  const ok=await env.DB.prepare('SELECT id FROM mc_jobs WHERE id=? AND expiry>? AND secret IS NOT NULL AND cutoff>? AND (target IS NULL OR ? IS NULL OR target=?)').bind(candidate.id,now(),m.ts,j.target??null,j.target??null).first();
-  if(!ok)fail();
- };
- return author;
-}
-// Validate one remaining OAuth identity per step, before target creation or message sending.
-async function preflight(s,j,db,env,status){
- const valid=new Map(status.rows.map(r=>[r.actor,r.checked_id]));
- const pending=status.rows.find(r=>valid.get(r.actor)!==r.grant_id);
- if(!pending)return {done:true,count:status.required};
- await mapMembers(s,false);
- const fail=new Stop('Yazar hesabı doğrulanamadı.');
- fail.stage='Yazarın Slack veya ClickUp hesabı doğrulanamadı · '+pending.label;
- let author;
- try{author=await channelAuthor(s,j,env,{user:pending.actor,ts:pending.last});await author.guard()}
- catch(e){if(e.wait||e.stage)throw e;throw fail}
- if(author.grantID!==pending.grant_id)throw fail;
- await db.prepare("INSERT OR REPLACE INTO mc_author_checks(job,actor,grant_id) SELECT ?,?,? WHERE EXISTS(SELECT id FROM mc_jobs WHERE id=? AND lease=? AND secret IS NOT NULL)").bind(j.id,pending.actor,author.grantID,j.id,j.lease).run();
- return {done:false,count:status.rows.filter(r=>valid.get(r.actor)===r.grant_id).length+1};
-}
-async function deliver(s,j,db,env){
- const q=await db.prepare("SELECT ts,parent FROM mc_queue WHERE job=? AND state='new' ORDER BY ts LIMIT 1").bind(j.id).first();
- if(!q){j.stage='done';return}
- const h=q.parent?await stCall(s.st,'conversations.replies',{channel:s.dm,ts:q.parent,oldest:q.ts,latest:q.ts,inclusive:'true',limit:3}):
- await stCall(s.st,'conversations.history',{channel:s.dm,latest:q.ts,inclusive:'true',limit:1});
- const original=h.messages?.find(m=>m.ts===q.ts&&(!q.parent||m.thread_ts===q.parent));
- let state='skip';
- if(original){
-  const scanned=await db.prepare('SELECT actor FROM mc_author_rows WHERE job=? AND ts=?').bind(j.id,q.ts).first();
-  if(scanned?.actor!==original.user||!s.accounts[original.user]){
-   const e=new Stop('Yazar veya hesap değişti.');e.stage='Kaynak yazarı veya hesabı değişti · yeniden tara';throw e;
+function paint(host,list){
+  if(!host.shown)host.replaceChildren();
+  const before=host.shown||new Map(),after=new Map(),tally={};
+  for(const v of list){
+    const kind=typeof v==='string'?'text':v.key===undefined?v.sel:v.sel+'|'+v.key,id=kind+'#'+(tally[kind]=(tally[kind]||0)+1),old=before.get(id);
+    const node=old?.node||(typeof v==='string'?document.createTextNode(v):svgTags.has(v.tag)?document.createElementNS('http://www.w3.org/2000/svg',v.tag):document.createElement(v.tag));
+    if(typeof v==='string'){if(old&&old.v!==v)node.data=v}
+    else{
+      dress(node,old?.v.props||{},v.props);
+      paint(node,v.kids);
+      if(v.tag==='select'&&node.value!==v.props.value)node.value=v.props.value;
+      if(!old)v.props.born?.(node);
+    }
+    after.set(id,{v,node});before.delete(id);
   }
-  const owner=ownerOf(s),row=item(original,owner,s.source);
-  const key=await hash(JSON.stringify([owner,q.ts]));
-  const old=await db.prepare('SELECT state FROM sent WHERE k=?').bind(key).first();
-  const plan=mediaPlan(row,old?.state);
-  if(plan.complete)state='ok';
-  else if(!plan.skip){
-   await assertLive(db,j);
-   const actor=await channelAuthor(s,j,env,original);
-   const result=await send(actor,{ts:q.ts,parent:q.parent,rev:await revision(s,owner,row,plan.only)},db);
-   state=result.locked||result.pending||row.missing?'review':'ok';
-  }else if(old||row.missing)state='review';
- }
- await db.prepare("UPDATE mc_queue SET state=? WHERE job=? AND ts=? AND EXISTS(SELECT id FROM mc_jobs WHERE id=? AND lease=?)").bind(state,j.id,q.ts,j.id,j.lease).run();
+  for(const {node} of before.values())node.remove();
+  let at=host.firstChild;
+  for(const {node} of after.values())if(node===at)at=at.nextSibling;else host.insertBefore(node,at);
+  host.shown=after;
 }
-async function step(s,env,input){
- check(admin(s,env)&&input.confirmed===true&&['scan','send','rescan'].includes(input.mode),'Yönetici onayı ve işlem türü gerekli.');
- const db=env.DB,id=input.id,lease=rand(),scanning=input.mode!=='send';
- const lock=await db.prepare("UPDATE mc_jobs SET lease=?,until=? WHERE id=? AND space=? AND expiry>? AND secret IS NOT NULL AND stage IN ('scan','threads','send') AND until<=?").bind(lease,now()+240,id,scopeOf(s),now(),now()).run();
- check(lock.meta.changes===1,'İşlem başka bir sekmede, bitmiş veya yetki süresi dolmuş. Listeyi yenile.');
- const j=await db.prepare('SELECT * FROM mc_jobs WHERE id=? AND lease=?').bind(id,lease).first();
- check(j,'İşlem durduruldu.');
- let flag='Yetki veya erişim kontrolü gerekli',halt=false,wait=0;
- try{
-  const x=await vault(env,j);
-  check(x.uid===j.actor&&allowed(env,x.email)&&scopeOf(x)===j.space,'Erişim kapatıldı.');
-  if(x.rot)await hydrateSlack(env,x,j.id);
-  x.source={channel:true,id:j.source,label:j.label,private:!!j.priv};x.dm=j.source;x.session=rand();
-  x.guard=()=>assertLive(db,j);
-  const me=(await cuCall(x.ct,'v2/user','hesap doğrulama')).user;
-  check(String(me?.id)===x.click&&mail(me?.email)===x.email,'Hesap eşleşmedi.');
-  await checkSlackChannel(x);
-  await assertLive(db,j);
-  if(scanning){
-   const marker=await db.prepare('SELECT complete FROM mc_author_scan WHERE job=?').bind(j.id).first();
-   // v2.3 queues did not track authors. Rebuild only this job's metadata; preserve global receipts and pinned destination.
-   if(!marker||input.mode==='rescan'){
-    await db.prepare("DELETE FROM mc_author_scan WHERE job=? AND EXISTS(SELECT id FROM mc_jobs WHERE id=? AND lease=?)").bind(j.id,j.id,j.lease).run();
-    await db.prepare("DELETE FROM mc_queue WHERE job=? AND EXISTS(SELECT id FROM mc_jobs WHERE id=? AND lease=?)").bind(j.id,j.id,j.lease).run();
-    await db.prepare("DELETE FROM mc_author_rows WHERE job=? AND EXISTS(SELECT id FROM mc_jobs WHERE id=? AND lease=?)").bind(j.id,j.id,j.lease).run();
-    await db.prepare("DELETE FROM mc_author_checks WHERE job=? AND EXISTS(SELECT id FROM mc_jobs WHERE id=? AND lease=?)").bind(j.id,j.id,j.lease).run();
-    // Persist the reset before marking the new scan as initialized.
-    const reset=await db.prepare("UPDATE mc_jobs SET stage='scan',marker='' WHERE id=? AND lease=? AND secret IS NOT NULL").bind(j.id,j.lease).run();
-    check(reset.meta.changes===1,'Tarama durduruldu.');
-    j.stage='scan';j.marker='';
-    await db.prepare("INSERT INTO mc_author_scan(job,complete) SELECT ?,0 WHERE EXISTS(SELECT id FROM mc_jobs WHERE id=? AND lease=? AND secret IS NOT NULL)").bind(j.id,j.id,j.lease).run();
-   }
-   flag='Tarama durdu · Slack erişimini ve API sınırlarını kontrol et';
-   if(j.stage!=='send')await scan(x,j,db);
-   halt=j.stage==='send';
-   flag=({scan:'Geçmiş taranıyor',threads:'Yanıtlar taranıyor',send:'Tarama tamamlandı · yazar izinlerini kontrol et'})[j.stage];
+
+// ── State ──────────────────────────────────────────────────────────────────
+const S={me:null,board:null,drift:0,tab:'',busy:new Set(),toasts:[],box:null,find:{},open:new Set(),pick:new Set()};
+let queued=false;
+function draw(){
+  if(queued)return;
+  queued=true;
+  queueMicrotask(()=>{queued=false;render()});
+}
+// One action at a time per button. Whatever goes wrong is said out loud, never swallowed.
+async function run(key,act){
+  if(S.busy.has(key))return;
+  S.busy.add(key);draw();
+  try{await act()}catch(e){toast(e.message,'bad')}
+  finally{S.busy.delete(key);draw()}
+}
+let toastID=0;
+function toast(text,kind='ok'){
+  const t={id:++toastID,text,kind};
+  S.toasts=[...S.toasts.slice(-2),t];draw();
+  setTimeout(()=>{S.toasts=S.toasts.filter(x=>x!==t);draw()},kind==='bad'?9000:5000);
+}
+const now=()=>Math.floor(Date.now()/1000)+S.drift;
+
+// ── Words and numbers ──────────────────────────────────────────────────────
+const format=(options,locale='tr-TR')=>{const f=new Intl.DateTimeFormat(locale,{timeZone:'Europe/Istanbul',...options});return t=>f.format(t*1000)};
+const numbers=new Intl.NumberFormat('tr-TR'),num=n=>numbers.format(n||0);
+const day=format({day:'numeric',month:'short'}),hour=format({hour:'2-digit',minute:'2-digit',hourCycle:'h23'}),fullTime=format({dateStyle:'short',timeStyle:'medium'},'sv-SE');
+const when=t=>day(t)+' '+hour(t);
+function span(s){
+  s=Math.max(0,Math.round(s));
+  if(s<60)return s+' sn';
+  const m=Math.round(s/60),H=Math.floor(m/60),d=Math.floor(H/24);
+  return d?d+' gün'+(H%24?' '+H%24+' sa':''):H?H+' sa'+(m%60?' '+m%60+' dk':''):m+' dk';
+}
+const list=(names,max=3)=>names.length<=max?names.join(', '):names.slice(0,max).join(', ')+' ve '+(names.length-max)+' tane daha';
+// Turkish possessive after a number, as it is read aloud: %87’si, %40’ı, %53’ü
+function suffix(n){
+  const ones=['','i','si','ü','ü','i','sı','si','i','u'],tens=['','u','si','u','ı','si','ı','i','i','ı'];
+  return '’'+(n===0?'ı':n%10?ones[n%10]:n%100?tens[n%100/10]:'ü');
+}
+const fold=s=>String(s).toLocaleLowerCase('tr').replaceAll('ı','i').normalize('NFD').replace(/\\p{M}/gu,'');
+const matches=(text,query)=>fold(text).includes(fold(query||'').trim());
+
+// ── Parts ──────────────────────────────────────────────────────────────────
+const icon=(d,name='')=>h('svg',{viewBox:'0 0 20 20',class:'icon '+name,'aria-hidden':'true'},h('path',{d}));
+const icons={lock:'M6 9V6.5a4 4 0 0 1 8 0V9M5 9h10v8H5z',more:'m6 8 4 4 4-4',close:'m5 5 10 10M15 5 5 15',check:'m4 10.5 4 4 8-9',out:'M8 4H4v12h12v-4M11 4h5v5M16 4l-7 7'};
+const btn=(text,act,{kind='',key=text,...more}={})=>h('button.btn',{key,type:'button',class:kind,...more,disabled:more.disabled||S.busy.has(key),'aria-busy':S.busy.has(key)&&!S.box?'true':null,onclick:()=>run(key,act)},text);
+const link=(text,act,more={})=>btn(text,act,{kind:'plain',...more});
+const mark=state=>h('i.mark',{'data-s':state,'aria-hidden':'true'});
+const search=(key,label)=>h('input.search',{type:'search',value:S.find[key]||'',placeholder:label,'aria-label':label,oninput:e=>{S.find[key]=e.target.value;draw()}});
+const tick=(label,on,change,{note='',disabled=false,key}={})=>h('label.tick',{key,'data-off':disabled||null},h('input',{type:'checkbox',checked:on,disabled,onchange:e=>change(e.target.checked)}),h('span',label,note&&h('small',note)));
+const segments=(name,value,choices,change)=>h('div.segments',{role:'group','aria-label':name},choices.map(([id,label,n])=>
+  h('button',{key:id,type:'button','aria-pressed':String(value===id),onclick:()=>{change(id);draw()}},label,n!==undefined&&h('span',num(n)))));
+const facts=(...rows)=>h('dl.facts',rows.filter(Boolean).map(([k,v])=>h('div',{key:k},h('dt',k),h('dd',v))));
+const notice=(kind,...kids)=>h('div.notice',{'data-kind':kind,role:kind==='bad'?'alert':null},kids);
+function bar(m){
+  const s=m.stats||{},all=s.total||0,part=n=>all?n/all*100:0,moved=(s.ok||0)+(s.skip||0);
+  return h('div.bar',{role:'progressbar','aria-label':m.label+' ilerlemesi','aria-valuemin':0,'aria-valuemax':100,'aria-valuenow':Math.floor(part(all-(s.left||0)))},
+    h('i',{css:{'--w':part(moved)+'%'}}),s.fix?h('i.fix',{css:{'--w':Math.max(1,part(s.fix))+'%'}}):null);
+}
+async function copy(text,done){
+  try{await navigator.clipboard.writeText(text);toast(done)}
+  catch{S.box={title:'Metni kopyala',body:()=>[h('textarea.text',{readonly:true,rows:12,value:text,'aria-label':'Metin',born:n=>n.select()})]};draw()}
+}
+
+// ── Dialogs ────────────────────────────────────────────────────────────────
+// ask() resolves with the answers, or with null when the person changed their mind.
+const ask=({form={},...box})=>new Promise(done=>{S.box={...box,form,done};draw()});
+function closeBox(answer=null){
+  const box=S.box;
+  S.box=null;box?.done?.(answer);box?.closed?.();
+  draw();
+}
+function dialog(){
+  const box=S.box;
+  if(!box)return [];
+  return [h('div.boxhead',h('h2',{id:'boxTitle'},box.title),h('button.x',{type:'button','aria-label':'Kapat',onclick:()=>closeBox()},icon(icons.close))),
+    h('div.boxbody',box.body(box.form)),
+    box.foot?h('div.boxfoot',box.foot(box.form)):box.ok&&h('div.boxfoot',
+      h('button.btn',{type:'button',onclick:()=>closeBox()},box.cancel||'Vazgeç'),
+      h('button.btn.main',{type:'button',disabled:box.ready&&!box.ready(box.form),onclick:()=>closeBox(box.form)},box.ok))];
+}`,`// ── One vocabulary for the state of a conversation ─────────────────────────
+// The crossing, the lists, the filters and the counters all read it from here.
+const decisions=new Set(['target','members','guests','breaker','identity','error','scope']);
+const waits=new Set(['perm','archive','reader','noclick']);
+function phase(m){
+  const s=m.stats||{},say=(key,text)=>({key,text});
+  if(m.stage==='out')return say('out','Kapsam dışı');
+  if(m.stage==='done')return s.fix?say('look','Bitti, '+num(s.fix)+' mesaj kontrol bekliyor'):say('done','Bitti');
+  if(decisions.has(m.code))return say('stop','Senden karar bekliyor');
+  if(waits.has(m.code))return say('wait','İzin bekliyor');
+  if(m.code==='paused'||!m.run&&m.goal==='send')return say('paused','Duraklatıldı');
+  if(m.code==='ready'||m.stage==='send'&&m.goal!=='send')return say('ready','Başlatmaya hazır');
+  if(m.code==='quota')return say('move',m.next?'Kota doldu, '+hour(m.next)+' sularında sürecek':'Kota doldu, birazdan sürecek');
+  if(m.code==='retry')return say('move','Kısa bir aradan sonra sürecek');
+  if(m.stage!=='send')return say('scan',s.ok?'Yeni mesajlar aranıyor':'Geçmiş taranıyor');
+  return say('move','Taşınıyor');
+}
+const stateText=m=>['wait','stop'].includes(m.phase.key)&&m.flag?m.flag.replace(' · ',': '):m.phase.text;
+const share=m=>{const s=m.stats||{};return s.total?1-(s.left||0)/s.total:0};
+const sum=(moves,key)=>moves.reduce((n,m)=>n+(m.stats?.[key]||0),0);
+
+// ── The crossing ───────────────────────────────────────────────────────────
+// Two big chat bubbles: theirs on the left in grey, ours on the right in the company's colour. Their
+// sizes follow the messages on each side, and every conversation is one small bubble on its way.
+const logos={slack:'{{slacklogo}}',click:'{{clicklogo}}'};
+let seaWidth=0,tip=null;
+const between=(x,min,max)=>Math.max(min,Math.min(max,x));
+function plan(items,W){
+  const narrow=W<760,left=[],way=[],right=[],pad=narrow?18:24,head=94,step=48,spots=new Map(),lanes=[];
+  for(const x of items)(['done','look'].includes(x.phase.key)?right:x.phase.key==='move'||x.m.stats?.ok?way:left).push(x);
+  way.sort((a,b)=>share(b.m)-share(a.m));
+  const shown=way.slice(0,narrow?4:6),back=[...way.slice(shown.length),...left];
+  const moved=sum(items.map(x=>x.m),'ok'),open=sum(items.map(x=>x.m),'left'),part=moved+open?moved/(moved+open):right.length/Math.max(1,items.length);
+  const water=narrow?0:shown.length?Math.max(360,W*.4):20,land=W-water;
+  const L=narrow?Math.round(W*.92):Math.round(between(land*(1-part),Math.min(250,land/2),land-Math.min(270,land/2))),R=narrow?L:land-L;
+  const cols=(w,cell)=>Math.max(1,Math.floor((w-pad*2+4)/cell)),rows=(n,w,cell)=>Math.ceil(n/cols(w,cell))*cell*.86;
+  const room=narrow?170:Math.max(104,shown.length*step-head-pad);
+  let cell=46;
+  while(cell>8&&Math.max(rows(back.length,L,cell),rows(right.length,R,cell))>room)cell-=2;
+  const size=cell>24?cell-7:cell>12?cell-5:cell-2,box=(n,w)=>pad*2+head+Math.max(rows(n,w,cell),cell*.86)-(cell-size);
+  const pile=(group,w,x0,y0,mirrored)=>group.forEach((x,i)=>{
+    const c=i%cols(w,cell),r=Math.floor(i/cols(w,cell));
+    spots.set(x.id,{x:mirrored?x0+w-pad-c*cell-size:x0+pad+c*cell,y:y0+pad+head+r*cell*.86,size});
+  });
+  const lane=(x,i,top,x0,x1)=>{
+    const p=share(x.m),y=top+i*step;
+    spots.set(x.id,{x:x0+p*(x1-x0)-10,y:y+21,size:20});
+    lanes.push({x,y,x0,w:x1-x0,p});
+  };
+  const a={side:'slack',n:back.length+shown.length,x:0,y:0,w:L,h:box(back.length,L)},b={side:'click',n:right.length,x:W-R,y:0,w:R,h:box(right.length,R)};
+  let height;
+  if(narrow){
+    shown.forEach((x,i)=>lane(x,i,a.h+16,4,W-4));
+    b.y=a.h+(shown.length?shown.length*step+20:12);height=b.y+b.h;
   }else{
-   // Gate on the server, before target creation, before every delivery, and again just before a POST.
-   const permissions=await requireAuthors(db,j,env);
-   x.guard=async()=>{
-    await assertLive(db,j);
-    await requireAuthors(db,j,env);
-   };
-   flag='Yazar hesapları doğrulanıyor';
-   const verified=await preflight(x,j,db,env,permissions);
-   if(!verified.done){
-    flag='Yazar hesapları doğrulanıyor · '+verified.count+'/'+permissions.required;
-   }else if(!(await db.prepare("SELECT ts FROM mc_queue WHERE job=? AND state='new' LIMIT 1").bind(j.id).first())){
-    j.stage='done';flag='Tarama ve aktarım bitti';
-   }else{
-   x.guard=async()=>{await assertLive(db,j);await requireAuthors(db,j,env,true)};
-   const target=j.target||await targetFor(x,j,db,input.create===true&&x.allowCreate===true);
-   flag='Hedef veya üyelik kontrolü gerekli';
-   await matchChannel(x,{target});
-   check(normalize(x.destination)===normalize(j.label),'Kanal adı değişti.');
-   const roster=await hash(JSON.stringify([j.source,target,j.priv,j.priv?x.ids:[]]));
-   check(!j.roster||j.roster===roster,'Üyeler değişti.');
-   j.target=target;j.roster=roster;
-   await assertLive(db,j);
-   const fresh=await requireAuthors(db,j,env);
-   x.guard=async()=>{await assertLive(db,j);await requireAuthors(db,j,env)};
-   const rechecked=await preflight(x,j,db,env,fresh);
-   if(!rechecked.done){flag='Yazar hesapları yeniden doğrulanıyor · '+rechecked.count+'/'+fresh.required;}
-   else{
-   x.authorWrites=true;
-   x.guard=()=>authorWriteGuard(db,j,env);
-   flag='Aktarım durdu · erişimi ve API sınırlarını kontrol et';
-   await deliver(x,j,db,env);
-   flag=j.stage==='done'?'Tarama ve aktarım bitti':'Aktarılıyor';
-   }
-   }
+    height=a.h=b.h=Math.max(a.h,b.h,shown.length*step+16);
+    shown.forEach((x,i)=>lane(x,i,(height-shown.length*step)/2+4,L+34,W-R-34));
   }
- }catch(e){
-  if(e.wait){wait=Math.min(3600,Math.ceil(e.wait));flag='API kotası bekleniyor'}
-  else {halt=true;if(e.stage)flag=e.stage;else if(e.rotation)flag=e.message}
- }
- const result=await db.prepare("UPDATE mc_jobs SET target=?,roster=?,stage=?,marker=?,flag=?,updated=?,lease=NULL,until=? WHERE id=? AND lease=? AND secret IS NOT NULL").bind(j.target,j.roster,j.stage,j.marker,flag,now(),wait?now()+wait:0,id,lease).run();
- check(result.meta.changes===1,'İşlem durduruldu.');
- return {flag,wait,halt:halt||j.stage==='done',...await stats(db,id)};
+  pile(back,L,0,a.y,false);pile(right,R,b.x,b.y,true);
+  return {height,lands:[a,b],lanes,spots,more:way.length-shown.length};
+}
+const watch=node=>new ResizeObserver(()=>{if(node.clientWidth!==seaWidth){seaWidth=node.clientWidth;draw()}}).observe(node);
+function crossing(items,unit,open){
+  const W=seaWidth||1160,shown=items.filter(x=>x.phase.key!=='out'),p=plan(shown,W),moves=shown.map(x=>x.m),px=n=>Math.round(n*10)/10+'px';
+  const count={slack:sum(moves,'left'),click:sum(moves,'ok')};
+  return h('div.sea',{born:watch,role:'img','aria-label':'Slack’te '+num(count.slack)+' mesaj kaldı, '+num(count.click)+' mesaj ClickUp’a ulaştı',css:{'--h':px(p.height)},onpointerleave:()=>{if(tip){tip=null;draw()}}},
+    p.lands.map(l=>h('div.land',{key:l.side,'data-side':l.side,css:{'--x':px(l.x),'--y':px(l.y),'--w':px(l.w),'--h':px(l.h)}},
+      h('span.where',h('img',{src:logos[l.side],alt:''}),l.side==='slack'?'Slack’te':'ClickUp’ta'),
+      h('strong',num(count[l.side]),h('span','mesaj')),h('span.unit',num(l.n)+' '+unit+(l.side==='slack'&&p.more>0?', '+p.more+' tanesi daha yolda':'')))),
+    p.lanes.map(l=>h('div.lane',{key:l.x.id,'data-s':l.x.phase.key,css:{'--x':px(l.x0),'--y':px(l.y),'--w':px(l.w),'--p':String(l.p)}},
+      h('span.laneName',l.x.m.label),h('span.laneNote',l.x.phase.key==='move'?'%'+Math.floor(l.p*100):l.x.phase.text),h('i.track',h('i.wake')))),
+    shown.map(x=>{
+      const at=p.spots.get(x.id);
+      return h('i.bubble',{key:x.id,'data-s':x.phase.key,css:{'--x':px(at.x),'--y':px(at.y),'--size':px(at.size)},onclick:()=>open(x),
+        onpointerenter:()=>{tip={x:at.x+at.size/2,y:at.y,text:x.m.label+': '+x.phase.text};draw()}});
+    }),
+    tip&&h('span.tip',{css:{'--x':px(between(tip.x,110,W-110)),'--y':px(tip.y)}},tip.text));
+}
+const legendText={scan:'Taranıyor',ready:'Hazır',wait:'İzin bekliyor',stop:'Karar bekliyor',paused:'Duraklatıldı',move:'Taşınıyor',look:'Kontrol bekliyor',done:'Bitti',out:'Kapsam dışı'};
+function legend(items,open){
+  const n={};
+  for(const x of items)n[x.phase.key]=(n[x.phase.key]||0)+1;
+  return h('div.legend',Object.keys(legendText).filter(k=>n[k]).map(k=>h('button',{key:k,type:'button',onclick:()=>open(k)},mark(k),legendText[k],h('b',num(n[k])))));
+}`,`// ── Signing in ─────────────────────────────────────────────────────────────
+async function connect(provider,extra){
+  const {url}=await api(provider,extra);
+  if(url)location.assign(url);else await boot();
+  await pause(4000);   // keep the button busy while the browser leaves
+}
+const dmTerms=()=>[
+  h('p','Seninle birebir veya grup sohbeti olan iş arkadaşların kendi sohbetlerini taşırken, senin yazdığın mesajlar senin ClickUp hesabından gider.'),
+  h('ul.terms',
+    h('li','İzin 7 gün sürer. İstediğin an kaldırabilirsin, çıkış yapmak izni kapatmaz.'),
+    h('li','İzin süresince yazdığın yeni mesajlar da kapsama girer.'),
+    h('li','Mesajları yalnızca o sohbette olanlar görür. Yöneticiler özel sohbetlerin adını ve içeriğini göremez.'),
+    h('li','ClickUp erişimin bu süre boyunca şifreli saklanır. Slack erişimin bu izinle saklanmaz.'))];
+function startView(){
+  const me=S.me,linked=me.slack,inventory=S.find.inventory??me.inventory;   // the choice made before the first sign-in comes back with it
+  const join=(text,dm)=>btn(text,()=>connect('clickup',{inventory,dmConsent:dm,consentVersion}),{key:'click-'+dm,class:'wide'});
+  return [h('section.start',
+    h('div.pitch',
+      h('h1','Slack’ten ClickUp’a geçiyoruz'),
+      h('p.lead','Yazışmaların ve dosyaların seninle gelsin. İki hesabını bağla, neyin taşınacağını sen seç.'),
+      me.message&&notice('bad',me.message),
+      h('ol.steps',
+        h('li',{key:'slack','data-state':linked?'done':'now'},h('img',{src:logos.slack,alt:''}),
+          h('div',h('strong',linked?'Slack bağlandı':'Slack hesabını bağla'),h('span',linked?me.email:'Yazışmaların buradan okunur. @{{domain}} adresini kullan.')),
+          linked?h('span.ok',icon(icons.check)):btn('Slack’i bağla',()=>connect('slack',{inventory}),{kind:'main'})),
+        h('li',{key:'click','data-state':linked?'now':'later'},h('img',{src:logos.click,alt:''}),
+          h('div',h('strong','ClickUp hesabını bağla'),h('span',linked?'Özel sohbetlerde yazdıkların da taşınabilsin mi?':'Yazışmaların buraya taşınır. Önce Slack’i bağla.'),
+            linked&&h('div.choice',join('Evet, DM izniyle bağla',true),join('Hayır, yalnızca bağla',false)),
+            linked&&h('details',h('summary','DM izni neyi kapsar?'),dmTerms())))),
+      tick('Özel kanallarımın adlarını geçiş sorumlusuyla paylaş',!!inventory,v=>{S.find.inventory=v;draw()},
+        {note:'İsteğe bağlı. Hiçbir kanal unutulmasın diye yalnızca ad, arşiv durumu ve iş e-postan 7 gün görünür. Mesajlar paylaşılmaz.'})),
+    h('figure.talk',
+      h('div.say.theirs',h('span.by','Elif Kaya ',h('time','10:24')),h('p','Revize teklif ekte. Cumaya kadar onaylayalım.'),h('span.file','teklif-rev2.pdf')),
+      h('div.say.ours',h('span.by','Slack · Elif Kaya · 14.03.2025 10:24:05 TSİ'),h('p','Revize teklif ekte. Cumaya kadar onaylayalım.'),h('span.file','teklif-rev2.pdf')),
+      h('figcaption','Solda Slack’teki, sağda ClickUp’a ulaşan mesaj. Yazan kişi, tarih, yanıtlar ve dosyalar korunur.'))),
+  h('section.answers',h('h2','Merak edilenler'),h('div',[
+    ['Slack’teki mesajlarım silinir mi?','Hayır. Slack’ten hiçbir şey silinmez, ClickUp’ta yeni kopyaları oluşturulur.'],
+    ['Özel mesajlarımı kim görür?','Yalnızca o sohbette olanlar. Yöneticiler kanal adlarını ve ilerlemeyi görür, özel sohbetlerin adını ve içeriğini göremez.'],
+    ['Sayfayı açık tutmam gerekir mi?','Hayır. Aktarım arka planda sürer, istediğin zaman dönüp bakabilirsin.'],
+    ['ClickUp’ta bildirim gelir mi?','Taşınan her mesaj ClickUp’ta yeni mesaj sayılır, bildirim gelebilir. Geçiş bitene kadar sohbet bildirimlerini sessize alman yeterli.']
+  ].map(([q,a])=>h('details',{key:q},h('summary',q),h('p',a)))))];
+}
+
+// ── Permissions ────────────────────────────────────────────────────────────
+const channelTerms=()=>h('ul.terms',
+  h('li','İzin 7 gün sürer. İstediğin an kaldırabilirsin, çıkış yapmak izni kapatmaz.'),
+  h('li','Kanalın geçmişi ve izin süresince yazılan yeni mesajlar senin Slack erişiminle okunur.'),
+  h('li','Yazdıkların senin ClickUp hesabından gider. Ayrılan veya giriş yapamayan yazarların mesajları, adları ve tarihleriyle senin hesabından gönderilebilir.'),
+  h('li','Aynı adda bir ClickUp kanalı yoksa, aynı gizlilikte ve aynı üyelerle senin hesabınla açılır.'),
+  h('li','Erişimin süre bitene kadar şifreli saklanır. Mesaj metni kaydedilmez, yöneticiler yalnızca kanal adını, yazar adlarını ve ilerlemeyi görür.'));
+async function allowChannels(sources){
+  const n=sources.length;
+  if(!await ask({title:n===1?sources[0].entry.label+' için izin ver':num(n)+' kanala izin ver',ok:'İzin ver',
+    body:()=>[n>1&&h('p.names',list(sources.map(x=>x.entry.label),12)),channelTerms(),
+      sources.some(x=>x.entry.shared)&&notice('warn','Seçtiklerin arasında başka bir şirketle paylaşılan kanal var. O kişilerin mesajları da adlarıyla taşınır, ClickUp kanalına eklenmezler.')]}))return;
+  await each(sources,source=>patient('grant',{approved:true,consentVersion,allowCreate:true,source}),x=>x.entry.label,'kanala izin verildi','İzin verildi');
+  S.pick.clear();
+  await refresh();
+  if(S.me.owner&&S.coverage)loadCoverage().catch(()=>{});
+}
+// Runs one request per item and reports what worked and what did not, by name.
+async function each(items,act,name,many,single){
+  const failed=[];let done=0;
+  for(const x of items)try{await act(x);done++}catch(e){failed.push(h('li',{key:name(x)},h('b',name(x)),' ',e.message))}
+  if(done)toast(done===1&&single?single:num(done)+' '+many);
+  if(failed.length){S.box={title:num(failed.length)+' tanesi tamamlanamadı',body:()=>[h('ul.terms',failed)]};draw()}
+}
+async function allowDM(){
+  if(!await ask({title:'DM izni ver',ok:'DM izni ver',body:dmTerms}))return;
+  await api('grantDM',{approved:true,consentVersion});
+  await refresh(true);toast('DM izni verildi');
+}
+async function dropDM(){
+  if(!await ask({title:'DM iznini kaldır',ok:'İzni kaldır',body:()=>[h('p','İş arkadaşların sohbetlerinizi taşırken senin mesajların artık senin hesabından gönderilemez. Taşınmış mesajlar ClickUp’ta kalır.')]}))return;
+  await api('revokeDM',{approved:true});
+  await refresh(true);toast('DM izni kaldırıldı');
+}
+async function dropPermit(g,text){
+  if(!await ask({title:g.label+' iznini kaldır',ok:'İzni kaldır',body:()=>[h('p',text)]}))return;
+  await api('revoke',{id:g.id});
+  await refresh();toast('İzin kaldırıldı');
+}
+const verify=(id,label)=>link('Doğrula',async()=>{await api('verifyGrant',id?{id}:{});toast(label+' izni çalışıyor')},{key:'verify-'+(id||'dm')});
+async function catalog(){
+  S.channels??=(await patient('channels')).sources;
+  draw();
+  return S.channels;
+}
+async function renew(sourceID,label){
+  const hit=(await catalog()).find(x=>x.entry.id===sourceID);
+  if(!hit)throw Error(label+' kanalına erişimin yok. Bir üyesinin izin vermesi gerekiyor.');
+  await allowChannels([hit]);
+}
+// Progress of a channel this person allowed: only its state and how far it is.
+const stateOf=m=>{
+  const p=phase({goal:m.code==='ready'?'scan':'send',next:0,...m});
+  return p.key==='wait'?'Diğer yazarların izni bekleniyor':p.key==='stop'?'Yöneticinin kararı bekleniyor':p.key==='ready'?'Yönetici başlatacak':p.key==='move'?'Taşınıyor, %'+Math.floor(share(m)*100):p.text;
+};
+const until=t=>'Bitiş '+when(t)+', '+span(t-now())+' kaldı';
+function permitsView(){
+  const b=S.board,me=S.me,active=b.grants.filter(g=>g.active),ended=b.grants.filter(g=>!g.active&&!active.some(a=>a.source===g.source));
+  const row=(key,name,note,...acts)=>h('li',{key},h('div',h('strong',name),h('span',note)),h('div.acts',acts));
+  const allowed=new Set(active.filter(g=>!g.old).map(g=>g.source)),open=(S.channels||[]).filter(x=>!allowed.has(x.entry.id));
+  const seen=open.filter(x=>matches(x.entry.label,S.find.catalog)&&(S.find.kind==='private'?x.entry.private:S.find.kind==='public'?!x.entry.private:true)),chosen=open.filter(x=>S.pick.has(x.entry.id));
+  return [h('div.top',h('h1','İzinlerin'),h('p.lead','Her izin 7 gün sürer. Çıkış yapmak izni kapatmaz, buradan istediğin an kaldırabilirsin.')),
+    needsBlock(),
+    h('section',h('h2','Geçerli izinler'),h('ul.rows',
+      row('dm','DM izni',me.dmUnknown?'Şu anda kontrol edilemiyor. Sayfayı yenile.':me.dmPermission?until(me.dmExpires):'Kapalı. Sohbet arkadaşların senin yazdıklarını taşıyamaz.',
+        me.dmPermission?[verify('','DM'),link('Kaldır',dropDM,{key:'drop-dm'})]:btn('DM izni ver',allowDM,{disabled:!me.vault})),
+      b.dm&&row('job','Sohbet aktarımı',until(b.dm.expiry),verify(b.dm.id,'Sohbet aktarımı'),
+        link('Kaldır',()=>dropPermit({id:b.dm.id,label:'Sohbet aktarımı'},'Süren sohbet aktarımların durur. Taşınmış mesajlar ClickUp’ta kalır.'),{key:'drop-job'})),
+      active.map(g=>row(g.id,g.label,(g.old?'Eski koşullarla verildi. Yeni mesajları kapsaması için yenile. ':'')+(g.move?stateOf(g.move)+'. ':'')+until(g.expiry),
+        g.old?btn('Yenile',()=>renew(g.source,g.label),{key:'renew-'+g.id}):verify(g.id,g.label),
+        link('Kaldır',()=>dropPermit(g,'Kanal artık senin erişiminle okunamaz ve yeni mesajların taşınamaz. Taşınmış mesajlar ClickUp’ta kalır.'),{key:'drop-'+g.id}))),
+      ended.map(g=>row(g.id,g.label,g.flag||'İzin kapandı',btn('Yeniden izin ver',()=>renew(g.source,g.label),{key:'again-'+g.id}))))),
+    h('section',{id:'katalog'},h('h2','Kanal izni ver'),
+      h('p.hint','Bir kanalın taşınabilmesi için en az bir üyesinin izin vermesi yeterli. Aktarımı yöneticiler başlatır.'),
+      !S.channels?h('p.quiet','Kanallar yükleniyor…'):[
+        h('div.tools',search('catalog','Kanal ara'),segments('Kanal türü',S.find.kind||'',[['','Tümü',open.length],['public','Herkese açık'],['private','Özel']],v=>{S.find.kind=v}),
+          link(seen.length&&seen.every(x=>S.pick.has(x.entry.id))?'Seçimi kaldır':'Görünenleri seç',()=>{const all=seen.every(x=>S.pick.has(x.entry.id));for(const x of seen)S.pick[all?'delete':'add'](x.entry.id)},{key:'all-channels',disabled:!seen.length})),
+        h('ul.rows.picks',seen.slice(0,400).map(x=>h('li',{key:x.entry.id},tick(x.entry.label,S.pick.has(x.entry.id),v=>{S.pick[v?'add':'delete'](x.entry.id);draw()},
+          {note:[x.entry.private?'Özel kanal':'',x.entry.archived?'arşivde':'',x.entry.shared?'başka bir şirketle paylaşılıyor':''].filter(Boolean).join(', ')})))),
+        !seen.length&&h('p.quiet',S.channels.length?open.length?'Bu aramaya uyan kanal yok.':'Erişebildiğin bütün kanallara izin verdin.':'Erişebildiğin bir kanal bulunamadı.')],
+      chosen.length>0&&h('div.sticky',h('span',num(chosen.length)+' kanal seçildi'),btn(num(chosen.length)+' kanala izin ver',()=>allowChannels(chosen),{kind:'main',key:'allow-chosen'}))),
+    h('section',h('h2','Özel kanallarının adları'),
+      h('p.hint',b.index?num(b.index.count)+' özel kanalının adı '+when(b.index.until)+' tarihine kadar geçiş sorumlusuna görünüyor.':'Paylaşırsan geçiş sorumlusu, henüz kimsenin izin vermediği özel kanalları görür ve hiçbiri unutulmaz. Yalnızca ad, arşiv durumu ve iş e-postan paylaşılır.'),
+      b.index?btn('Paylaşımı kaldır',async()=>{await api('dropIndex',{approved:true});await refresh();toast('Paylaşım kaldırıldı')})
+        :btn('Kanal adlarını paylaş',async()=>{const {count}=await patient('shareIndex',{approved:true});await refresh();toast(num(count)+' kanal adı paylaşıldı')})),
+    h('section',h('h2','Oturum'),h('p.hint',me.email+' olarak bağlısın. Oturum '+when(me.sessionExpires)+' tarihinde kapanır.'),btn('Çıkış yap',leave,{key:'leave-2'}))];
+}
+function needsBlock(){
+  const needs=S.board.needs;
+  if(!needs.length)return null;
+  return h('section.asked',{key:'needs'},h('h2','Senden izin bekleyen kanallar'),
+    h('ul.rows',needs.map(n=>h('li',{key:n.entry.id},h('div',h('strong',n.entry.label),h('span',num(n.n)+' mesajın bu izni bekliyor')),
+      h('div.acts',btn('İzin ver',()=>allowChannels([n]),{key:'need-'+n.entry.id}))))),
+    needs.length>1&&btn(num(needs.length)+' kanalın hepsine izin ver',()=>allowChannels(needs),{kind:'main',key:'need-all'}));
+}
+
+// ── Conversations ──────────────────────────────────────────────────────────
+async function loadDMs(){
+  const mine=S.dms={rows:[],loading:true,left:0,access:null,warning:'',error:''},queue=[null];
+  draw();
+  try{
+    while(queue.length){
+      const batch=queue.shift(),j=await patient('listDMs',batch?{batch}:{},()=>S.dms!==mine);
+      if(S.dms!==mine)return;
+      mine.rows.push(...j.sources);mine.access??=j.access;mine.warning=j.warning||mine.warning;
+      queue.unshift(...j.batches);mine.left=queue.length;draw();
+      if(j.wait)await pause(j.wait*1000);
+    }
+  }catch(e){mine.error=e.message}
+  finally{mine.loading=false;draw()}
+}
+const standing=x=>({self:'Kendi notların, yalnızca sana görünür',ready:x.entry.group?'Herkes izin verdi':'Karşı taraf izin verdi',
+  wait:'İzni bekleniyor: '+list(x.who||[]),vault:'Karşı taraf artık şirkette değil. Yalnızca senin göreceğin bir arşiv kanalına taşınır.',
+  noclick:list(x.who||[])+' için ClickUp hesabı açılmalı'})[x.status];
+async function moveDMs(sources){
+  const n=sources.length,waiting=sources.filter(x=>x.status==='wait').length;
+  const form=await ask({title:n===1?sources[0].entry.label+' sohbetini taşı':num(n)+' sohbeti taşı',ok:'Aktarımı başlat',form:{archive:false},body:f=>[
+    h('ul.terms',
+      h('li','Sohbetler arka planda taşınır, sayfayı kapatabilirsin.'),
+      h('li','Slack ve ClickUp erişimin en çok 7 gün şifreli saklanır. İzinler sekmesinden istediğin an durdurabilirsin.'),
+      h('li','Karşı tarafın mesajları, DM izni verdiyse kendi hesabından gider.'),
+      h('li','ClickUp bildirim gönderebilir. Aktarım sürerken sohbet bildirimlerini sessize al.')),
+    waiting>0&&tick('İzin vermeyenlerin mesajlarını benim hesabımdan gönder',f.archive,v=>{f.archive=v;draw()},
+      {note:num(waiting)+' sohbette karşı tarafın izni yok. İşaretlersen mesajları, başında adı ve tarihiyle senin hesabından gider. İşaretlemezsen sohbet izin gelene kadar bekler.'})]});
+  if(!form)return;
+  for(let i=0;i<n;i+=40)await patient('moveDMs',{approved:true,consentVersion,archive:form.archive,sources:sources.slice(i,i+40).map(({entry,proof})=>({entry,proof}))});
+  S.pick.clear();
+  await refresh();toast(n===1?'Aktarım başladı':num(n)+' sohbetin aktarımı başladı');
+}
+const op=(m,name,done,extra={})=>async()=>{await api('move',{id:m.id,op:name,confirmed:true,...extra});await refresh();toast(done)};
+function dmActs(m,source){
+  const k=m.phase.key,again=m.code==='reader';
+  return [
+    again&&source&&btn('Yeniden izin ver',()=>moveDMs([source]),{key:'again-'+m.id}),
+    k==='wait'&&m.code==='perm'&&!m.opts.archive&&link('Beklemeden taşı',async()=>{
+      if(!await ask({title:'İzin beklemeden taşı',ok:'Beklemeden taşı',body:()=>[h('p','Karşı tarafın mesajları, başında adı ve tarihiyle senin hesabından gönderilir. Sohbeti yine yalnızca katılımcıları görür.')]}))return;
+      await op(m,'options','Mesajlar senin hesabından gönderilecek',{archive:true})()},{key:'solo-'+m.id}),
+    ['look','stop'].includes(k)&&(m.stats.fix>0||m.code==='breaker')&&btn('İncele',()=>showIssues(m),{key:'issues-'+m.id}),
+    ['move','scan','wait'].includes(k)&&!again&&link('Duraklat',op(m,'pause','Duraklatıldı'),{key:'pause-'+m.id}),
+    ['paused','stop','ready'].includes(k)&&btn(k==='ready'?'Başlat':'Devam ettir',op(m,'start','Aktarım sürüyor'),{key:'go-'+m.id}),
+    ['done','look'].includes(k)&&link('Yeni mesajları al',op(m,'sync','Yeni mesajlar aranıyor'),{key:'sync-'+m.id})];
+}
+function dmsView(){
+  const d=S.dms||{rows:[],loading:true},q=S.find.dm,kind=S.find.dmKind||'',by=new Map(d.rows.map(x=>[x.entry.id,x]));
+  const moves=S.board.dms.map(m=>({...m,phase:phase(m)})).sort((a,b)=>Number(['done'].includes(a.phase.key))-Number(['done'].includes(b.phase.key))||a.label.localeCompare(b.label,'tr'));
+  const started=new Set(moves.map(m=>m.source)),blocked=x=>x.status==='noclick'||x.entry.group&&!d.access?.history;
+  const rest=d.rows.filter(x=>!started.has(x.entry.id)),type=x=>x.entry.group?'group':'dm';
+  const seen=rest.filter(x=>matches(x.entry.label,q)&&(!kind||type(x)===kind)),free=seen.filter(x=>!blocked(x)),chosen=rest.filter(x=>S.pick.has(x.entry.id)&&!blocked(x));
+  const ended=moves.filter(m=>m.code==='reader'),revive=ended.map(m=>by.get(m.source)).filter(Boolean);
+  return [h('div.top',h('h1','Sohbetlerin'),h('p.lead','Birebir ve grup sohbetlerin, kendine yazdığın notlarla birlikte taşınır. Sohbetin dışındaki kimse, yöneticiler dahil, göremez.')),
+    ended.length>0&&notice('warn',h('p',h('b',num(ended.length)+' sohbetin aktarımı durdu.'),' 7 günlük aktarım iznin bitti veya kaldırıldı. Yeniden izin verirsen kaldığı yerden sürer.'),
+      btn('Yeniden izin ver',()=>moveDMs(revive),{key:'revive',disabled:!revive.length})),
+    moves.length>0&&h('section',{key:'moves'},h('h2','Taşınanlar'),
+      h('ul.rows.moves',moves.map(m=>h('li',{key:m.id},mark(m.phase.key),h('div',h('strong',m.kind==='self'?'Kendime mesajlar':m.label),h('span',stateText(m))),
+        progress(m),h('div.acts',dmActs(m,by.get(m.source))))))),
+    h('section',{key:'rest'},h('h2',moves.length?'Taşınmayı bekleyenler':'Hangilerini taşıyalım?'),
+      h('div.tools',search('dm','Kişi ara'),segments('Sohbet türü',kind,[['','Tümü',rest.length],['dm','Birebir'],['group','Grup']],v=>{S.find.dmKind=v}),
+        link(free.length&&free.every(x=>S.pick.has(x.entry.id))?'Seçimi kaldır':'Görünenleri seç',()=>{const all=free.every(x=>S.pick.has(x.entry.id));for(const x of free)S.pick[all?'delete':'add'](x.entry.id)},{key:'all-dms',disabled:!free.length}),
+        link('Listeyi yenile',loadDMs,{disabled:d.loading})),
+      d.access?.note&&rest.some(x=>x.entry.group)&&notice('warn',d.access.note),d.warning&&notice('warn',d.warning),d.error&&notice('bad',d.error),
+      h('ul.rows.picks',seen.slice(0,400).map(x=>h('li',{key:x.entry.id},
+        tick(x.entry.label,S.pick.has(x.entry.id)&&!blocked(x),v=>{S.pick[v?'add':'delete'](x.entry.id);draw()},{note:standing(x),disabled:blocked(x)}),
+        !blocked(x)&&h('div.acts',link('Mesaj seç',()=>openPicker(x),{key:'pick-'+x.entry.id}))))),
+      d.loading?h('p.quiet',d.rows.length?'Grup sohbetleri yükleniyor, '+num(d.left)+' sayfa kaldı…':'Sohbetler yükleniyor…')
+        :!seen.length&&!d.error&&h('p.quiet',rest.length?'Bu aramaya uyan sohbet yok.':d.rows.length?'Bütün sohbetlerin taşınıyor veya taşındı.':'Taşınacak sohbet bulunamadı.'),
+      chosen.length>0&&h('div.sticky',h('span',num(chosen.length)+' sohbet seçildi'),btn(num(chosen.length)+' sohbeti taşı',()=>moveDMs(chosen),{kind:'main',key:'move-chosen'})))];
+}
+
+// ── Choosing single messages ───────────────────────────────────────────────
+function openPicker(source){
+  const P={source,range:'20',rows:[],chosen:new Set(),working:'',stop:false,to:'',ready:false};
+  S.box={title:source.entry.self?'Kendime mesajlar':source.entry.label,wide:true,body:()=>pickerBody(P),foot:()=>pickerFoot(P),closed(){P.stop=true}};
+  draw();
+}
+async function readMessages(P){
+  Object.assign(P,{rows:[],chosen:new Set(),stop:false,ready:false,working:'Mesajlar okunuyor…'});draw();
+  const seen=new Set(),want=P.range==='all'?Infinity:Number(P.range),stopped=()=>P.stop;
+  const add=rows=>{for(const r of rows)if(!seen.has(r.ts)){seen.add(r.ts);P.rows.push(r)}P.rows.sort((a,b)=>b.ts.localeCompare(a.ts));P.working=num(P.rows.length)+' mesaj okundu…';draw()};
+  try{
+    let before,mains=0;
+    do{
+      const j=await patient('preview',{source:P.source,remaining:want===Infinity?'all':want-mains,...(before?{before}:{})},stopped);
+      P.to=j.vault?'Yalnızca senin göreceğin arşiv kanalı':j.recipients.join(', ');
+      mains+=j.rows.length;add(j.rows);
+      for(const parent of j.threads){
+        let cursor='';
+        do{
+          if(P.stop)return;
+          const t=await patient('preview',{source:P.source,remaining:50,parent,...(cursor?{cursor}:{})},stopped);
+          add(t.rows);cursor=t.cursor;
+        }while(cursor);
+      }
+      before=j.next;
+    }while(before&&mains<want&&!P.stop);
+    P.ready=true;
+  }finally{P.working='';draw()}
+}
+async function sendMessages(P){
+  const todo=P.rows.filter(r=>P.chosen.has(r.ts)).sort((a,b)=>a.ts.localeCompare(b.ts));
+  P.stop=false;
+  let n=0;
+  for(const r of todo){
+    if(P.stop)break;
+    P.working=num(++n)+' / '+num(todo.length)+' gönderiliyor…';draw();
+    try{
+      const j=await patient('send',{source:P.source,share:true,ts:r.ts,parent:r.parent,rev:r.rev},()=>P.stop);
+      Object.assign(r,{result:j.status,done:j.state==='ok',open:j.open,skip:j.state==='ok'?'':r.skip});
+    }catch(e){r.result=e.message;r.failed=true}
+    P.chosen.delete(r.ts);
+  }
+  P.working='';draw();
+}
+function pickerBody(P){
+  const free=P.rows.filter(r=>!r.skip&&!r.done);
+  return [h('div.tools',segments('Mesaj aralığı',P.range,[['20','Son 20'],['100','Son 100'],['all','Tümü']],v=>{P.range=v}),
+      btn(P.ready?'Yeniden oku':'Mesajları göster',()=>readMessages(P),{key:'read',disabled:!!P.working}),
+      free.length>0&&link(free.every(r=>P.chosen.has(r.ts))?'Seçimi kaldır':'Uygun olanları seç',()=>{const all=free.every(r=>P.chosen.has(r.ts));for(const r of free)P.chosen[all?'delete':'add'](r.ts)},{key:'all-messages'})),
+    P.to&&h('p.hint','Gideceği yer: ',h('b',P.to)),
+    !P.rows.length&&h('p.quiet',P.working||(P.ready?'Bu aralıkta mesaj yok.':'Yalnızca seçtiğin mesajlar gönderilir. Başlamak için bir aralık seç.')),
+    h('ul.messages',P.rows.map(r=>h('li',{key:r.ts,'data-off':r.skip||r.done?true:null},
+      h('label',h('input',{type:'checkbox',checked:P.chosen.has(r.ts),disabled:!!r.skip||r.done||!!P.working,onchange:e=>{P.chosen[e.target.checked?'add':'delete'](r.ts);draw()}}),
+        h('span.by',h('b',r.author),' ',r.date,r.parent&&' (yanıt)')),
+      r.text&&h('p',r.text),r.files.map((f,i)=>h('span.file',{key:i+f.name},f.name)),
+      r.lost.length>0&&h('p.lost','Taşınamayacak: '+r.lost.join(', ')),
+      (r.result||r.skip)&&h('p.state',{'data-bad':r.failed||r.open||null},r.result||r.skip),
+      r.open&&h('div.acts',link('ClickUp’ta var',async()=>{await api('settle',{source:P.source,ts:r.ts,how:'seen'});Object.assign(r,{open:false,done:true,result:'ClickUp’ta görüldü'})},{key:'seen-'+r.ts}),
+        link('Yok, yeniden gönderilsin',async()=>{await api('settle',{source:P.source,ts:r.ts,how:'resend'});await readMessages(P)},{key:'resend-'+r.ts})))))];
+}
+function pickerFoot(P){
+  return [h('span.quiet',P.working||(P.chosen.size?num(P.chosen.size)+' mesaj seçildi':'')),
+    P.working?h('button.btn',{type:'button',onclick:()=>{P.stop=true;draw()}},'Durdur')
+      :btn(P.chosen.size?num(P.chosen.size)+' mesajı gönder':'Mesaj seç',()=>sendMessages(P),{kind:'main',key:'send-chosen',disabled:!P.chosen.size})];
+}`,`// ── Channel transfers (administrators) ─────────────────────────────────────
+const whyText={'skip:system':'Slack sistem kaydı','skip:bot':'uygulama mesajı','skip:empty':'boş kayıt','skip:gone':'Slack’te silinmiş dosya','skip:deleted':'Slack’te silinmiş mesaj',
+  'skip:other':'desteklenmeyen kayıt','skip:left-out':'taşınmaması seçilen','fix:file':'dosyası eksik','fix:rejected':'ClickUp’ın reddettiği','fix:denied':'yazma yetkisi olmayan',
+  'fix:net':'bağlantı nedeniyle gitmeyen','fix:unsure':'sonucu belirsiz','ok:refs':'eki kontrol edilebilir','ok:differs':'görünümü kontrol edilebilir'};
+const channels=()=>S.board.channels.map(m=>({...m,phase:phase(m)})).sort((a,b)=>a.label.localeCompare(b.label,'tr'));
+const asItems=moves=>moves.map(m=>({id:m.id,m,phase:m.phase}));
+const waitingAuthors=moves=>{
+  const by=new Map();
+  for(const m of moves)if(m.phase.key!=='out')for(const a of m.authors)if(a.state==='wait')by.set(a.name,[...(by.get(a.name)||[]),m.label]);
+  return by;
+};
+const reminder=(who,items)=>'Merhaba'+(who?' '+who.split(' ')[0]:'')+', Slack’ten ClickUp’a geçiyoruz. Yazışmaların taşınması için senden şunlar bekleniyor:\\n'
+  +items.map((x,i)=>i+1+'. '+x).join('\\n')+'\\n\\nAdres: '+location.origin+'\\nÖnce Slack, sonra ClickUp hesabını bağlaman yeterli. İzinler 7 gün sürer, istediğin an kaldırabilirsin.';
+function askAuthors(moves){
+  const by=waitingAuthors(moves);
+  return copy([...by].map(([who,labels])=>who+': '+labels.join(', ')).join('\\n')+'\\n\\n'+reminder('',['“Genel bakış” sekmesinde senden istenen kanal izinlerini ver.']),num(by.size)+' kişilik hatırlatma kopyalandı');
+}
+async function startMoves(moves){
+  const n=moves.length,waiting=waitingAuthors(moves).size;
+  if(!await ask({title:n===1?moves[0].label+' aktarımını başlat':num(n)+' kanalın aktarımını başlat',ok:'Aktarımı başlat',body:()=>[
+    n>1&&h('p.names',list(moves.map(m=>m.label),14)),
+    h('ul.terms',
+      h('li',num(sum(moves,'left'))+' mesaj, yazanların ClickUp hesaplarından yeni mesaj olarak gönderilir. Slack’ten hiçbir şey silinmez.'),
+      h('li','Aktarım arka planda sürer. Kota dolarsa bekleyip kendiliğinden devam eder.'),
+      waiting>0&&h('li',num(waiting)+' kişi henüz izin vermedi. Onların olduğu kanallar izin gelene kadar bekler.'),
+      h('li','Kanal üyelerine ClickUp bildirimi gidebilir. Başlamadan haber vermek iyi olur.'))]}))return;
+  await each(moves,m=>api('move',{id:m.id,op:'start',confirmed:true}),m=>m.label,'kanalın aktarımı başladı','Aktarım başladı');
+  await refresh();
+}
+async function syncMoves(moves){
+  await each(moves,m=>api('move',{id:m.id,op:'sync'}),m=>m.label,'kanalda yeni mesajlar aranıyor','Yeni mesajlar aranıyor');
+  await refresh();
+}
+async function setOption(m,name,on){
+  const texts={archive:['İzin vermeyenleri beklemeden taşı','İzni olmayan yazarların mesajları, başında adı ve tarihiyle bu kanala izin veren bir üyenin hesabından gönderilir.'],
+    guests:['Harici üyelere rağmen taşı','Hedef ClickUp kanalında şirket dışından hesaplar var. Taşınan bütün mesajları ve dosyaları görebilirler.']};
+  if(on&&texts[name]&&!await ask({title:texts[name][0],ok:'Onayla',body:()=>[h('p',texts[name][1]),name==='guests'&&notice('warn',m.flag)]}))return;
+  await api('move',{id:m.id,op:'options',confirmed:true,[name]:on});
+  await refresh();
+}
+async function pickTarget(m){
+  const {targets,private:priv}=await patient('targets',{id:m.id}),same=targets.find(t=>fold(t.label)===fold(m.label.slice(1)));
+  const form=await ask({title:m.label+' nereye taşınsın?',ok:'Hedefi seç',form:{id:same?.id||'',q:''},ready:f=>!!f.id,body:f=>[
+    h('p.hint',priv?'Yalnızca özel ClickUp kanalları listelenir. Üyelerinin tamamı Slack kanalında da olmalı.':'Yalnızca herkese açık ClickUp kanalları listelenir.'),
+    h('input.search',{type:'search',value:f.q,placeholder:'ClickUp kanalı ara','aria-label':'ClickUp kanalı ara',oninput:e=>{f.q=e.target.value;draw()}}),
+    h('ul.rows.picks',targets.filter(t=>matches(t.label,f.q)).slice(0,200).map(t=>h('li',{key:t.id},h('label.tick',h('input',{type:'radio',name:'target',checked:f.id===t.id,onchange:()=>{f.id=t.id;draw()}}),h('span','#'+t.label))))),
+    !targets.length&&h('p.quiet','Uygun bir ClickUp kanalı yok. ClickUp’ta aynı gizlilikte bir kanal açıp yeniden dene.')]});
+  if(!form)return;
+  await api('move',{id:m.id,op:'target',confirmed:true,target:form.id,name:targets.find(t=>t.id===form.id).label});
+  await refresh();toast('Hedef seçildi');
+}
+// Undelivered messages and accounts from outside the company are the migration owner's to decide.
+const forOwner=m=>m.kind==='channel'&&!S.me.owner&&(m.phase.key==='look'||m.code==='guests');
+// The one thing to do next for a channel, in its row and in the attention list alike.
+function nextStep(m){
+  const k=m.phase.key,key=name=>({key:name+'-'+m.id}),go=(text='Devam ettir')=>btn(text,op(m,'start','Aktarım sürüyor'),key('go'));
+  if(forOwner(m))return null;
+  if(k==='ready')return btn('Başlat',()=>startMoves([m]),key('go'));
+  if(k==='paused')return go();
+  if(k==='done')return null;
+  if(k==='look')return btn('İncele',()=>showIssues(m),key('issues'));
+  if(k==='out')return link('Kapsama al',op(m,'in','Kapsama alındı'),key('in'));
+  if(k==='move'||k==='scan')return m.run?link('Duraklat',op(m,'pause','Duraklatıldı'),key('pause')):null;
+  if(m.code==='perm')return btn('Hatırlatmayı kopyala',()=>askAuthors([m]),key('ask'));
+  if(m.code==='target')return btn('Hedefi seç',()=>pickTarget(m),key('target'));
+  if(m.code==='guests')return btn('Onayla',()=>setOption(m,'guests',true),key('guests'));
+  if(m.code==='breaker'&&S.me.owner)return btn('Nedenleri gör',()=>showIssues(m),key('issues'));
+  if(m.code==='reader'||m.code==='archive')return btn('Kanala izin ver',()=>renew(m.source,m.label),key('renew'));
+  return go('Yeniden dene');
+}
+const groups={'':()=>true,act:m=>['stop','look'].includes(m.phase.key),wait:m=>m.phase.key==='wait',ready:m=>m.phase.key==='ready',move:m=>['move','scan','paused'].includes(m.phase.key),done:m=>['done','look'].includes(m.phase.key),out:m=>m.phase.key==='out'};
+const groupOf={scan:'move',ready:'ready',wait:'wait',stop:'act',paused:'move',move:'move',look:'act',done:'done',out:'out'};
+function progress(m){
+  const s=m.stats,read=['scan'].includes(m.phase.key);
+  return h('div.progress',bar(m),h('span.count',read&&!s.ok?(s.total?num(s.total)+' kayıt okundu':'Okunuyor'):s.total?num(s.total-s.left)+' / '+num(s.total):'Kayıt yok'));
+}
+function channelRow(m){
+  const open=S.open.has(m.id),toggle=()=>{S.open[open?'delete':'add'](m.id);draw()};
+  return h('li.channel',{key:m.id,id:'c-'+m.id,'data-open':open||null},
+    h('div.line',mark(m.phase.key),
+      h('button.title',{type:'button','aria-expanded':String(open),onclick:toggle},h('strong',m.label,m.priv&&icon(icons.lock)),h('span',stateText(m))),
+      progress(m),h('div.acts',nextStep(m)),
+      h('button.x',{type:'button','aria-label':m.label+' ayrıntıları','aria-expanded':String(open),onclick:toggle},icon(icons.more,open?'up':''))),
+    open&&channelMore(m));
+}
+function channelMore(m){
+  const s=m.stats,k=m.phase.key,started=s.ok>0,states={ok:'İzin verdi',wait:'İzni bekleniyor',archive:'Giriş yapamıyor, arşivden gider',bot:'Uygulama'};
+  const why=Object.entries(s.why||{}).map(([id,n])=>num(n)+' '+(whyText[id]||id)).join(', ');
+  return h('div.more',
+    facts(['Taşınan',num(s.ok)+' mesaj'],['Sırada',num(s.left)+' mesaj'],['Atlanan',num(s.skip)+' kayıt'],['Kontrol bekleyen',num(s.fix)+' mesaj'],
+      ['ClickUp hedefi',m.target?'#'+m.target.replace(/^#/,''):'Aynı adlı kanal, yoksa açılır'],m.started&&['Başladı',when(m.started)],m.finished&&k==='done'&&['Bitti',when(m.finished)]),
+    why&&h('p.hint','Ayrıntı: '+why+'.'),
+    forOwner(m)&&h('p.hint','Buna geçiş sorumlusu karar verir.'),
+    m.authors.length>0&&h('div.authors',h('h3','Mesajı sırada olanlar'),h('ul',m.authors.slice(0,60).map(a=>h('li',{key:a.name+a.state,'data-s':a.state},h('div',h('b',a.name),h('span',states[a.state])),h('span',num(a.n)+' mesaj')))),
+      m.authors.length>60&&h('p.quiet',num(m.authors.length-60)+' kişi daha var.')),
+    k!=='out'&&h('div.options',
+      tick('İzin vermeyenleri bekleme',!!m.opts.archive,v=>run('opt-'+m.id,()=>setOption(m,'archive',v)),{note:'Mesajları, başında adı ve tarihiyle izin veren bir üyenin hesabından gider.'}),
+      tick('Uygulama mesajlarını da taşı',!!m.opts.bots,v=>run('opt-'+m.id,()=>setOption(m,'bots',v)),{note:'Kapalıyken yalnızca yanıt almış uygulama mesajları taşınır.'}),
+      (m.code==='guests'||m.opts.guests)&&tick('Hedefteki harici üyeleri onayla',!!m.opts.guests,v=>run('opt-'+m.id,()=>setOption(m,'guests',v)),{disabled:!S.me.owner&&!m.opts.guests})),
+    h('div.acts',
+      (s.fix>0||s.look>0)&&S.me.owner&&link('Kontrol listesini aç',()=>showIssues(m),{key:'open-issues-'+m.id}),
+      (!started||m.code==='target')&&k!=='out'&&link('Hedefi seç',()=>pickTarget(m),{key:'open-target-'+m.id}),
+      ['done','look'].includes(k)&&link('Yeni mesajları al',()=>syncMoves([m]),{key:'open-new-'+m.id}),
+      ['ready','paused','wait','stop'].includes(k)&&link('Geçmişi yeniden tara',()=>syncMoves([m]),{key:'open-sync-'+m.id}),
+      m.run&&['wait','stop'].includes(k)&&link('Duraklat',op(m,'pause','Duraklatıldı'),{key:'open-pause-'+m.id}),
+      !started&&k!=='out'&&link('Kapsam dışına al',op(m,'out','Kapsam dışına alındı'),{key:'open-out-'+m.id})));
+}
+function channelsView(){
+  const all=channels(),state=S.find.state||'',seen=all.filter(m=>groups[state](m)&&matches(m.label,S.find.channel)),n=k=>all.filter(groups[k]).length;
+  const ready=seen.filter(groups.ready),done=seen.filter(m=>m.phase.key==='done'),waiting=seen.filter(m=>m.code==='perm'),going=seen.filter(m=>m.run&&['move','scan'].includes(m.phase.key)),held=seen.filter(m=>m.phase.key==='paused');
+  const forAll=(moves,op,extra,text)=>async()=>{await each(moves,m=>api('move',{id:m.id,op,...extra}),m=>m.label,text);await refresh()};
+  const labels=[['','Tümü'],['act','Karar bekleyen'],['wait','İzin bekleyen'],['ready','Hazır'],['move','Süren'],['done','Biten'],['out','Kapsam dışı']];
+  return [h('div.top',h('h1','Kanallar'),h('p.lead','Bir üye izin verdiğinde kanal burada belirir ve geçmişi taranır. Tarama bitince aktarımı sen başlatırsın.')),
+    h('section',
+      h('div.tools',search('channel','Kanal ara'),segments('Durum',state,labels.filter(([k])=>!k||n(k)||k===state).map(([k,t])=>[k,t,n(k)]),v=>{S.find.state=v})),
+      (ready.length>1||waiting.length>1||state==='done'&&done.length>1||state==='move'&&going.length+held.length>1)&&h('div.bulk',
+        state==='move'&&going.length>1&&btn('Süren '+num(going.length)+' aktarımı duraklat',forAll(going,'pause',{},'aktarım duraklatıldı'),{key:'pause-all'}),
+        state==='move'&&held.length>1&&btn('Duraklatılan '+num(held.length)+' aktarımı sürdür',forAll(held,'start',{confirmed:true},'aktarım sürüyor'),{key:'resume-all'}),
+        ready.length>1&&btn(num(ready.length)+' hazır kanalı başlat',()=>startMoves(ready),{kind:'main',key:'start-all'}),
+        waiting.length>1&&btn('İzin bekleyenlere hatırlatma kopyala',()=>askAuthors(waiting),{key:'ask-all'}),
+        state==='done'&&done.length>1&&btn('Bitenlerde yeni mesajları al',()=>syncMoves(done),{key:'sync-all'})),
+      h('ul.channels',seen.map(channelRow)),
+      !seen.length&&h('p.quiet',all.length?'Bu aramaya uyan kanal yok.':'Henüz izin verilmiş kanal yok. İlk izni İzinler sekmesinden sen de verebilirsin.')),
+    S.me.owner?uncovered():!S.board.ownerSet&&notice('warn','Kişi listesi, kayıtlar ve kapsam görünümü kapalı. Worker’da MIGRATION_OWNER değişkenine tek bir yönetici e-postası yaz.')];
+}
+// Channels nobody has allowed yet: the ones that would be left behind.
+async function loadCoverage(){S.coverage=(await patient('coverage')).channels;draw()}
+function uncovered(){
+  const c=S.coverage,q=S.find.cover,seen=(c||[]).filter(x=>matches(x.label,q)&&(S.find.archived||!x.archived)),mine=seen.filter(x=>x.source),old=(c||[]).filter(x=>x.archived).length;
+  return h('section',{key:'coverage',id:'kapsam'},h('h2','Henüz izin verilmemiş kanallar'),
+    h('p.hint','Bunlar için kimse izin vermedi, bu hâliyle Slack’te kalırlar. Özel kanallar yalnızca sen üyeysen veya bir üye kanal adlarını paylaştıysa görünür.'),
+    !c?h('p.quiet','Kanallar karşılaştırılıyor…'):[
+      h('div.tools',search('cover','Kanal ara'),old>0&&tick('Arşivdekileri göster ('+num(old)+')',!!S.find.archived,v=>{S.find.archived=v;draw()}),link('Yenile',loadCoverage,{key:'reload-coverage'})),
+      mine.length>1&&h('div.bulk',btn(num(mine.length)+' kanala kendi hesabımla izin ver',async()=>{await allowChannels(mine.map(x=>x.source));await loadCoverage()},{key:'cover-all'})),
+      h('ul.rows',seen.slice(0,300).map(x=>h('li',{key:x.label+(x.source?.entry.id||x.contacts[0]||'')},
+        h('div',h('strong',x.label,x.private&&icon(icons.lock)),h('span',[x.archived&&'Arşivde',x.shared&&'Başka bir şirketle paylaşılıyor',x.contacts.length>0&&'Üyesi: '+list(x.contacts)].filter(Boolean).join('. '))),
+        h('div.acts',x.source?link('İzin ver',async()=>{await allowChannels([x.source]);await loadCoverage()},{key:'cover-'+x.source.entry.id})
+          :btn('İstek metnini kopyala',()=>copy(reminder('',['İzinler sekmesinde '+x.label+' kanalına izin ver.']),'İstek metni kopyalandı'),{key:'askfor-'+x.label}))))),
+      !seen.length&&h('p.quiet',(c.length?'Bu aramaya uyan kanal yok.':'Bildiğimiz bütün kanallar kapsamda.'))]);
+}
+
+// ── Messages that need a look ──────────────────────────────────────────────
+const issueText={file:'Dosya taşınamadı',rejected:'ClickUp mesajı kabul etmedi',denied:'Yazanın bu hedefe yazma yetkisi yok',net:'Bağlantı sorunu nedeniyle gönderilemedi',unsure:'Gönderildi mi belli değil, ClickUp’ta ara',
+  refs:'Taşındı, ekin görünümüne göz at',differs:'Taşındı, metin farklı görünebilir',gone:'Dosyası Slack’te silinmiş',empty:'Boş kayıt',deleted:'Slack’te silinmiş',other:'Desteklenmeyen Slack kaydı','left-out':'Taşınmaması seçildi'};
+async function showIssues(m){
+  const B={rows:null},load=async()=>{B.rows=(await patient('issues',{id:m.id})).rows;draw()};
+  const settle=async(r,how)=>{await api('resolve',{id:m.id,ts:r.ts,how});B.rows=B.rows.filter(x=>x!==r);await refresh()};
+  S.box={title:m.kind==='channel'?m.label+' kontrol listesi':'Kontrol listesi',wide:true,body:()=>{
+    if(!B.rows)return [h('p.quiet','Liste hazırlanıyor…')];
+    const act=B.rows.filter(r=>r.state==='fix'),look=B.rows.filter(r=>r.state==='ok'),skip=B.rows.filter(r=>r.state==='skip');
+    const block=(title,rows,acts)=>rows.length>0&&h('div.issues',{key:title},h('h3',title+' ('+num(rows.length)+')'),h('ul.rows',rows.map(r=>h('li',{key:r.ts},
+      h('div',h('strong',issueText[r.code]||r.code),h('span',r.name+', '+when(Number(r.ts))+(r.detail?'. '+r.detail.replaceAll(' · ',', '):''))),
+      h('div.acts',r.link&&h('a',{href:r.link,target:'_blank',rel:'noopener noreferrer'},'Slack’te aç',icon(icons.out)),acts?.(r))))));
+    const key=(name,r)=>({key:name+r.ts});
+    return [!B.rows.length&&h('p.quiet','Kontrol bekleyen mesaj yok.'),
+      block('Karar bekleyenler',act,r=>[
+        r.code==='unsure'?btn('Yok, yeniden gönder',()=>settle(r,'resend'),key('resend',r)):btn('Yeniden dene',()=>settle(r,'retry'),key('retry',r)),
+        link(r.code==='unsure'?'ClickUp’ta var':'Böyle kalsın',()=>settle(r,'seen'),key('seen',r)),
+        r.code!=='unsure'&&r.code!=='file'&&link('Taşıma',()=>settle(r,'leave'),key('leave',r))]),
+      block('Göz atılabilir',look,r=>[link('Baktım, sorun yok',()=>settle(r,'seen'),key('seen',r))]),block('Taşınmayanlar',skip)];
+  },foot:()=>[h('span'),B.rows?.some(r=>r.state==='fix'&&r.code!=='unsure')&&btn('Hepsini yeniden dene',async()=>{await op(m,'retry','Yeniden deneniyor')();closeBox()},{key:'retry-all'}),
+    m.code==='breaker'&&btn('Aktarıma devam et',async()=>{await op(m,'start','Aktarım sürüyor')();closeBox()},{kind:'main',key:'go-on'})]};
+  draw();
+  await load();
+}
+
+// ── People and records (migration owner) ───────────────────────────────────
+async function loadPeople(){S.people=(await patient('people')).people;S.peopleAt=now();draw()}
+const missing=p=>[!p.click&&'ClickUp hesabını aç.',!p.login&&'Slack ve ClickUp hesaplarını bağla.',p.needs.length>0&&'Şu kanallara izin ver: '+p.needs.join(', ')+'.',!p.dm&&'İstersen “İzinler” sekmesinden DM izni ver, sohbet arkadaşların beklemesin.',!p.dms&&'“Sohbetler” sekmesinden özel sohbetlerini taşı.'].filter(Boolean);
+function peopleView(){
+  const all=S.people,q=S.find.person,only=S.find.people??'open',late=p=>missing(p).length>0;
+  const seen=(all||[]).filter(p=>matches(p.label+' '+p.email,q)&&(only==='all'||late(p))),n=f=>(all||[]).filter(f).length;
+  const state=(on,yes,no)=>h('span.yes',{'data-on':on?true:null},!!on&&icon(icons.check),on?yes:no);
+  return [h('div.top',h('h1','Kişiler'),h('p.lead',all?'Bağlanan '+num(n(p=>p.login))+', DM izni veren '+num(n(p=>p.dm))+', sohbetlerini taşıyan '+num(n(p=>p.dms))+'. Toplam '+num(all.length)+' kişi.':'Slack ve ClickUp üyeleri eşleştiriliyor…')),
+    all&&h('section',
+      h('div.tools',search('person','Kişi ara'),segments('Kişiler',only,[['open','Eksiği olanlar',n(late)],['all','Tümü',all.length]],v=>{S.find.people=v}),
+        btn('Genel hatırlatma metnini kopyala',()=>copy(reminder('',['Slack ve ClickUp hesaplarını bağla.','“Genel bakış” sekmesinde senden istenen izinleri ver.','“Sohbetler” sekmesinden özel sohbetlerini taşı.']),'Hatırlatma metni kopyalandı')),link('Yenile',loadPeople,{key:'reload-people'})),
+      h('div.scroll',h('table.people',h('thead',h('tr',['Kişi','Hesaplar','DM izni','Kanal izinleri','Sohbetleri','Hatırlatma'].map((t,i)=>h('th',{key:i,scope:'col'},t)))),
+        h('tbody',seen.map(p=>h('tr',{key:p.email},
+          h('th',{scope:'row'},h('strong',p.label),h('span',p.email)),
+          h('td',{'data-label':'Hesaplar'},p.click?state(p.login,'Bağlı','Bağlanmadı'):h('span.yes','ClickUp hesabı yok')),
+          h('td',{'data-label':'DM izni'},state(p.dm,'Bitiş '+when(p.dm),'Yok')),
+          h('td',{'data-label':'Kanal izinleri'},p.needs.length?h('span.yes',num(p.needs.length)+' kanal bekliyor'):state(true,'Eksik yok','')),
+          h('td',{'data-label':'Sohbetleri'},p.dms?[num(p.dms.done)+' / '+num(p.dms.n)+' bitti',p.dms.fix>0&&', '+num(p.dms.fix)+' mesaj kontrol bekliyor']:'Başlamadı'),
+          h('td.last',missing(p).length>0&&link('Hatırlat',()=>copy(reminder(p.label,missing(p)),p.label+' için metin kopyalandı'),{key:'remind-'+p.email}))))))),
+      !seen.length&&h('p.quiet',q?'Bu aramaya uyan kişi yok.':'Herkes üzerine düşeni tamamladı.'))];
+}
+// The server separates subject and details with a dot. Shown as a sentence with the subject in front.
+function sentence(text){
+  const [head,...rest]=text.replaceAll(' • ',', ').split(' · ');
+  return h('span',rest.length?[h('b',head),' ',rest.join(', ')]:head);
+}
+const levelText={audit:'İzin ve kararlar',info:'İlerleme',warn:'Uyarılar',error:'Hatalar'};
+async function loadEvents(more){
+  const L=more?S.events:S.events={rows:[],next:undefined},level=S.find.level||'';
+  draw();
+  const j=await patient('events',{...(more?{before:L.next}:{}),...(level?{level}:{})});
+  L.rows.push(...j.events);L.next=j.next;draw();
+}
+async function saveEvents(){
+  const rows=[],level=S.find.level||'';
+  let before;
+  do{
+    const j=await patient('events',{...(before?{before}:{}),...(level?{level}:{})});
+    rows.push(...j.events);before=j.next;
+  }while(before&&rows.length<20000);
+  // A leading apostrophe keeps spreadsheets from reading a cell as a formula.
+  const cell=v=>'"'+String(v).replace(/^[=+\\-@\\t]/,'\\'$&').replaceAll('"','""')+'"';
+  const csv='\\ufeff'+[['Tarih','Tür','Kişi','Kayıt'],...rows.map(r=>[fullTime(r.at),levelText[r.level],r.who,r.text])].map(r=>r.map(cell).join(';')).join('\\r\\n');
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv'}));a.download='gecis-kayitlari.csv';a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href),60000);
+  toast(num(rows.length)+' kayıt indirildi');
+}
+function recordsView(){
+  const L=S.events,q=S.find.event,seen=(L?.rows||[]).filter(e=>matches(e.text+' '+e.who,q));
+  return [h('div.top',h('h1','Kayıtlar'),h('p.lead','Kim neye izin verdi, ne başladı, ne takıldı. Mesaj metni ve özel sohbet adları burada yer almaz.')),
+    h('section',h('div.tools',search('event','Kayıtlarda ara'),segments('Kayıt türü',S.find.level||'',[['','Tümü'],...Object.entries(levelText)],v=>{S.find.level=v;run('events-'+v,()=>loadEvents())}),
+        btn('CSV indir',saveEvents),link('Yenile',()=>loadEvents(),{key:'reload-events'})),
+      h('ol.events',seen.map(e=>h('li',{key:e.id,'data-level':e.level},h('time',when(e.at)),sentence(e.text),h('span.who',e.who)))),
+      L?.next===undefined?h('p.quiet','Kayıtlar yükleniyor…'):!seen.length&&h('p.quiet','Kayıt yok.'),
+      L?.next&&btn('Daha eski kayıtlar',()=>loadEvents(true),{key:'older'}))];
+}`,`// ── Overview ───────────────────────────────────────────────────────────────
+// How fast this page saw messages arrive lately, so pauses and parallel work are included.
+const trail=[];
+function pace(moves){
+  const t=now(),ok=sum(moves,'ok');
+  if(!trail.length||t-trail.at(-1).t>=10)trail.push({t,ok});
+  while(trail.length>1&&t-trail[0].t>600)trail.shift();
+  const seconds=t-trail[0].t,gain=ok-trail[0].ok;
+  return seconds>=90&&gain>0?gain/seconds*60:sum(moves.filter(m=>m.phase.key==='move'),'rate');
+}
+const reveal=id=>setTimeout(()=>el(id)?.scrollIntoView({block:'start'}),80);
+const showChannels=state=>{S.find.state=groupOf[state]??state;S.find.channel='';location.hash='kanallar'};
+function overview(){return S.me.admin?adminOverview():staffOverview()}
+function adminOverview(){
+  const all=channels(),inside=all.filter(m=>m.phase.key!=='out'),on=k=>inside.filter(m=>m.phase.key===k),moving=on('move'),done=[...on('done'),...on('look')];
+  const total=sum(inside,'total'),left=sum(inside,'left'),pct=total?Math.floor((total-left)/total*100):0,speed=pace(inside),open=sum(moving,'left');
+  const ready=on('ready'),scanning=on('scan'),act=inside.filter(m=>groups.act(m)&&!forOwner(m)),waiting=waitingAuthors(inside.filter(m=>m.code==='perm')),closed=done.length===inside.length&&!on('look').length,own=steps();
+  const lead=[
+    !inside.length&&'Bir kanala izin verildiğinde geçmişi taranır, aktarımı sen başlatırsın.',
+    left>0&&num(left)+' mesaj kaldı.',
+    moving.length>0&&speed>1&&'Süren aktarımlar yaklaşık '+span(open/speed*60)+' içinde biter.',
+    scanning.length>0&&num(scanning.length)+' kanal hâlâ taranıyor, toplam artabilir.',
+    closed&&inside.length>0&&'Kanallar tamam. Slack’i kapatmadan önce aşağıdaki listeyi gözden geçir.'].filter(Boolean).join(' ');
+  return [h('div.top.wide',h('h1',!inside.length?'Geçiş henüz başlamadı':closed?'Bütün kanallar ClickUp’ta':total?'Geçişin %'+pct+suffix(pct)+' tamam':'Kanallar taranıyor'),h('p.lead',lead),
+      h('div.actions',!inside.length&&h('a.btn.main',{href:'#izinler'},'Kanal izni ver'),
+        ready.length>0&&btn(ready.length===1?ready[0].label+' kanalını başlat':num(ready.length)+' hazır kanalı başlat',()=>startMoves(ready),{kind:'main',key:'start-ready'}),
+        waiting.size>0&&btn('Bekleyen '+num(waiting.size)+' kişiye hatırlatma kopyala',()=>askAuthors(inside.filter(m=>m.code==='perm')),{key:'ask-overview'}))),
+    health(),
+    inside.length>0&&h('section.crossing',{key:'sea'},crossing(asItems(inside),'kanal',x=>{S.open.add(x.id);showChannels(x.phase.key);reveal('c-'+x.id)}),legend(asItems(all),showChannels)),
+    act.length>0&&h('section',{key:'act'},h('h2','Senden karar bekleyenler'),h('ul.rows.moves',act.slice(0,12).map(m=>h('li',{key:m.id},mark(m.phase.key),h('div',h('strong',m.label),h('span',stateText(m))),h('div.acts',nextStep(m))))),
+      act.length>12&&link('Hepsini gör ('+num(act.length)+')',()=>showChannels('act'))),
+    hourly(),
+    S.me.owner&&inside.length>0&&exitList(inside),
+    own.todo>0&&h('section',{key:'own'},h('h2','Kendi adımların'),own.rows)];
+}
+// Can Slack be closed? Every line is counted from live data, none is ticked by hand.
+function exitList(inside){
+  const c=S.coverage,p=S.people,openly=(c||[]).filter(x=>!x.archived),kept=(c||[]).length-openly.length;
+  const finished=inside.filter(m=>['done','look'].includes(m.phase.key)).length,fix=sum(inside,'fix'),dm=(p||[]).reduce((n,x)=>({n:n.n+(x.dms?.n||0),done:n.done+(x.dms?.done||0)}),{n:0,done:0});
+  const away=(p||[]).filter(x=>!x.dms);
+  return h('section',{key:'exit'},h('h2','Slack’i kapatmaya hazır mıyız?'),
+    h('ul.rows.exit',
+      line('cover',c?!openly.length:null,'Bütün kanallar kapsamda',!c?'Karşılaştırılıyor…':openly.length?num(openly.length)+' kanala henüz kimse izin vermedi.':kept?'Arşivdeki '+num(kept)+' kanal Slack’te kalacak.':'Açıkta kanal yok.',btn('Kanalları gör',()=>{showChannels('');reveal('kapsam')},{key:'see-cover'})),
+      line('moves',finished===inside.length,'Kanal aktarımları bitti',num(finished)+' / '+num(inside.length)+' kanal bitti.',btn('Kalanları gör',()=>showChannels(['act','wait','ready','move'].find(k=>inside.some(m=>groups[k](m)))||''),{key:'see-moves'})),
+      line('fix',!fix,'Kontrol bekleyen mesaj yok',fix?num(fix)+' mesaj için karar ver.':'Hepsi yerine ulaştı.',btn('İncele',()=>showChannels('act'),{key:'see-fix'})),
+      line('dms',p?!away.length&&dm.done===dm.n:null,'Özel sohbetler taşındı',!p?'Kişiler eşleştiriliyor…':(dm.n?num(dm.done)+' / '+num(dm.n)+' sohbet bitti. ':'')+(away.length?num(away.length)+' kişi henüz sohbetlerini taşımadı.':''),h('a.btn',{href:'#kisiler'},'Kişileri gör')),
+      line('last',null,'Son eşitleme','Slack’i yazmaya kapattıktan sonra bir kez daha çalıştır. Yalnızca eksik mesajlar taşınır.',
+        btn('Yeni mesajları al',async()=>{
+          const list=channels().filter(m=>m.phase.key==='done');
+          if(await ask({title:num(list.length)+' kanalda yeni mesajları al',ok:'Başlat',body:()=>[h('p','Biten kanalların geçmişi yeniden taranır, eksik mesajlar taşınır. Daha önce gelenler ikinci kez gönderilmez.')]}))await syncMoves(list);
+        },{key:'last-sync',disabled:!inside.some(m=>m.phase.key==='done')}))));
+}
+function health(){
+  const x=S.board.health;
+  if(!x)return null;
+  const quiet=now()-x.cron;
+  if(!x.cron)return notice('bad',h('b','Arka plan görevi hiç çalışmadı.'),' Cloudflare’de Worker’a * * * * * zamanlamasıyla bir Cron Trigger ekle. O zamana kadar aktarım yalnızca bu sayfa açıkken ilerler.');
+  if(quiet>Math.max(300,x.every*2.5))return notice('bad',h('b','Arka plan görevi '+span(quiet)+' önce durdu.'),' Cloudflare’de Cron Trigger ayarını kontrol et. Bu sayfa açıkken aktarım yine de ilerler.');
+  if(x.every>150)return notice('warn',h('b','Arka plan görevi '+span(x.every)+' arayla çalışıyor.'),' Aktarımın hızlanması için Cron Trigger’ı * * * * * yap.');
+  return null;
+}
+// What this person still has to do, for employees and administrators alike.
+function steps(){
+  const b=S.board,me=S.me,dms=b.dms,finished=dms.filter(m=>m.stage==='done').length,ended=dms.filter(m=>m.code==='reader').length;
+  return {todo:[b.needs.length>0,!me.dmPermission&&!me.dmUnknown,!dms.length||ended>0].filter(Boolean).length,rows:h('ul.rows.exit',
+    line('needs',!b.needs.length,'Kanallarına izin ver',b.needs.length?num(b.needs.length)+' kanal senin iznini bekliyor: '+list(b.needs.map(n=>n.entry.label)):'Şu anda senden izin bekleyen kanal yok.',
+      btn(b.needs.length===1?'İzin ver':num(b.needs.length)+' kanala izin ver',()=>allowChannels(b.needs),{kind:'main',key:'need-overview'})),
+    line('dm',me.dmPermission,'DM izni ver',me.dmPermission?until(me.dmExpires):'İsteğe bağlı. Sohbet arkadaşların, senin yazdıklarını senin hesabından taşıyabilir.',btn('DM izni ver',allowDM,{disabled:!me.vault,key:'dm-overview'})),
+    line('dms',dms.length>0&&!ended,'Sohbetlerini taşı',ended?num(ended)+' sohbetin aktarımı durdu, iznini yenilemen gerekiyor.':dms.length?num(finished)+' / '+num(dms.length)+' sohbet bitti.':'Birebir ve grup sohbetlerini, kendine yazdığın notları seç.',
+      h('a.btn',{href:'#sohbetler'},ended?'İzni yenile':'Sohbetleri seç')))};
+}
+const line=(key,ok,title,note,act)=>h('li',{key,'data-ok':ok===null?null:String(!!ok)},h('i.box',{'aria-hidden':'true'},!!ok&&icon(icons.check)),h('div',h('strong',title),h('span',note)),h('div.acts',!ok&&act));
+function staffOverview(){
+  const dms=S.board.dms.map(m=>({...m,phase:phase(m)})),allowed=S.board.grants.filter(g=>g.active&&g.move).map(g=>({id:g.id,label:g.label,goal:g.move.code==='ready'?'scan':'send',...g.move}));
+  // Conversations come first. Someone who only allowed channels sees those instead.
+  const shown=dms.length?asItems(dms):asItems(allowed.map(m=>({...m,phase:phase(m)}))),left=sum(dms,'left'),stuck=dms.filter(groups.act),{todo,rows}=steps(),details=()=>{location.hash=dms.length?'sohbetler':'izinler'};
+  return [h('div.top',h('h1',todo?'Senden '+['','bir','iki','üç'][todo]+' adım bekleniyor':left?'Mesajların yolda':'Senden beklenen bir şey kalmadı'),
+      h('p.lead',todo?'Tamamladıklarından sonrası arka planda ilerler, sayfayı kapatabilirsin.':left?num(left)+' mesajın sırada. Sayfayı kapatabilirsin, aktarım arka planda sürüyor.':'Yeni bir izin gerekirse burada görürsün.')),
+    h('section',{key:'todo'},rows),
+    shown.length>0&&h('section.crossing',{key:'sea'},crossing(shown,dms.length?'sohbet':'kanal',details),legend(shown,details)),
+    stuck.length>0&&h('section',{key:'stuck'},h('h2','Senden karar bekleyenler'),h('ul.rows.moves',stuck.map(m=>h('li',{key:m.id},mark(m.phase.key),h('div',h('strong',m.label),h('span',stateText(m))),h('div.acts',dmActs(m))))))];
+}
+
+// ── Frame ──────────────────────────────────────────────────────────────────
+const tabs=[['ozet','Genel bakış',overview,null,()=>S.me.owner&&S.people&&now()-S.peopleAt>60&&loadPeople().catch(()=>{})],['kanallar','Kanallar',channelsView,me=>me.admin],['kisiler','Kişiler',peopleView,me=>me.owner,()=>now()-(S.peopleAt||0)<60||run('people',loadPeople)],
+  ['kayitlar','Kayıtlar',recordsView,me=>me.owner,()=>run('events',loadEvents)],['sohbetler','Sohbetler',dmsView,null,()=>S.dms||loadDMs()],['izinler','İzinler',permitsView,null,()=>S.channels||run('catalog',catalog)]];
+const allowedTabs=()=>tabs.filter(t=>!t[3]||t[3](S.me));
+function route(){
+  const next=allowedTabs().find(t=>t[0]===location.hash.slice(1))||tabs[0];
+  if(S.tab===next[0])return;
+  S.tab=next[0];S.pick.clear();tip=null;
+  scrollTo(0,0);
+  next[4]?.();
+  draw();
+  setTimeout(()=>el('nav').querySelector('[aria-current]')?.scrollIntoView({inline:'center',block:'nearest'}),50);
+}
+const title=document.title;
+const headline=()=>{const m=channels().filter(x=>x.phase.key!=='out'),t=sum(m,'total');return t?'%'+Math.floor((t-sum(m,'left'))/t*100):'Hazırlık'};
+async function leave(){await api('logout');S.board=null;trail.length=0;location.hash='';await boot()}
+// Messages per hour over the last two days: shows at a glance whether the night was used.
+let hourTip=null;
+function hourly(){
+  const rows=S.board.hours;
+  if(rows.length<3)return null;
+  const last=Math.floor(now()/3600),by=new Map(rows),bars=Array.from({length:48},(_,i)=>({t:last-47+i,n:by.get(last-47+i)||0})),top=Math.max(...bars.map(b=>b.n)),peak=bars.findIndex(b=>b.n===top);
+  const label=b=>when(b.t*3600),pick=i=>()=>{hourTip=i;draw()};
+  const x=S.board.health;
+  return h('section',{key:'hours'},h('h2','Saat saat taşınan mesajlar'),
+    x?.cron>0&&h('p.hint','Aktarım sen yokken de sürer. Arka plan görevi en son '+span(now()-x.cron)+' önce çalıştı.'),
+    h('div.hours',{role:'img','aria-label':'Son 48 saatte '+num(bars.reduce((n,b)=>n+b.n,0))+' mesaj taşındı, en yoğun saat '+label(bars[peak]),onpointerleave:pick(null)},
+      bars.map((b,i)=>h('div.hour',{key:b.t,'data-on':hourTip===i?true:null,css:{'--p':String(top?b.n/top:0)},onpointerenter:pick(i)},
+        (hourTip===null?i===peak:hourTip===i)&&h('span.value',{'data-side':i<4?'start':i>43?'end':null},hourTip===null?num(b.n):[h('b',num(b.n)+' mesaj'),' '+label(b)]),h('i'),
+        ['00:00','12:00'].includes(hour(b.t*3600))&&h('span.when',{'data-side':i>43?'end':null},hour(b.t*3600)==='12:00'?'12:00':day(b.t*3600))))),
+    h('details.numbers',h('summary','Sayıları göster'),h('div.scroll',h('table',h('thead',h('tr',h('th',{scope:'col'},'Saat'),h('th',{scope:'col'},'Mesaj'))),h('tbody',bars.filter(b=>b.n).reverse().map(b=>h('tr',{key:b.t},h('td',label(b)),h('td',num(b.n)))))))));
+}
+function render(){
+  const ready=S.me?.ready&&S.board;
+  paint(el('nav'),ready?allowedTabs().map(t=>h('a',{key:t[0],href:'#'+t[0],'aria-current':S.tab===t[0]?'page':null},t[1],t[0]==='ozet'&&S.board.needs.length>0&&h('b.dot',{title:'İznin bekleniyor'},num(S.board.needs.length)))):[]);
+  paint(el('account'),S.me?.slack?[h('span',S.me.email),h('button.btn',{type:'button',disabled:S.busy.has('leave'),onclick:()=>run('leave',leave)},'Çıkış')]:[]);
+  paint(el('main'),!S.me?[S.fault?notice('bad',S.fault,' ',link('Yeniden dene',boot)):h('p.quiet','Yükleniyor…')]:!S.me.ready?startView()
+    :!S.board?[S.fault?notice('bad',S.fault,' ',link('Yeniden dene',boot)):h('p.quiet','Durum yükleniyor…')]:[S.fault&&notice('bad',S.fault+' Birazdan kendiliğinden yeniden denenecek.'),S.me.message&&notice('bad',S.me.message),!S.me.vault&&notice('bad','MIGRATION_KEY tanımlı değil. İzin ve aktarım çalışmaz.'),...(tabs.find(t=>t[0]===S.tab)||tabs[0])[2]()].filter(Boolean));
+  paint(el('toasts'),S.toasts.map(t=>h('div.toast',{key:t.id,'data-kind':t.kind},t.text)));
+  document.title=(ready&&S.me.admin?headline()+' · ':'')+title;
+  const box=el('box');
+  box.dataset.wide=S.box?.wide?'yes':'';
+  paint(box,dialog());
+  if(S.box&&!box.open)box.showModal();else if(!S.box&&box.open)box.close();
+}
+// Once a minute, and after every action of this person, the answer includes the authors of each channel.
+let fullAt=0;
+async function refresh(me){
+  if(me)S.me=await api('status');
+  take(await api('board'));
+}
+function take(b){
+  if(S.board&&b.now<S.board.now)return;   // an older answer that arrived late
+  if(b.full)fullAt=Date.now();
+  else{const old=new Map((S.board?.channels||[]).map(m=>[m.id,m.authors]));for(const m of b.channels)m.authors=old.get(m.id)||[]}
+  S.board=b;S.drift=b.now-Math.floor(Date.now()/1000);S.fault='';draw();
+}
+
+// ── Heartbeat ──────────────────────────────────────────────────────────────
+// Cloudflare moves messages every minute on its own. An open page lends a hand and shows it live.
+let beat=0;
+async function pulse(){
+  const id=++beat;
+  let rest=1500;
+  while(id===beat){
+    await pause(rest);
+    if(id!==beat||!S.me?.ready||!S.board)return;
+    try{
+      const moves=[...S.board.dms,...S.board.channels],going=moves.filter(m=>m.run&&m.stage!=='done'),due=going.some(m=>!m.busy&&m.next<=now());
+      const full=Date.now()-fullAt>60000,j=due?await api('tick',{full}):{board:await api('board',{full})};
+      if(id!==beat)return;
+      take(j.board);
+      rest=j.worked?600:going.length?6000:20000;
+      if(document.hidden)rest=Math.max(rest,60000);
+    }catch(e){
+      rest=Math.max(15000,(e.wait||0)*1000);
+      S.fault=e.message;draw();
+    }
+  }
+}
+async function boot(){
+  try{
+    S.me=await api('status');S.fault='';
+    if(!S.me.ready){beat++;S.board=S.dms=S.channels=S.people=S.events=S.coverage=null;S.tab='';draw();return}
+    await refresh();
+    S.tab='';route();
+    if(S.me.owner&&!S.coverage)Promise.all([S.people||loadPeople(),loadCoverage()]).catch(e=>toast(e.message,'bad'));
+    pulse();
+  }catch(e){S.fault=e.message;draw()}
+}
+const picture=el('companyLogo');
+picture.onerror=()=>{picture.hidden=true};
+if(picture.complete&&!picture.naturalWidth)picture.hidden=true;
+addEventListener('hashchange',()=>{if(S.me?.ready)route()});
+el('box').addEventListener('close',()=>{if(S.box&&!el('box').open)closeBox()});
+el('box').addEventListener('click',e=>{if(e.target===el('box'))closeBox()});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&S.board)pulse()});
+// Times left and "minutes ago" move on without a request.
+setInterval(()=>{if(S.board&&!document.hidden)draw()},30000);
+boot();`].join('\n\n'),
+  slacklogo:picture(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 124 124">
+<g fill="#36C5F0"><rect y="32" width="59" height="27" rx="13.5"/><path d="M59 27H45.5A13.5 13.5 0 1 1 59 13.5Z"/></g>
+<g fill="#2EB67D" transform="rotate(90 62 62)"><rect y="32" width="59" height="27" rx="13.5"/><path d="M59 27H45.5A13.5 13.5 0 1 1 59 13.5Z"/></g>
+<g fill="#ECB22E" transform="rotate(180 62 62)"><rect y="32" width="59" height="27" rx="13.5"/><path d="M59 27H45.5A13.5 13.5 0 1 1 59 13.5Z"/></g>
+<g fill="#E01E5A" transform="rotate(270 62 62)"><rect y="32" width="59" height="27" rx="13.5"/><path d="M59 27H45.5A13.5 13.5 0 1 1 59 13.5Z"/></g></svg>`),
+  clicklogo:picture(`<svg width="64" height="64" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+<path fill-rule="evenodd" clip-rule="evenodd" d="M6.43828 50.2095C5.81176 49.4456 5.94882 48.3212 6.71918 47.7027L14.0169 41.8433C14.6535 41.3322 15.5841 41.4476 16.1032 42.0777C21.06 48.0956 26.32 50.8815 32.142 50.8815C37.9238 50.8815 43.0403 48.135 47.7801 42.1839C48.2888 41.5452 49.2172 41.4131 49.8629 41.9129L57.2604 47.6377C58.0415 48.2422 58.1989 49.3637 57.5855 50.1379C50.5775 58.9839 41.9971 63.6446 32.142 63.6446C22.3156 63.6446 13.6586 59.013 6.43828 50.2095Z" fill="url(#paint0_linear_8_569)"/>
+<path fill-rule="evenodd" clip-rule="evenodd" d="M32.4953 17.1804C32.2202 16.9368 31.8067 16.9367 31.5314 17.1801L15.663 31.2116C15.0564 31.748 14.1285 31.6857 13.599 31.0731L7.40986 23.9122C6.88774 23.3082 6.95019 22.3961 7.54979 21.8688L31.0527 1.20062C31.6021 0.717503 32.4248 0.717611 32.9741 1.20088L56.4822 21.8847C57.0822 22.4125 57.1439 23.3256 56.6205 23.9294L50.4164 31.0866C49.8862 31.6982 48.9589 31.7594 48.353 31.2229L32.4953 17.1804Z" fill="url(#paint1_linear_8_569)"/>
+<defs>
+<linearGradient id="paint0_linear_8_569" x1="5.3335" y1="32.1624" x2="58.6653" y2="32.1624" gradientUnits="userSpaceOnUse">
+<stop offset="0.225962" stop-color="#6647F0"/>
+<stop offset="0.793269" stop-color="#0091FF"/>
+</linearGradient>
+<linearGradient id="paint1_linear_8_569" x1="5.3335" y1="31.6447" x2="58.6653" y2="31.6447" gradientUnits="userSpaceOnUse">
+<stop stop-color="#FF02F0"/>
+<stop offset="0.778846" stop-color="#F76808"/>
+</linearGradient>
+</defs>
+</svg>`)
+};
+// Replaces {{name}} marks. Values may contain marks themselves, one level deep.
+function page(nonce,brand){
+  const values={...parts,nonce,version,consent:consentVersion,name:brand.name,domain:brand.domain,accent:brand.accent,ink:brand.ink,icon:icon(brand.accent),
+    logo:brand.logo?'src="'+brand.logo+'"':'hidden',product:brand.name==='Migration Center'?'hidden':''};
+  const fill=(text,depth=0)=>text.replace(/\{\{([a-z]+)\}\}/g,(all,k)=>k in values?depth<1?fill(values[k],depth+1):values[k]:all);
+  return fill(parts.shell);
+}
+
+// ── index ─────────────────────────────────────────────────────────────────
+// Slack → ClickUp Migration Center · Cloudflare Worker entry point.
+
+// Reads at most "limit" bytes, whatever the Content-Length header claims.
+async function readBody(req,limit){
+  const reader=req.body?.getReader(),chunks=[];
+  let used=0;
+  while(reader){
+    const {done,value}=await reader.read();
+    if(done)break;
+    used+=value.byteLength;
+    if(used>limit){await reader.cancel().catch(()=>{});throw new Stop('İstek çok uzun.')}
+    chunks.push(value);
+  }
+  return new TextDecoder().decode(await new Blob(chunks).arrayBuffer());
+}
+// An administrator whose ClickUp membership ended loses the panel within minutes, even with a valid cookie.
+const members=new Map();
+async function stillMember(env,s){
+  if(members.get(s.login)>now())return true;
+  const key='member-'+s.login;
+  let teams;
+  try{teams=(await cuCall(s.ct,'v2/team','yönetici doğrulama')).teams}
+  catch(e){
+    if(e.rejected)return false;
+    // Transfers may be using up this very quota. The panel must not go dark then, so a recent answer counts.
+    if(Number(await getMeta(env.DB,key)||0)>now()-3600)return true;
+    throw e;
+  }
+  if(!teams?.some(t=>String(t.id)===s.workspace))return false;
+  if(members.size>200)members.clear();
+  members.set(s.login,now()+300);
+  await setMeta(env.DB,key,now());
+  return true;
+}
+async function status(env,s,auth,ready){
+  let dm=null,unknown=false;
+  if(ready)try{dm=await env.DB.prepare('SELECT expires,login FROM mc_dm_grants WHERE space=? AND actor=? AND expires>?').bind(scopeOf(s),s.uid,now()).first()}catch{unknown=true}
+  return {slack:!!auth,ready,vault:vaultReady(env),admin:ready&&admin(s,env),owner:ready&&owner(s,env),email:auth?s.email:'',workspace:ready?s.name:'',
+    sessionExpires:ready?s.exp:null,dmPermission:!!dm,dmExpires:dm?.expires??null,dmUnknown:unknown,
+    inventory:!!s.inventory,message:s.error||(auth&&!s.canFiles?canRead:'')};
+}
+const needsSlack=new Set(['listDMs','shareIndex','channels','grant','preview','send','settle','moveDMs','coverage','people','issues','events']);
+const adminActions=new Set(['targets','people','events','coverage']);
+
+async function act(env,s,input,ctx){
+  const db=env.DB,isAdmin=admin(s,env),isOwner=owner(s,env),space=scopeOf(s),action=input.action;
+  if(isAdmin&&(adminActions.has(action)||['board','tick','move','issues','resolve'].includes(action)))check(await stillMember(env,s),'ClickUp üyeliğin doğrulanamadı. Yeniden bağlan.');
+  if(s.rot&&needsSlack.has(action))await hydrateSlack(env,s);
+  switch(action){
+    case 'verifyGrant':return verifyOwnGrant(env,s,input.id,async(account,source,priv)=>{
+      check((await slackChannel(account.st,source)).priv===priv,'Kanalın gizliliği değişti. İzni yeniden ver.');
+    });
+    case 'grantDM':checkConsent(input);await grantDM(env,s);await wakeDMs(db,space,s.uid);return {ok:true,dmPermission:true};
+    case 'revokeDM':check(input.approved===true,'İzni kaldırmayı onayla.');await revokeDM(db,s);return {ok:true,dmPermission:false};
+    case 'channels':return {sources:await signEntries(s,await listChannels(s))};
+    case 'grant':{
+      checkConsent(input);
+      check(s.canFiles,canRead);
+      const entry=await verifiedEntry(s,input.source);
+      check(entry.channel===true,'Bir kanal seç.');
+      const c=await slackChannel(s.st,entry.id);
+      check(c.priv===entry.private,'Kanalın gizliliği değişti. Listeyi yenile.');
+      const label='#'+c.name,g=await addGrant(env,s,{source:entry.id,label,priv:Number(c.priv),allowCreate:input.allowCreate===true});
+      const mv=await ensureMove(db,{space,kind:'channel',source:entry.id,label,priv:Number(c.priv)});
+      if(g.created)await audit(db,space,s.uid,label+' · Kanal izni verildi · koşul '+consentVersion,mv.id);
+      await wake(db,space,entry.id);
+      return {id:g.id};
+    }
+    case 'revoke':{
+      const row=await dropGrant(db,s,input.id);
+      if(row)await audit(db,space,s.uid,row.label+' · İzin kaldırıldı');
+      await purge(db);
+      return {ok:true};
+    }
+    case 'shareIndex':check(input.approved===true,'Önce paylaşım seçimini onayla.');return shareIndex(env,s);
+    case 'dropIndex':check(input.approved===true,'Önce paylaşım seçimini onayla.');await db.prepare('DELETE FROM mc_index WHERE space=? AND actor=?').bind(space,s.uid).run();return {ok:true};
+    case 'listDMs':return listDMs(env,s,input.batch);
+    case 'moveDMs':return moveDMs(env,s,input);
+    case 'preview':return preview(env,s,input);
+    case 'send':return sendPicked(env,s,input);
+    case 'settle':return settlePicked(env,s,input);
+    case 'board':return board(env,s,input.full!==false);
+    // One slice of work for this person's own panel. The cron trigger does the same without a browser.
+    case 'tick':{
+      check(vaultReady(env),'İzinler için ayrı bir MIGRATION_KEY secret ekle.');
+      if(input.id!==undefined)await moveFor(db,s,input.id,isAdmin);
+      const work=runOne(env,s,isAdmin,input.id,15000);
+      ctx?.waitUntil?.(work.catch(()=>{}));
+      return {worked:await work,board:await board(env,s,input.full!==false)};
+    }
+    case 'move':
+      check(recordID(input.id),'Geçersiz kayıt.');
+      if(['start','out','in','target','options'].includes(input.op))check(input.confirmed===true,'Önce onayla.');
+      await control(env,s,input,isAdmin);
+      return {ok:true};
+    case 'targets':check(isAdmin,'Yönetici yetkisi gerekli.');return listTargets(env,s,input.id);
+    case 'issues':return issues(env,s,input.id);
+    case 'resolve':return resolve(env,s,input);
+    case 'people':case 'events':case 'coverage':
+      check(isOwner,'Bu görünüm yalnızca geçiş sorumlusuna açık.');
+      return ({people,events,coverage})[action](env,s,input);
+    default:throw new Stop('Geçersiz işlem.');
+  }
 }
 
 export default {
- async scheduled(event,env){
-  const db=env.DB;
-  await init(db);await initDM(db);await purge(db);
-  await db.prepare('DELETE FROM mc_dm_grants WHERE expires<=?').bind(now()).run();
-  await db.prepare('DELETE FROM mc_login WHERE expires<=?').bind(now()).run();
-  await cleanupOAuth(db);
- },
- async fetch(req,env){
-  const url=new URL(req.url),p=url.pathname,nonce=rand();
-  const brand=branding(env);
-  const headers={'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff',
-    'Referrer-Policy':'no-referrer','X-Frame-Options':'DENY',
-    'Content-Security-Policy':"default-src 'none'; img-src data: "+brand.origin+"; script-src 'nonce-"+nonce+"'; style-src 'nonce-"+nonce+"'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"};
-  const json=(j,status=200)=>Response.json(j,{status,headers});
-  const back=()=>new Response(null,{status:303,headers:{...headers,Location:'/'}});
-  const callback=req.method==='GET' && ['/callback/slack','/callback/clickup'].includes(p);
-  let phase='Ayarlar';
-  let session;
-  try{
-   cfg(env);
-   check(url.protocol==='https:' && url.origin===env.APP_ORIGIN,'APP_ORIGIN ayarını kontrol et. Sonda / kullanma.');
-   if(req.method==='GET'&&p==='/'&&!url.search)
-    return new Response(page(nonce,brand),{headers:{...headers,'Content-Type':'text/html;charset=UTF-8'}});
-   const s=await openCookie(req,env);
-   session=s;
-   if(callback){
-    phase=p.endsWith('/slack')?'Slack OAuth':'ClickUp OAuth';
-    const fresh=await exchange(env,s,p.split('/')[2],url.searchParams);
-    if(fresh.ct){
-      fresh.login=rand();
-      await recordLogin(env.DB,fresh);
-      if(s.rotation)await storeRotation(env,fresh,s.rotation);
-      if(s.dmConsent===consentVersion)try{await grantDM(env,fresh)}catch{fresh.error='DM yazar izni kaydedilemedi. İzni tekrar ver.'}
-    }
-    if(fresh.ct&&s.inventory===true){
-      try{await init(env.DB);await shareIndex({...fresh,st:s.st},env.DB)}
-      catch{fresh.error='Kanal adları paylaşılamadı. Takip sekmesinden yeniden deneyebilirsin.'}
-    }
-    phase+=' • Oturum kaydı';
-    headers['Set-Cookie']=await seal(env,fresh);return back();
-   }
-   if(req.method!=='POST'||!['/api','/pilot'].includes(p)||url.search||req.headers.get('Origin')!==url.origin||
-      req.headers.get('Content-Type')!=='application/json'||Number(req.headers.get('Content-Length')||0)>8192)
-     return json({error:'İstek reddedildi.'},403);
-   const text=await req.text();check(text.length<=8192,'İstek çok uzun.');
-   const input=JSON.parse(text),action=input.action;
-   phase='Oturum';
-   if(action==='logout'){
-     if(s.login){
-       // A 2.6 grant was explicitly scoped to its old login. Respect that promise.
-       if(s.sessionVersion!==2)await revokeDM(env.DB,s);
-       await env.DB.prepare('DELETE FROM mc_login WHERE space=? AND actor=? AND login=?').bind(scopeOf(s),s.uid,s.login).run();
-       if(s.rot)await cleanupOAuth(env.DB).catch(()=>{});
-     }
-     headers['Set-Cookie']=clearCookie;return json({ok:true})
-   }
-   if(s.sessionVersion===2){
-     const live=await env.DB.prepare('SELECT 1 AS ok FROM mc_login WHERE space=? AND actor=? AND login=? AND expires>?').bind(scopeOf(s),s.uid,s.login,now()).first();
-     if(!live){
-       headers['Set-Cookie']=clearCookie;
-       if(action==='status')return json({slack:false,ready:false,dmPermission:false,vault:vaultReady(env)});
-       return json({error:'Oturum kapatıldı. Yeniden bağlan.'},401);
-     }
-   }
-   const {team,workspace}=spaces(env);
-   const auth=(s.st||s.rot) && s.team===team && allowed(env,s.email);
-   const ready=!!(auth && s.ct && s.workspace===workspace && s.session);
-   if(action==='status'){
-     let dmExpires=null,dmUnknown=false,legacyDM=false;
-     if(ready&&s.login)try{
-       await initDM(env.DB);
-       const grant=await env.DB.prepare('SELECT expires,login FROM mc_dm_grants WHERE space=? AND actor=? AND expires>?').bind(scopeOf(s),s.uid,now()).first();
-       dmExpires=grant?.expires??null;legacyDM=!!grant&&!grant.login.startsWith('dm-');
-     }catch{dmUnknown=true}
-     const dmPermission=!!dmExpires;
-     return json({dmPermission,dmExpires,dmUnknown,legacyDM,sessionExpires:ready?s.exp:null,vault:vaultReady(env),admin:!!ready&&admin(s,env),slack:!!auth,ready,inventory:!!s.inventory,email:auth?s.email:'',message:s.error||(auth&&!s.canFiles?canRead:''),workspace:ready?s.name:''});
-   }
-   if(action==='slack'||action==='clickup'){
-     check(action==='slack'||(auth&&!ready),'Önce Slack hesabını bağla.');
-     if(action==='clickup'&&input.dmConsent===true)check(input.consentVersion===consentVersion,'Yeni izin süresi için sayfayı yenile.');
-     const state=rand(),until=now()+600;
-     const old=action==='slack'?{inventory:input.inventory===true}:{inventory:input.inventory===true,dmConsent:input.dmConsent===true&&input.consentVersion===consentVersion?consentVersion:null,uid:s.uid,st:s.st,rotation:s.rotation,canFiles:s.canFiles,groups:s.groups,groupRead:s.groupRead,email:s.email,team};
-     headers['Set-Cookie']=await seal(env,{...old,provider:action,state,until,exp:until});
-     return json({url:authURL(env,action,state)});
-   }
-   check(ready,'Oturum süresi doldu. Yeniden bağlan ve aynı aralığı önizle.');
-   if(action==='verifyGrant'){
-     phase='İzin doğrulama';
-     return json(await verifyOwnGrant(env,s,input.id));
-   }
-   if(action==='grantDM'||action==='revokeDM'){
-     check(input.approved===true,'DM yazar iznini açıkça onayla.');
-     if(action==='grantDM'){checkConsent(input);await grantDM(env,s)}else await revokeDM(env.DB,s,true);
-     return json({ok:true,dmPermission:action==='grantDM'});
-   }
-   if(s.rot&&['listDMs','shareIndex','channels','grant','preview','send','checkImage','confirmImage'].includes(action))await hydrateSlack(env,s);
-   if(action==='listDMs'){
-     phase='Slack sohbetleri';
-     return json(await listDMs(s,env,input.batch));
-   }
-   if(['shareIndex','dropIndex'].includes(action)){
-     await init(env.DB);
-     check(input.approved===true,'Önce paylaşım seçimini onayla.');
-     if(action==='dropIndex'){
-       await env.DB.prepare('DELETE FROM mc_index WHERE space=? AND actor=?').bind(scopeOf(s),s.uid).run();
-       return json({ok:true});
-     }
-     return json(await shareIndex(s,env.DB));
-   }
-   if(['channels','grant','board','revoke','pause','step'].includes(action)){
-     phase='Kanal yönetimi';
-     if(!['board','revoke'].includes(action))check(vaultReady(env),'Kanal işlemleri için ayrı bir MIGRATION_KEY secret ekle.');
-     await init(env.DB);
-     if(action==='channels')return json(await channels(s));
-     if(action==='grant'){
-       checkConsent(input);
-       await chooseSource(s,input);
-       return json(await grant(s,env,input));
-     }
-     if(action==='board'){
-       await purge(env.DB);
-       if(s.rot&&admin(s,env))try{await hydrateSlack(env,s)}catch{s.st=null}
-       return json(await board(s,env))
-     }
-     check(typeof input.id==='string'&&/^[0-9a-f]{32}$/.test(input.id),'Geçersiz kayıt.');
-     if(action==='step'){
-       try{return json(await step(s,env,input))}
-       catch(e){throw new Stop('İşlem sürüyor, tamamlandı ya da izin kapandı. Paneli yenile.')}
-     }
-     const result=await stopJob(s,env,input);
-     if(action==='revoke')await cleanupOAuth(env.DB).catch(()=>{});
-     return json(result);
-   }
-   await chooseSource(s,input);
-   check(!s.source.channel,'Kanal içeriği kullanıcı ekranına gönderilmez.');
-   if(s.source.group){
-     const access=groupAccess(s,env);
-     check(access.history,access.note);
-   }
-   phase='Alıcı eşleştirme';
-   await resolveTarget(s);
-   if(action==='send'&&!s.source.self)check(input.share===true,'Ortak DM onayı gerekli.');
-   if(action==='preview'){
-     phase='Önizleme ve D1 kontrolü';
-     if(!input.before)await env.DB.prepare('CREATE TABLE IF NOT EXISTS sent(k TEXT PRIMARY KEY, state TEXT NOT NULL)').run();
-     return json(await preview(s,input,env.DB));
-   }
-   if((action==='checkImage'||action==='confirmImage')&&s.dm){
-     phase='Ek kaydı';
-     return json(await reviewImage(s,env.DB,input));
-   }
-   check(action==='send' && s.dm,'Önce önizle.');
-   phase='Aktarım ve D1 kontrolü';
-   return json(await send(s,input,env.DB,env));
-  }catch(e){
-   const error=e instanceof Stop?e.message:phase+' • Beklenmeyen hata. [WORKER]';
-   if(callback&&url.origin===env.APP_ORIGIN&&env.SESSION_SECRET?.length>=32){
-     const keep=p==='/callback/clickup' && session?.provider==='clickup' &&
-        session.state && session.state===url.searchParams.get('state') && session.until>now() &&
-        session.st && session.team===spaces(env).team && allowed(env,session.email);
-     const saved=keep?{uid:session.uid,team:session.team,email:session.email,st:session.st,rotation:session.rotation,canFiles:session.canFiles,groups:session.groups,groupRead:session.groupRead,exp:session.exp}:{exp:now()+180};
-     headers['Set-Cookie']=await seal(env,{...saved,error});return back();
-   }
-   return json({error,wait:e.wait||0},e.wait?429:400);
-  }
- }
-};
-function page(nonce,brand){return `<!doctype html>
-<html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${brand.name} · Slack → ClickUp</title>
-<style nonce="${nonce}">
-:root{--ink:#1e243e;--muted:#606780;--line:#e2e5ef;--accent:${brand.accent};--on:${brand.ink};--faint:#f3f2fe;--green:#117563;--bg:#f6f7fd;--shadow:0 2px 4px #28235d04,0 12px 40px #2b24540a}
-*{box-sizing:border-box}body{margin:0;font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;color:var(--ink);background:var(--bg);-webkit-font-smoothing:antialiased}
-#shell{min-height:100vh;background:radial-gradient(ellipse 42% 420px at 29% 13%,#e3f5f7a3,transparent),radial-gradient(ellipse 43% 480px at 74% 8%,#ede6ffb5,transparent)}
-button,input,select{font:inherit;color:inherit}button{cursor:pointer;border:1px solid transparent;font-weight:650;font-size:14px;line-height:1.4;background:var(--accent);color:var(--on);border-radius:11px;min-height:40px;padding:10px 16px;transition:box-shadow .18s,transform .18s,background-color .18s;overflow-wrap:anywhere}
-button:hover:not(:disabled){box-shadow:0 4px 14px #3131541a;transform:translateY(-1px);filter:brightness(.98)}
-button:active:not(:disabled){transform:translateY(1px)}button:disabled{cursor:default;background:#f0f1f7;color:#74798e}
-button.light,#refresh,#clear,#logout,#stop{border-color:var(--line);background:#fff;color:#3d4362}
-button.danger{background:#fff5f5;color:#ab334b;border-color:#f8dce2}button:focus-visible,input:focus-visible,summary:focus-visible,select:focus-visible,article:focus-visible{outline:3px solid #9e97f6;outline-offset:3px}
-.bar{border-bottom:1px solid var(--line);background:#fff}
-.barinner,.wordmark,.toolbar,.whoLine,.miniRoute,.provider,.appIcon,.route,.bubble,.linked{display:flex;align-items:center}
-.barinner{max-width:1110px;padding:13px 26px;min-height:70px;margin:auto;justify-content:space-between;gap:16px}
-.wordmark{gap:9px;min-width:0;font-size:21px;color:#183e52;letter-spacing:-.04em}
-#companyLogo{max-width:140px;height:41px;object-fit:contain;flex:none}#companyName{font-weight:760;overflow-wrap:anywhere}
-#productName{padding-left:16px;margin-left:9px;border-left:1px solid #dbdeec;font-size:14px;font-weight:580;letter-spacing:-.012em;color:#595f76}
-.toolbar{gap:14px;flex:none}.version{font:12px ui-monospace,monospace;color:#71758c}#logout{min-height:34px;padding:6px 12px;font-size:13px}
-main{max-width:780px;margin:auto;padding:0 22px 42px}#shell[data-state=ready] main{max-width:1010px;padding-top:28px}
-.hero{text-align:center;position:relative;isolation:isolate;padding:44px 0 26px}
-.hero:before{content:"";position:absolute;z-index:-1;inset:0 0 12%;background:radial-gradient(#8d96ba56 .9px,transparent 1.1px) center/18px 18px;mask-image:radial-gradient(ellipse 50% 62% at 50% 34%,black,transparent)}
-.route{justify-content:center;margin:0 0 20px}
-.appIcon{height:74px;width:74px;border-radius:22px;justify-content:center;background:#fff;border:1px solid #e6e6f3;box-shadow:0 12px 30px -8px #6964c735,0 2px 5px #3339670c}
-.appIcon img{width:42px;height:42px}.flight{position:relative;width:156px;display:grid;place-items:center}.flight>svg{width:100%;display:block}
-.bubble{position:absolute;border:1px solid #e3dbfc;border-radius:12px;background:white;width:35px;height:35px;justify-content:center;box-shadow:0 3px 7px #5251cb14;animation:glide 4.8s ease-in-out infinite;color:#6248dd}
-.bubble svg{width:19px;height:19px}
-@keyframes glide{0%,23%,92%,100%{transform:translateX(0)}46%{transform:translateX(46px);opacity:1}51%{transform:translateX(50px);opacity:0}52%{transform:translateX(-50px);opacity:0}62%{opacity:1}}
-@keyframes enter{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:translateY(0)}}
-@keyframes pass{0%{background-position:85% 0}100%{background-position:0% 0}}
-@keyframes arrive{0%{box-shadow:0 0 0 0 #1aa88939}100%{box-shadow:0 0 0 8px #1aa88900}}
-h1,h2,p{margin:0}h1{font-size:clamp(31px,5.8vw,45px);letter-spacing:-.05em;line-height:1.15;font-weight:760}h1 em{font-style:normal;color:#5941ce;color:color-mix(in srgb,var(--accent) 82%,#161731)}
-h2{font-size:20px;line-height:1.35;letter-spacing:-.028em;font-weight:720}p,small,#who,aside{color:var(--muted)}small{font-size:13px}.hero p{margin:9px auto 0;font-size:16px}
-section{padding:26px 30px;border:1px solid var(--line);border-radius:22px;background:white;box-shadow:var(--shadow);animation:enter .35s ease-out}
-.whoLine{justify-content:space-between;gap:16px;flex-wrap:wrap}#who{font-size:14px;margin-top:5px;overflow-wrap:anywhere}
-.connections{display:grid;gap:10px;margin-top:22px}.provider{gap:14px;padding:16px 18px;border:1px solid #e1e3ef;border-radius:15px;min-height:78px}
-.provider>img,.miniRoute img{height:29px;width:29px;flex:none}.provider small,.provider strong{display:block}.provider strong{font-size:16px;letter-spacing:-.01em}.provider button,.actions{margin-left:auto}.actions{display:grid;gap:6px;justify-items:end}
-#connectOnly{padding:6px 10px;min-height:30px;border:none;color:#545972;font-size:13px;text-decoration:underline;text-underline-offset:3px}
-#shell[data-state=start] #sourceCard,#shell[data-state=slack] #destCard{border-color:#d3d0f6;box-shadow:0 0 0 3px #edeafd77}
-#shell[data-state=slack] #slack,.linked{color:var(--green);background:#e6f8f1;font-size:13px;border-radius:40px;padding:5px 11px;min-height:26px;animation:arrive .55s ease-out}
-#shell[data-state=start] #clickup{background:#f3f4f9;color:#75798d}
-#dmConsentNote{font-size:13px;margin-top:17px}#dmConsentNote strong,#optin strong{color:#373c57}
-details{margin-top:8px}summary{cursor:pointer;color:#484e75;font-weight:630;min-height:24px}details p{margin:7px 0}
-#optin{display:flex;align-items:flex-start;gap:11px;border-top:1px solid var(--line);margin-top:16px;padding-top:15px;font-size:14px;cursor:pointer}
-#optin span span{display:block;color:#626780;font-size:13px;margin-top:3px}#optin small{color:#676681;margin-left:6px;font-size:12px}
-input[type=checkbox]{accent-color:var(--accent);height:17px;width:17px;margin:2px 0 0;flex:none;cursor:pointer}
-aside{text-align:center;font-size:13px;line-height:1.6;padding:17px 12px 0}#shell:not([data-state=ready]) .afterLogin{display:none}
-.miniRoute{gap:11px;color:#7b829f}.miniRoute img{height:23px;width:23px}.linked{gap:6px;font-weight:650}.linked:before{content:"";width:7px;height:7px;border-radius:100%;background:#1aa889}
-.times{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin:18px 0 10px}
-.times>div{background:#f6f7fb;border-radius:12px;padding:13px 16px;display:grid;gap:5px;font-variant-numeric:tabular-nums}
-.times b{color:#656c87;font-weight:570;font-size:13px}.times strong,.times span{font-weight:650;font-size:14px}
-.times div[data-live=yes]{background:#edf9f5;color:#156853}.times div[data-live=yes] b{color:#307163}#grantNote{display:block}
-.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:12px}
-#dmConsentControls button,#jobs button,#privateRows button{font-size:13px;min-height:36px;padding:8px 13px}
-.workspace{margin-top:18px;padding-top:17px}
-#tabs{display:flex;gap:6px;background:#f3f4fa;padding:5px;border-radius:14px}
-#tabs button{flex:1;display:flex;align-items:center;justify-content:center;gap:8px;padding:10px 8px;color:#565d7a;background:transparent}
-#tabs button svg{width:18px;height:18px}
-#tabs button[aria-pressed=true]{color:#43349f;background:#fff;box-shadow:0 2px 5px #37345c14}
-#boardView,#channelsView,#range,#review{padding-top:22px;animation:enter .26s ease-out}
-#center p,#range p{margin:6px 0 12px;font-size:14px}
-.shareBox{padding:18px 20px;margin-bottom:22px;border-radius:14px;border:1px solid #e2e3f3;background:linear-gradient(112deg,#f8f8ff,#f5f8fd)}
-.shareBox strong{font-size:16px}#privateBoard{padding-bottom:20px;border-bottom:1px solid var(--line);margin-bottom:22px}
-#boardLabel{margin-right:auto}#metrics,#target{font-size:14px;color:#3a446f;background:#f1f4fd;padding:13px 16px;border-radius:12px;margin-top:12px}
-#metrics:empty,#hint:empty,#target:empty{display:none}
-#catalog,#jobs,#privateRows,#rows{max-height:520px;overflow-y:auto;margin:14px 0;scrollbar-width:thin}
-#privateRows{max-height:360px}#counts{margin-top:15px;font-size:14px;color:#4a5578}
-#privateRows article,#jobs article{padding:16px 4px;overflow-wrap:anywhere;border-bottom:1px solid var(--line)}
-#jobs small,#privateRows small,#myIndex,#hint{display:block;margin-top:6px}#jobs article:last-child,#privateRows article:last-child{border-bottom:0}
-#privateRows button{margin-top:8px}#jobs .shareBox{margin:15px 0 0}#jobs:empty{margin:0}
-.tag{float:right;font-size:12px;color:#434a60;background:#f0f1f5;padding:4px 10px;border-radius:20px;margin-left:7px;font-weight:640}
-.tag.none{background:#fff5df;color:#845815}.tag.requested{background:#edeaff;color:#57429c}.tag.done{background:#e2f7ef;color:#126b58}
-input[type=search],input[type=number],select{background:#fff;border:1px solid #d5d9e8;border-radius:10px;padding:11px 13px;min-width:0;font-size:14px;max-width:100%}
-#query{width:100%;margin-top:12px}#findPrivate,#source,#limit,#dmSearch{flex:1;min-width:150px}#count{max-width:130px}
-#catalog label,article label,.row label,#tools label{display:flex;align-items:center;gap:10px;overflow-wrap:anywhere;font-weight:600;font-size:14px}
-#catalog label{padding:15px 7px;border-bottom:1px solid var(--line);cursor:pointer}#catalog small{margin-left:auto;text-align:right;font-weight:420}
-#catalog label:has(input:checked),#rows article:has(input:checked){background:#f5f3ff}
-#dmFilters{display:flex;align-items:center;flex-wrap:wrap;gap:7px;margin-bottom:22px}#dmFilters button{background:#f3f4f9;color:#485374;border-radius:12px;padding:9px 13px}
-#dmFilters button[aria-pressed=true]{background:#283450;color:#fff}
-#range>small{display:block;margin-top:10px}#range>label{font-weight:650;font-size:14px}#target{margin-bottom:17px;overflow-wrap:anywhere}
-#groupNote:not(:empty),article.waiting{background:#fff7e7;color:#755316;border-radius:12px;padding:12px;margin:12px 0}
-#rows article{border:1px solid var(--line);padding:16px;margin-bottom:10px;border-radius:15px;transition:background .2s;overflow-wrap:anywhere}
-#rows article small{display:block;margin-top:8px}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f5f6fb;border-radius:4px 13px 13px;padding:11px 15px;font:inherit;max-height:225px;overflow:auto;margin:9px 0 0 27px}
-progress{appearance:none;display:block;accent-color:var(--accent);background:#eeeff7;border:0;width:100%;height:7px;border-radius:9px;overflow:hidden;margin:11px 0}
-progress::-webkit-progress-bar{background:#eeeff7}progress::-webkit-progress-value{background:var(--accent);border-radius:8px;transition:width .24s ease-out}
-progress:indeterminate::-webkit-progress-bar{background:linear-gradient(90deg,#edeefb 25%,#aea3ee 50%,#edeefb 75%);background-size:250% 100%;animation:pass 1.25s infinite}
-#status:not(:empty),#notice:not(:empty),#checkResult:not(:empty){border:1px solid #d0eee5;border-radius:11px;background:#effbf7;color:#176451;font-size:14px;font-weight:540;padding:12px 15px;overflow-wrap:anywhere;margin-top:14px;animation:enter .2s ease-out}
-#status.err:not(:empty),#notice.err:not(:empty),#checkResult.err:not(:empty){border-color:#f5d6dc;color:#9b2b40;background:#fff4f6}
-@media(max-width:650px){
- .barinner{padding:12px 16px;min-height:60px;gap:8px}.wordmark{font-size:18px;gap:6px}#productName{display:none}.toolbar{gap:6px}.toolbar:has(#logout:not([hidden])) .version{display:none}
- #companyLogo{height:34px;max-width:95px}main{padding:0 13px 30px}#shell[data-state=ready] main{padding-top:14px}section{padding:18px 16px;border-radius:18px}
- .hero{padding:30px 0 21px}.hero p{font-size:14px;max-width:310px}.appIcon{width:56px;height:56px;border-radius:17px}.appIcon img{width:32px;height:32px}.flight{width:120px}.route{margin-bottom:15px}
- .provider{flex-wrap:wrap;gap:10px;padding:13px 14px}.provider>img{width:25px;height:25px}.provider>button,.provider .actions,.provider .actions button{width:100%}
- #shell[data-state=slack] #slack{width:auto}.provider small{font-size:12px}
- .times{grid-template-columns:1fr;gap:6px}.times>div{padding:12px}.times strong,.times span{font-size:13px}
- #tabs button{font-size:13px;flex-direction:column;gap:4px;padding:7px 3px;line-height:1.23}#tabs button svg{width:16px;height:16px}
- .shareBox{padding:15px}.row button{flex:auto;padding:10px 12px}#dmFilters button{flex:auto;font-size:13px;padding:8px}
- #catalog label{flex-wrap:wrap}#catalog small{flex-basis:100%;text-align:left;margin-left:27px}
- input[type=search],input[type=number],select{font-size:16px;width:100%}#count{max-width:none}#findPrivate,#source,#dmSearch{flex-basis:100%}
- pre{margin-left:0}h2{font-size:18px}aside{font-size:12px}#who{font-size:13px}
-}
-@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;transform:none!important}}
-[hidden]{display:none!important}
-</style></head><body>
-<div id="shell" data-state="start">
-<header class="bar"><div class="barinner">
-<div class="wordmark"><img id="companyLogo" ${brand.logo?'src="'+brand.logo+'"':'hidden'} alt="" referrerpolicy="no-referrer"><strong id="companyName">${brand.name}</strong><span id="productName" ${brand.name==='Migration Center'?'hidden':''}>Migration Center</span></div>
-<div class="toolbar"><span class="version">v2.8.0</span><button id="logout" hidden>Çıkış</button></div>
-</div></header>
-<main>
-<div class="hero" id="intro">
-<div class="route" aria-hidden="true">
-<div class="appIcon"><img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjQgMTI0Ij4KPGcgZmlsbD0iIzM2QzVGMCI+PHJlY3QgeT0iMzIiIHdpZHRoPSI1OSIgaGVpZ2h0PSIyNyIgcng9IjEzLjUiLz48cGF0aCBkPSJNNTkgMjdINDUuNUExMy41IDEzLjUgMCAxIDEgNTkgMTMuNVoiLz48L2c+CjxnIGZpbGw9IiMyRUI2N0QiIHRyYW5zZm9ybT0icm90YXRlKDkwIDYyIDYyKSI+PHJlY3QgeT0iMzIiIHdpZHRoPSI1OSIgaGVpZ2h0PSIyNyIgcng9IjEzLjUiLz48cGF0aCBkPSJNNTkgMjdINDUuNUExMy41IDEzLjUgMCAxIDEgNTkgMTMuNVoiLz48L2c+CjxnIGZpbGw9IiNFQ0IyMkUiIHRyYW5zZm9ybT0icm90YXRlKDE4MCA2MiA2MikiPjxyZWN0IHk9IjMyIiB3aWR0aD0iNTkiIGhlaWdodD0iMjciIHJ4PSIxMy41Ii8+PHBhdGggZD0iTTU5IDI3SDQ1LjVBMTMuNSAxMy41IDAgMSAxIDU5IDEzLjVaIi8+PC9nPgo8ZyBmaWxsPSIjRTAxRTVBIiB0cmFuc2Zvcm09InJvdGF0ZSgyNzAgNjIgNjIpIj48cmVjdCB5PSIzMiIgd2lkdGg9IjU5IiBoZWlnaHQ9IjI3IiByeD0iMTMuNSIvPjxwYXRoIGQ9Ik01OSAyN0g0NS41QTEzLjUgMTMuNSAwIDEgMSA1OSAxMy41WiIvPjwvZz48L3N2Zz4K" alt=""></div>
-<div class="flight"><svg viewBox="0 0 168 68" fill="none"><path d="M0 34C56 34 44 6 84 6S112 34 168 34" stroke="#c2b4ee" stroke-dasharray="3 5"/><path d="M0 34C56 34 44 62 84 62S112 34 168 34" stroke="#9edfdc" stroke-dasharray="3 5"/><path d="M0 34H162" stroke="#b8bbd6" stroke-width="1.8" stroke-dasharray="3 4"/><path d="m156 29 6 5-6 5" stroke="#9991ca" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-<span class="bubble"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4h12a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3H9l-5 3v-4a3 3 0 0 1-1-2V7a3 3 0 0 1 3-3Z"/><path d="M8 9h8m-8 4h5"/></svg></span></div>
-<div class="appIcon"><img src="data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iNjQiIGhlaWdodD0iNjQiIHZpZXdCb3g9IjAgMCA2NCA2NCIgZmlsbD0ibm9uZSIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj4KPHBhdGggZmlsbC1ydWxlPSJldmVub2RkIiBjbGlwLXJ1bGU9ImV2ZW5vZGQiIGQ9Ik02LjQzODI4IDUwLjIwOTVDNS44MTE3NiA0OS40NDU2IDUuOTQ4ODIgNDguMzIxMiA2LjcxOTE4IDQ3LjcwMjdMMTQuMDE2OSA0MS44NDMzQzE0LjY1MzUgNDEuMzMyMiAxNS41ODQxIDQxLjQ0NzYgMTYuMTAzMiA0Mi4wNzc3QzIxLjA2IDQ4LjA5NTYgMjYuMzIgNTAuODgxNSAzMi4xNDIgNTAuODgxNUMzNy45MjM4IDUwLjg4MTUgNDMuMDQwMyA0OC4xMzUgNDcuNzgwMSA0Mi4xODM5QzQ4LjI4ODggNDEuNTQ1MiA0OS4yMTcyIDQxLjQxMzEgNDkuODYyOSA0MS45MTI5TDU3LjI2MDQgNDcuNjM3N0M1OC4wNDE1IDQ4LjI0MjIgNTguMTk4OSA0OS4zNjM3IDU3LjU4NTUgNTAuMTM3OUM1MC41Nzc1IDU4Ljk4MzkgNDEuOTk3MSA2My42NDQ2IDMyLjE0MiA2My42NDQ2QzIyLjMxNTYgNjMuNjQ0NiAxMy42NTg2IDU5LjAxMyA2LjQzODI4IDUwLjIwOTVaIiBmaWxsPSJ1cmwoI3BhaW50MF9saW5lYXJfOF81NjkpIi8+CjxwYXRoIGZpbGwtcnVsZT0iZXZlbm9kZCIgY2xpcC1ydWxlPSJldmVub2RkIiBkPSJNMzIuNDk1MyAxNy4xODA0QzMyLjIyMDIgMTYuOTM2OCAzMS44MDY3IDE2LjkzNjcgMzEuNTMxNCAxNy4xODAxTDE1LjY2MyAzMS4yMTE2QzE1LjA1NjQgMzEuNzQ4IDE0LjEyODUgMzEuNjg1NyAxMy41OTkgMzEuMDczMUw3LjQwOTg2IDIzLjkxMjJDNi44ODc3NCAyMy4zMDgyIDYuOTUwMTkgMjIuMzk2MSA3LjU0OTc5IDIxLjg2ODhMMzEuMDUyNyAxLjIwMDYyQzMxLjYwMjEgMC43MTc1MDMgMzIuNDI0OCAwLjcxNzYxMSAzMi45NzQxIDEuMjAwODhMNTYuNDgyMiAyMS44ODQ3QzU3LjA4MjIgMjIuNDEyNSA1Ny4xNDM5IDIzLjMyNTYgNTYuNjIwNSAyMy45Mjk0TDUwLjQxNjQgMzEuMDg2NkM0OS44ODYyIDMxLjY5ODIgNDguOTU4OSAzMS43NTk0IDQ4LjM1MyAzMS4yMjI5TDMyLjQ5NTMgMTcuMTgwNFoiIGZpbGw9InVybCgjcGFpbnQxX2xpbmVhcl84XzU2OSkiLz4KPGRlZnM+CjxsaW5lYXJHcmFkaWVudCBpZD0icGFpbnQwX2xpbmVhcl84XzU2OSIgeDE9IjUuMzMzNSIgeTE9IjMyLjE2MjQiIHgyPSI1OC42NjUzIiB5Mj0iMzIuMTYyNCIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPgo8c3RvcCBvZmZzZXQ9IjAuMjI1OTYyIiBzdG9wLWNvbG9yPSIjNjY0N0YwIi8+CjxzdG9wIG9mZnNldD0iMC43OTMyNjkiIHN0b3AtY29sb3I9IiMwMDkxRkYiLz4KPC9saW5lYXJHcmFkaWVudD4KPGxpbmVhckdyYWRpZW50IGlkPSJwYWludDFfbGluZWFyXzhfNTY5IiB4MT0iNS4zMzM1IiB5MT0iMzEuNjQ0NyIgeDI9IjU4LjY2NTMiIHkyPSIzMS42NDQ3IiBncmFkaWVudFVuaXRzPSJ1c2VyU3BhY2VPblVzZSI+CjxzdG9wIHN0b3AtY29sb3I9IiNGRjAyRjAiLz4KPHN0b3Agb2Zmc2V0PSIwLjc3ODg0NiIgc3RvcC1jb2xvcj0iI0Y3NjgwOCIvPgo8L2xpbmVhckdyYWRpZW50Pgo8L2RlZnM+Cjwvc3ZnPgo=" alt=""></div>
-</div>
-<h1>Slack’ten <em>ClickUp’a</em></h1>
-<p>Kanallarını ve özel mesajlarını ekleriyle birlikte taşı.</p></div>
-<section class="account">
-<div class="whoLine"><div><h2 id="accountTitle">Hesaplarını bağla</h2><div id="who" data-domain="${brand.domain}">İki hesapta da aynı şirket e-postanı kullan.</div></div>
-<div class="miniRoute" id="connected" hidden><img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjQgMTI0Ij4KPGcgZmlsbD0iIzM2QzVGMCI+PHJlY3QgeT0iMzIiIHdpZHRoPSI1OSIgaGVpZ2h0PSIyNyIgcng9IjEzLjUiLz48cGF0aCBkPSJNNTkgMjdINDUuNUExMy41IDEzLjUgMCAxIDEgNTkgMTMuNVoiLz48L2c+CjxnIGZpbGw9IiMyRUI2N0QiIHRyYW5zZm9ybT0icm90YXRlKDkwIDYyIDYyKSI+PHJlY3QgeT0iMzIiIHdpZHRoPSI1OSIgaGVpZ2h0PSIyNyIgcng9IjEzLjUiLz48cGF0aCBkPSJNNTkgMjdINDUuNUExMy41IDEzLjUgMCAxIDEgNTkgMTMuNVoiLz48L2c+CjxnIGZpbGw9IiNFQ0IyMkUiIHRyYW5zZm9ybT0icm90YXRlKDE4MCA2MiA2MikiPjxyZWN0IHk9IjMyIiB3aWR0aD0iNTkiIGhlaWdodD0iMjciIHJ4PSIxMy41Ii8+PHBhdGggZD0iTTU5IDI3SDQ1LjVBMTMuNSAxMy41IDAgMSAxIDU5IDEzLjVaIi8+PC9nPgo8ZyBmaWxsPSIjRTAxRTVBIiB0cmFuc2Zvcm09InJvdGF0ZSgyNzAgNjIgNjIpIj48cmVjdCB5PSIzMiIgd2lkdGg9IjU5IiBoZWlnaHQ9IjI3IiByeD0iMTMuNSIvPjxwYXRoIGQ9Ik01OSAyN0g0NS41QTEzLjUgMTMuNSAwIDEgMSA1OSAxMy41WiIvPjwvZz48L3N2Zz4K" alt="Slack"><span>→</span><img src="data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iNjQiIGhlaWdodD0iNjQiIHZpZXdCb3g9IjAgMCA2NCA2NCIgZmlsbD0ibm9uZSIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj4KPHBhdGggZmlsbC1ydWxlPSJldmVub2RkIiBjbGlwLXJ1bGU9ImV2ZW5vZGQiIGQ9Ik02LjQzODI4IDUwLjIwOTVDNS44MTE3NiA0OS40NDU2IDUuOTQ4ODIgNDguMzIxMiA2LjcxOTE4IDQ3LjcwMjdMMTQuMDE2OSA0MS44NDMzQzE0LjY1MzUgNDEuMzMyMiAxNS41ODQxIDQxLjQ0NzYgMTYuMTAzMiA0Mi4wNzc3QzIxLjA2IDQ4LjA5NTYgMjYuMzIgNTAuODgxNSAzMi4xNDIgNTAuODgxNUMzNy45MjM4IDUwLjg4MTUgNDMuMDQwMyA0OC4xMzUgNDcuNzgwMSA0Mi4xODM5QzQ4LjI4ODggNDEuNTQ1MiA0OS4yMTcyIDQxLjQxMzEgNDkuODYyOSA0MS45MTI5TDU3LjI2MDQgNDcuNjM3N0M1OC4wNDE1IDQ4LjI0MjIgNTguMTk4OSA0OS4zNjM3IDU3LjU4NTUgNTAuMTM3OUM1MC41Nzc1IDU4Ljk4MzkgNDEuOTk3MSA2My42NDQ2IDMyLjE0MiA2My42NDQ2QzIyLjMxNTYgNjMuNjQ0NiAxMy42NTg2IDU5LjAxMyA2LjQzODI4IDUwLjIwOTVaIiBmaWxsPSJ1cmwoI3BhaW50MF9saW5lYXJfOF81NjkpIi8+CjxwYXRoIGZpbGwtcnVsZT0iZXZlbm9kZCIgY2xpcC1ydWxlPSJldmVub2RkIiBkPSJNMzIuNDk1MyAxNy4xODA0QzMyLjIyMDIgMTYuOTM2OCAzMS44MDY3IDE2LjkzNjcgMzEuNTMxNCAxNy4xODAxTDE1LjY2MyAzMS4yMTE2QzE1LjA1NjQgMzEuNzQ4IDE0LjEyODUgMzEuNjg1NyAxMy41OTkgMzEuMDczMUw3LjQwOTg2IDIzLjkxMjJDNi44ODc3NCAyMy4zMDgyIDYuOTUwMTkgMjIuMzk2MSA3LjU0OTc5IDIxLjg2ODhMMzEuMDUyNyAxLjIwMDYyQzMxLjYwMjEgMC43MTc1MDMgMzIuNDI0OCAwLjcxNzYxMSAzMi45NzQxIDEuMjAwODhMNTYuNDgyMiAyMS44ODQ3QzU3LjA4MjIgMjIuNDEyNSA1Ny4xNDM5IDIzLjMyNTYgNTYuNjIwNSAyMy45Mjk0TDUwLjQxNjQgMzEuMDg2NkM0OS44ODYyIDMxLjY5ODIgNDguOTU4OSAzMS43NTk0IDQ4LjM1MyAzMS4yMjI5TDMyLjQ5NTMgMTcuMTgwNFoiIGZpbGw9InVybCgjcGFpbnQxX2xpbmVhcl84XzU2OSkiLz4KPGRlZnM+CjxsaW5lYXJHcmFkaWVudCBpZD0icGFpbnQwX2xpbmVhcl84XzU2OSIgeDE9IjUuMzMzNSIgeTE9IjMyLjE2MjQiIHgyPSI1OC42NjUzIiB5Mj0iMzIuMTYyNCIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPgo8c3RvcCBvZmZzZXQ9IjAuMjI1OTYyIiBzdG9wLWNvbG9yPSIjNjY0N0YwIi8+CjxzdG9wIG9mZnNldD0iMC43OTMyNjkiIHN0b3AtY29sb3I9IiMwMDkxRkYiLz4KPC9saW5lYXJHcmFkaWVudD4KPGxpbmVhckdyYWRpZW50IGlkPSJwYWludDFfbGluZWFyXzhfNTY5IiB4MT0iNS4zMzM1IiB5MT0iMzEuNjQ0NyIgeDI9IjU4LjY2NTMiIHkyPSIzMS42NDQ3IiBncmFkaWVudFVuaXRzPSJ1c2VyU3BhY2VPblVzZSI+CjxzdG9wIHN0b3AtY29sb3I9IiNGRjAyRjAiLz4KPHN0b3Agb2Zmc2V0PSIwLjc3ODg0NiIgc3RvcC1jb2xvcj0iI0Y3NjgwOCIvPgo8L2xpbmVhckdyYWRpZW50Pgo8L2RlZnM+Cjwvc3ZnPgo=" alt="ClickUp"><span class="linked">Bağlı</span></div></div>
-<div class="connections" id="connections">
-<div class="provider" id="sourceCard"><img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjQgMTI0Ij4KPGcgZmlsbD0iIzM2QzVGMCI+PHJlY3QgeT0iMzIiIHdpZHRoPSI1OSIgaGVpZ2h0PSIyNyIgcng9IjEzLjUiLz48cGF0aCBkPSJNNTkgMjdINDUuNUExMy41IDEzLjUgMCAxIDEgNTkgMTMuNVoiLz48L2c+CjxnIGZpbGw9IiMyRUI2N0QiIHRyYW5zZm9ybT0icm90YXRlKDkwIDYyIDYyKSI+PHJlY3QgeT0iMzIiIHdpZHRoPSI1OSIgaGVpZ2h0PSIyNyIgcng9IjEzLjUiLz48cGF0aCBkPSJNNTkgMjdINDUuNUExMy41IDEzLjUgMCAxIDEgNTkgMTMuNVoiLz48L2c+CjxnIGZpbGw9IiNFQ0IyMkUiIHRyYW5zZm9ybT0icm90YXRlKDE4MCA2MiA2MikiPjxyZWN0IHk9IjMyIiB3aWR0aD0iNTkiIGhlaWdodD0iMjciIHJ4PSIxMy41Ii8+PHBhdGggZD0iTTU5IDI3SDQ1LjVBMTMuNSAxMy41IDAgMSAxIDU5IDEzLjVaIi8+PC9nPgo8ZyBmaWxsPSIjRTAxRTVBIiB0cmFuc2Zvcm09InJvdGF0ZSgyNzAgNjIgNjIpIj48cmVjdCB5PSIzMiIgd2lkdGg9IjU5IiBoZWlnaHQ9IjI3IiByeD0iMTMuNSIvPjxwYXRoIGQ9Ik01OSAyN0g0NS41QTEzLjUgMTMuNSAwIDEgMSA1OSAxMy41WiIvPjwvZz48L3N2Zz4K" alt=""><div><strong>Slack</strong><small id="slackCaption">Kaynak hesap</small></div><button id="slack" disabled>Slack’i bağla</button></div>
-<div class="provider" id="destCard"><img src="data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iNjQiIGhlaWdodD0iNjQiIHZpZXdCb3g9IjAgMCA2NCA2NCIgZmlsbD0ibm9uZSIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj4KPHBhdGggZmlsbC1ydWxlPSJldmVub2RkIiBjbGlwLXJ1bGU9ImV2ZW5vZGQiIGQ9Ik02LjQzODI4IDUwLjIwOTVDNS44MTE3NiA0OS40NDU2IDUuOTQ4ODIgNDguMzIxMiA2LjcxOTE4IDQ3LjcwMjdMMTQuMDE2OSA0MS44NDMzQzE0LjY1MzUgNDEuMzMyMiAxNS41ODQxIDQxLjQ0NzYgMTYuMTAzMiA0Mi4wNzc3QzIxLjA2IDQ4LjA5NTYgMjYuMzIgNTAuODgxNSAzMi4xNDIgNTAuODgxNUMzNy45MjM4IDUwLjg4MTUgNDMuMDQwMyA0OC4xMzUgNDcuNzgwMSA0Mi4xODM5QzQ4LjI4ODggNDEuNTQ1MiA0OS4yMTcyIDQxLjQxMzEgNDkuODYyOSA0MS45MTI5TDU3LjI2MDQgNDcuNjM3N0M1OC4wNDE1IDQ4LjI0MjIgNTguMTk4OSA0OS4zNjM3IDU3LjU4NTUgNTAuMTM3OUM1MC41Nzc1IDU4Ljk4MzkgNDEuOTk3MSA2My42NDQ2IDMyLjE0MiA2My42NDQ2QzIyLjMxNTYgNjMuNjQ0NiAxMy42NTg2IDU5LjAxMyA2LjQzODI4IDUwLjIwOTVaIiBmaWxsPSJ1cmwoI3BhaW50MF9saW5lYXJfOF81NjkpIi8+CjxwYXRoIGZpbGwtcnVsZT0iZXZlbm9kZCIgY2xpcC1ydWxlPSJldmVub2RkIiBkPSJNMzIuNDk1MyAxNy4xODA0QzMyLjIyMDIgMTYuOTM2OCAzMS44MDY3IDE2LjkzNjcgMzEuNTMxNCAxNy4xODAxTDE1LjY2MyAzMS4yMTE2QzE1LjA1NjQgMzEuNzQ4IDE0LjEyODUgMzEuNjg1NyAxMy41OTkgMzEuMDczMUw3LjQwOTg2IDIzLjkxMjJDNi44ODc3NCAyMy4zMDgyIDYuOTUwMTkgMjIuMzk2MSA3LjU0OTc5IDIxLjg2ODhMMzEuMDUyNyAxLjIwMDYyQzMxLjYwMjEgMC43MTc1MDMgMzIuNDI0OCAwLjcxNzYxMSAzMi45NzQxIDEuMjAwODhMNTYuNDgyMiAyMS44ODQ3QzU3LjA4MjIgMjIuNDEyNSA1Ny4xNDM5IDIzLjMyNTYgNTYuNjIwNSAyMy45Mjk0TDUwLjQxNjQgMzEuMDg2NkM0OS44ODYyIDMxLjY5ODIgNDguOTU4OSAzMS43NTk0IDQ4LjM1MyAzMS4yMjI5TDMyLjQ5NTMgMTcuMTgwNFoiIGZpbGw9InVybCgjcGFpbnQxX2xpbmVhcl84XzU2OSkiLz4KPGRlZnM+CjxsaW5lYXJHcmFkaWVudCBpZD0icGFpbnQwX2xpbmVhcl84XzU2OSIgeDE9IjUuMzMzNSIgeTE9IjMyLjE2MjQiIHgyPSI1OC42NjUzIiB5Mj0iMzIuMTYyNCIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPgo8c3RvcCBvZmZzZXQ9IjAuMjI1OTYyIiBzdG9wLWNvbG9yPSIjNjY0N0YwIi8+CjxzdG9wIG9mZnNldD0iMC43OTMyNjkiIHN0b3AtY29sb3I9IiMwMDkxRkYiLz4KPC9saW5lYXJHcmFkaWVudD4KPGxpbmVhckdyYWRpZW50IGlkPSJwYWludDFfbGluZWFyXzhfNTY5IiB4MT0iNS4zMzM1IiB5MT0iMzEuNjQ0NyIgeDI9IjU4LjY2NTMiIHkyPSIzMS42NDQ3IiBncmFkaWVudFVuaXRzPSJ1c2VyU3BhY2VPblVzZSI+CjxzdG9wIHN0b3AtY29sb3I9IiNGRjAyRjAiLz4KPHN0b3Agb2Zmc2V0PSIwLjc3ODg0NiIgc3RvcC1jb2xvcj0iI0Y3NjgwOCIvPgo8L2xpbmVhckdyYWRpZW50Pgo8L2RlZnM+Cjwvc3ZnPgo=" alt=""><div><strong>ClickUp</strong><small id="clickCaption">Hedef hesap</small></div>
-<div class="actions"><button id="clickup" disabled>ClickUp’ı bağla ve 7 günlük DM izni ver</button><button id="connectOnly" class="light" hidden>Yalnızca ClickUp’ı bağla</button></div></div>
-</div>
-<div id="dmConsentNote">
-<p><strong>DM izni isteğe bağlı.</strong> İzin verirsen aynı birebir veya grup sohbetindeki kişiler, senin yazdığın mesajları senin ClickUp hesabından aktarabilir. İzin 7 gün sürer ve çıkış yaptığında devam eder.</p>
-<details><summary>İzin kapsamı ve gizlilik</summary><p>ClickUp erişimin bu süre boyunca şifreli saklanır. İzni istediğin zaman kaldırabilirsin. Tekrar giriş yapmak süreyi uzatmaz. Bağlantı kurmak aktarım başlatmaz ve yöneticilere özel mesajlarını göstermez.</p></details>
-</div>
-<label id="optin" hidden><input type="checkbox" id="catalogConsent"><span><strong>Özel kanal listemi paylaş</strong> <small>İsteğe bağlı</small><span>Dahili özel kanallarımın adları, arşiv durumu ve iş e-postam 7 gün yöneticilerle paylaşılsın. Mesajlar ve dosyalar dahil değildir.</span></span></label>
-<div id="accessTimes" hidden aria-live="polite"><div class="times"><div><b>Giriş oturumu</b><strong id="sessionStatus"></strong></div><div id="dmTimeBox"><b>DM yazar izni</b><span id="dmConsentStatus"></span></div></div><small id="grantNote"></small></div>
-<div class="row" id="dmConsentControls" hidden><button id="allowDM" hidden>7 günlük DM izni ver</button><button id="verifyDM" class="light" hidden>DM iznini doğrula</button><button id="revokeDM" class="danger" hidden>DM yazar iznini kaldır</button></div>
-<div role="status" id="checkResult" aria-live="polite"></div>
-</section>
-<section class="workspace" id="workArea" hidden>
-<div id="center" hidden>
-<nav id="tabs" aria-label="İşlem türü"><button id="showBoard" aria-pressed="true"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linejoin="round" stroke-linecap="round"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg>Takip</button><button id="showChannels" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linejoin="round" stroke-linecap="round"><path d="M10 3 6 21M18 3l-4 18M4 8h17M3 16h17"/></svg>Kanal izni ver</button><button id="showDM" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linejoin="round" stroke-linecap="round"><path d="M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-6 3V6a2 2 0 0 1 2-2Z M8 9h8M8 13h4"/></svg>DM aktar</button></nav>
-<div id="boardView"><div class="shareBox">
-<strong>Özel kanal listem</strong>
-<p>Yalnızca dahili özel kanallarının adlarını, arşiv durumunu ve iş e-postanı yöneticilerle 7 gün paylaş. DM’ler, mesajlar ve dosyalar dahil edilmez. Aktarım için ayrıca kanal izni vermen gerekir.</p>
-<div class="row"><button id="publishIndex" class="light">Listeyi paylaş</button><button id="dropIndex" class="danger" hidden>Paylaşımı kaldır</button></div>
-<small id="myIndex"></small>
-</div>
-<div id="privateBoard" hidden>
-<h2>Özel kanal takibi</h2>
-<p>Üyelerin paylaştığı listeler ve izin kayıtları birleştirilir. Kanallar Slack kimliğine göre tekilleştirilir. Üyelik bilgin yenileme anına aittir.</p>
-<div class="row"><input type="search" id="findPrivate" aria-label="Kanal veya kişi ara" placeholder="Kanal veya kişi ara"><select id="filterState" aria-label="Talep durumu"><option value="any">Tüm durumlar</option><option value="none">Talep edilmedi</option><option value="requested">Aktarım istendi</option><option value="closed">İzin kapalı</option><option value="done">İşlem bitti</option></select></div>
-<div class="row"><label><input type="checkbox" id="outside"> Üyesi olmadığım kanallar</label></div>
-<small id="memberWarning"></small><div id="counts"></div><div id="privateRows"></div>
-</div>
-
-<div class="row"><h2 id="boardLabel">Kanal aktarımları</h2><button id="reload" class="light">Yenile</button></div>
-<div id="metrics">İzin kayıtları yükleniyor…</div>
-<div id="jobs"></div>
-</div>
-<div id="channelsView" hidden>
-<h2>Aktarılabilecek kanalları seç</h2>
-<p>İzin her kanal için 7 gün sürer. Sadece onay anına kadar yazılan mesajları ve ekleri kapsar. Çıkış yapmak izni kaldırmaz.</p>
-<details><summary>Kanal erişimi ve gönderim koşulları</summary><p>Yöneticiler seçtiğin Slack kanallarının adını, gizlilik durumunu ve ilerlemeyi görür. Yalnızca aynı adlı ve aynı gizlilikteki ClickUp kanalına aktarım başlatabilirler. Hedef yoksa senin hesabınla yeni bir kanal açılabilir. Özel kanalda kullanıcılar da eşleşmelidir.</p>
-<p>Uygulama, Slack ve ClickUp erişimini 7 gün boyunca şifreli saklar. Takip sekmesinden iznini dilediğin zaman kaldırabilirsin. İzin verdiğin kanalda yönetici geçmişi tarayıp yalnızca aktarılacak mesajların yazar adlarını ve izin durumunu görür. Tüm gerekli yazarlar aynı kanal için izin verince gönderim başlar. Mesajların yalnızca kendi hesabından gönderilir. Özgün ad ve tarih metinde yer alır. Bildirim gidebilir.</p></details>
-<input type="search" id="query" aria-label="Kanal ara" placeholder="Kanal ara">
-<div id="catalog"></div>
-<button id="approve" disabled>İzin ver</button>
-</div>
-<div role="status" aria-live="polite" id="notice"></div>
-</div>
-
-<div id="range" hidden>
-<div id="dmFilters" role="group" aria-label="Sohbet türü">
-<button type="button" id="dmAll" aria-pressed="true">Tümü</button>
-<button type="button" id="dmDirect" aria-pressed="false">Birebir</button>
-<button type="button" id="dmGroup" aria-pressed="false">Grup DM’leri</button>
-<input id="dmSearch" type="search" placeholder="Katılımcı ara" aria-label="Katılımcı ara">
-</div>
-<label for="source">Slack sohbeti</label>
-<div class="row"><select id="source" disabled><option value="">Kendime mesajlar</option></select>
-<button id="refresh" type="button">Listeyi yenile</button></div>
-<progress id="dmProgress" hidden aria-label="Sohbetler yükleniyor"></progress>
-<small>İzin göstergesi diğer katılımcıların aktif DM yazar izinlerine dayanır. Her mesaj gerçek yazarının hesabından gider. İzni olmayan yazara ait mesajlar seçilemez; kendi mesajlarını aktarabilirsin. İzin geldikten sonra listeyi yenile ve tekrar önizle.</small>
-<small id="hint"  role="status"></small>
-<small id="groupNote" role="status"></small>
-<div id="target"></div>
-<label for="limit">Mesaj aralığı</label>
-<div class="row">
-<select id="limit"><option value="3">Son 3 mesaj</option><option value="5">Son 5 mesaj</option><option value="100">Son 100 mesaj</option><option value="custom">Özel sayı</option><option value="all">En baştan tümü</option></select>
-<input hidden id="count" aria-label="Son kaç mesaj" type="number" step="1" min="1" value="25">
-<button id="preview">Önizle</button><button id="stop" hidden>Durdur</button>
-</div><small>Slack’e yüklenen her dosya türü desteklenir. PNG, JPEG, GIF ve WebP mesaj içinde görünür. Diğer dosyalar indirilebilir ek olarak gider. Dosya başına 20 MiB ve mesaj başına 10 ek sınırı vardır. Seçilen ana mesajların yanıtları da alınır. Harici bağlantılardaki dosyalar taşınmaz.</small>
-</div>
-<div role="status" id="status" aria-live="polite"></div>
-<div id="review" hidden>
-<div id="tools"><label><input type="checkbox" id="all"> Uygun mesajların tümünü seç</label></div>
-<div id="rows"></div>
-<div class="row"><button disabled id="send">Mesaj seç</button><button id="clear">Önizlemeyi kapat</button></div>
-</div>
-</section>
-<aside>Oturum ve izinler 7 gün geçerlidir. <span class="afterLogin">Kanal aktarımı sürerken bu sekmeyi açık tut. </span>İçerik Cloudflare üzerinden geçer.</aside>
-</main></div><script nonce="${nonce}">
-const el=id=>document.getElementById(id);
-const brandImage=el('companyLogo');
-brandImage.onerror=()=>{brandImage.hidden=true};
-if(brandImage.complete&&!brandImage.naturalWidth)brandImage.hidden=true;
-const consentVersion='${consentVersion}';
-const localTime=seconds=>new Date(seconds*1000).toLocaleString('tr-TR',{timeZone:'Europe/Istanbul'})+' TSİ';
-let expiryTimer;
-function paintAccess(j){
- clearTimeout(expiryTimer);
- el('accessTimes').hidden=!j.ready;
- el('dmConsentControls').hidden=!j.ready;
- el('allowDM').hidden=!j.ready||j.dmPermission||j.dmUnknown||!j.vault;
- el('verifyDM').hidden=!j.ready||!j.dmPermission||!j.vault;
- el('revokeDM').hidden=!j.ready||(!j.dmPermission&&!j.dmUnknown);
- if(!j.ready)return;
- el('grantNote').textContent=j.legacyDM?'Önceki DM izni eski oturuma bağlı. 7 günlük izin için mevcut DM iznini kaldırıp yeniden onayla.':'Çıkış yalnızca oturumu kapatır. Her aktarım izni kendi bitiş saatine kadar geçerlidir. Tekrar giriş yapmak süreyi uzatmaz.';
- el('dmTimeBox').dataset.live=j.dmPermission&&!j.dmUnknown&&j.vault?'yes':'no';
- el('sessionStatus').textContent=localTime(j.sessionExpires);
- el('dmConsentStatus').textContent=j.dmUnknown?'DM izni şu anda kontrol edilemiyor. Sayfayı yenile.':j.dmPermission?localTime(j.dmExpires)+(j.vault?'':' · Erişim anahtarı kullanılamıyor'):j.vault?'DM yazar izni kapalı':'DM yazar izni için MIGRATION_KEY gerekli.';
- const until=Math.min(j.sessionExpires,j.dmExpires||j.sessionExpires);
- expiryTimer=setTimeout(async()=>{
-  try{
-   const fresh=await api({action:'status'});
-   if(!fresh.ready||fresh.email!==j.email){location.replace('/');return}
-   paintAccess(fresh);
-  }catch{el('dmConsentStatus').textContent='İzin durumunu görmek için sayfayı yenile.'}
- },Math.max(3000,until*1000-Date.now()+1000));
-}
-let items=[],busy=false,stop=false,recipients='';
-const accountMessage=(s,bad=false)=>{el('checkResult').textContent=s;el('checkResult').className=bad?'err':''};
-const message=(s,bad=false)=>{
- if(el('workArea').hidden)return accountMessage(s,bad);
- el('status').textContent=s;el('status').className=bad?'err':'';
-};
-const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
-const sources=new Map();
-const current=()=>sources.get(el('source').value);
-let dmMode='All',dmEpoch=0,access=null,loadingDMs='';
-const dmWarnings=new Set();
-const byName=(a,b)=>a.entry.label.localeCompare(b.entry.label,'tr')||a.entry.id.localeCompare(b.entry.id);
-const fold=x=>x.toLocaleLowerCase('tr').replaceAll('ı','i');
-function drawDMs(keep=false){
- const picker=el('source'),old=keep?picker.value:'',q=fold(el('dmSearch').value.trim());
- const all=[...sources.values()],direct=all.filter(s=>!s.entry.group&&!s.entry.self).sort(byName);
- const groups=all.filter(s=>s.entry.group).sort(byName);
- for(const m of ['All','Direct','Group'])el('dm'+m).setAttribute('aria-pressed',String(dmMode===m));
- el('dmDirect').textContent='Birebir ('+direct.length+')';
- el('dmGroup').textContent='Grup DM’leri ('+groups.length+')';
- const self=all.find(s=>s.entry.self),showSelf=dmMode==='All'&&!q;
- const first=showSelf&&self?new Option('Kendime mesajlar',self.entry.id):new Option('Sohbet seç','');
- picker.replaceChildren(first);
- let matches=0;
- function add(list,title){
-   const block=document.createElement('optgroup'),counts=new Map();
-   block.label=title;
-   for(const {entry:e} of list)counts.set(e.label,(counts.get(e.label)||0)+1);
-   for(const {entry:e} of list){
-     if(q&&!fold(e.label).includes(q))continue;
-     const label=e.group?Object.keys(e.people).length+' kişi · '+e.label+(counts.get(e.label)>1?' · '+e.id:''):e.label;
-     block.append(new Option(label+(e.permission?' · '+e.permission:''),e.id));matches++;
-   }
-   if(block.children.length)picker.append(block);
- }
- if(dmMode!=='Group')add(direct,'Birebir sohbetler');
- if(dmMode!=='Direct')add(groups,'Grup DM’leri');
- if(!matches&&!first.value)first.textContent=loadingDMs?'Sohbetler yükleniyor…':q?'Eşleşme bulunamadı':dmMode==='Group'?'Grup DM’i bulunamadı':'Sohbet bulunamadı';
- picker.selectedIndex=0;
- if(old&&[...picker.options].some(o=>o.value===old))picker.value=old;
- el('hint').textContent=[q?matches+' eşleşme':'',groups.length?'Kişi sayısına sen de dahilsin.':'',loadingDMs,...dmWarnings].filter(Boolean).join(' ');
- el('groupNote').textContent=access?.note||'';
-}
-for(const mode of ['All','Direct','Group'])el('dm'+mode).onclick=()=>{
- if(busy||dmMode===mode)return;
- dmMode=mode;drawDMs();reset();
-};
-el('dmSearch').oninput=()=>{if(!busy){drawDMs();reset()}};
-async function loadSources(){
- if(busy)return;
- const epoch=++dmEpoch;
- busy=true;stop=false;sources.clear();dmWarnings.clear();access=null;
- loadingDMs='Slack sohbetlerin yükleniyor…';drawDMs();reset();el('dmProgress').hidden=false;el('stop').hidden=true;
- const queue=[];
- let wait=0,delays=0;
- try{
-   do{
-     if(wait){
-       if(++delays>3)throw Error('Slack kotası doldu.');
-       loadingDMs='Slack kotası doldu. Gruplar '+wait+' saniye sonra yeniden denenecek.';
-       el('hint').textContent=loadingDMs;await pause(wait*1000);
-       if(epoch!==dmEpoch)return;
-     }
-     const batch=queue.shift();
-     const result=await api({action:'listDMs',batch});
-     if(epoch!==dmEpoch)return;
-     access=result.access;
-     for(const src of result.sources)sources.set(src.entry.id,src);
-     if(result.warning)dmWarnings.add(result.warning);
-     queue.unshift(...(result.batches||[]));wait=result.wait||0;
-     loadingDMs=queue.length?'Diğer grup DM’leri yükleniyor…':'';
-     el('hint').textContent=loadingDMs;
-   }while(queue.length);
- }catch(err){
-   dmWarnings.add(err.message+' Listeyi yenilemeyi dene.');sources.clear();
- }finally{
-   if(epoch===dmEpoch){
-     loadingDMs='';busy=false;el('dmProgress').hidden=true;drawDMs();describe();update();
-     if(!sources.size)el('source').disabled=true;
-   }
- }
-}
-function describe(){
- const e=current()?.entry;
- el('target').textContent=(e?.permission?e.permission+' · ':'')+(!e?(dmMode==='Group'?'Üyesi olduğun grup DM’leri yalnızca senin listende görünür.':'Listeden bir sohbet seç.'):
- e.self?'Hedef · Kendi ClickUp sohbetin':e.group&&!access?.history?'Grup DM’i · Sen, '+e.label+'. Yalnızca listeleme izni var.':
- (e.group?'Grup DM’i · Sen, '+e.label:'Birebir DM · '+e.label)+'. Onayladığında aynı katılımcıların ClickUp sohbeti kullanılır veya yenisi oluşturulur. Katılımcılar bildirim alabilir.');
-}
-el('source').onchange=reset;
-el('refresh').onclick=loadSources;
-async function api(data){
- if(['preview','send','checkImage','confirmImage'].includes(data.action)){
-   if(!current())throw Error('Önce sohbet seç.');
-   data.source=current();
- }
- for(let attempt=0;attempt<4;attempt++){
-   const r=await fetch('/api',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
-   let j;
-   try{j=await r.json()}catch{throw Error('Worker yanıtı okunamadı. HTTP '+r.status)}
-   if(r.ok)return j;
-   if(r.status!==429||attempt===3||!j.wait||!busy||data.batch)throw Error(j.error||'İstek tamamlanamadı.');
-   for(let n=Math.ceil(j.wait);n>0;n--){
-    if(stop)throw Error('İşlem durduruldu.');
-    message('API kotası doldu. '+n+' saniye sonra yeniden denenecek.');await pause(1000);
-   }
- }
-}
-async function start(){
- try{
-  const j=await api({action:'status'});
-  el('catalogConsent').checked=j.inventory;el('optin').hidden=j.ready;el('slack').disabled=j.slack;el('clickup').disabled=!j.slack||j.ready;
-  el('logout').hidden=!j.slack;el('range').hidden=!j.ready;
-  el('shell').dataset.state=j.ready?'ready':j.slack?'slack':'start';
-  el('intro').hidden=!!j.ready;
-  el('connections').hidden=!!j.ready;
-  el('workArea').hidden=!j.ready;
-  el('connected').hidden=!j.ready;
-  el('accountTitle').textContent=j.ready?'Hesaplarım':j.slack?'ClickUp hesabını bağla':'Hesaplarını bağla';
-  if(j.slack)el('slack').textContent='✓ Bağlı';
-  if(j.ready)el('clickup').textContent='✓ ClickUp bağlı';
-  el('dmConsentNote').hidden=j.ready;
-  el('connectOnly').hidden=!j.slack||j.ready||!j.vault;
-  if(!j.vault&&!j.ready)el('clickup').textContent='ClickUp’ı bağla';
-  el('clickup').dataset.consent=j.vault?'yes':'no';
-  paintAccess(j);
-  el('who').textContent=j.email?(j.email+(j.ready?' · '+j.workspace:'')):'Her iki hesap için de aynı @'+el('who').dataset.domain+' adresini kullan.';
-  if(j.ready){
-   el('center').hidden=false;
-   el('boardLabel').textContent=j.admin?'Kanal aktarımları':'Verdiğim izinler';
-   await refreshBoard();if(!j.vault)notice('Kanal işlemleri için Worker’a MIGRATION_KEY eklenmeli.',true);
-   el('range').hidden=true;
-  }
-  if(j.message)accountMessage(j.message,true);
-  else if(j.slack&&!j.ready)el('clickCaption').textContent='Bağlantı bekliyor';
- }catch(e){message(e.message,true)}
-}
-for(const id of ['slack','clickup','connectOnly','logout'])el(id).onclick=async()=>{
- const action=id==='connectOnly'?'clickup':id;
- const dmConsent=id==='clickup'&&el('clickup').dataset.consent==='yes';
- const button=el(id),label=button.textContent;
- button.disabled=true;button.textContent=action==='logout'?'Çıkılıyor…':'Bağlanıyor…';
- try{const j=await api({action,inventory:el('catalogConsent').checked,dmConsent,consentVersion});location.assign(j.url||'/')}
- catch(e){button.disabled=false;button.textContent=label;accountMessage(e.message,true)}
-};
-async function verifyGrant(button,id){
- if(busy||working||button.disabled)return;
- const original=button.textContent;
- button.disabled=true;button.textContent='Kontrol ediliyor…';
- const feedback=id?notice:accountMessage;
- try{
-  const r=await api({action:'verifyGrant',id});
-  feedback((id?'Kanal izni, Slack kanal erişimi ve ClickUp hesabı':'DM izni ve ClickUp hesabı')+' doğrulandı. Bitiş · '+localTime(r.expires));
- }catch(e){feedback(e.message,true)}
- finally{button.textContent=original;button.disabled=false}
-}
-el('verifyDM').onclick=()=>verifyGrant(el('verifyDM'));
-for(const [id,action] of [['allowDM','grantDM'],['revokeDM','revokeDM']])el(id).onclick=async()=>{
- if(busy||working)return;
- if(!confirm(action==='grantDM'?'Birebir ve grup DM’lerinde kendi mesajlarının, aynı sohbetin üyelerince senin ClickUp hesabından aktarılmasına 7 gün izin veriyor musun? ClickUp erişimin bu süre boyunca şifreli saklanır. Çıkış yapmak izni kaldırmaz. İzni istediğin zaman iptal edebilirsin.':'Ortak DM yazar iznini kaldırmak istiyor musun? Daha önce gönderilmiş mesajlar korunur.'))return;
- try{await api({action,approved:true,consentVersion});location.assign('/')}catch(e){message(e.message,true)}
-};
-const eligible=()=>items.filter(i=>!i.r.skip&&!i.done&&!i.review);
-const selected=()=>eligible().filter(i=>i.pick);
-function update(){
- const n=selected().length,total=eligible().length;
- el('send').disabled=busy||!n;el('send').textContent=n?n+(current()?.entry.self?' mesajı kendime aktar':' mesajı ortak DM’e aktar'):'Mesaj seç';
- el('all').checked=n>0&&n===total;el('all').indeterminate=n>0&&n<total;
- for(const id of ['all','clear','preview','count','limit','logout','allowDM','revokeDM','source','refresh','dmAll','dmDirect','dmGroup','dmSearch'])el(id).disabled=busy;
- el('preview').disabled=busy||!current()||!!(current().entry.group&&!access?.history);
- el('stop').hidden=!busy;el('rows').inert=busy;
-}
-function reset(){items=[];recipients='';describe();el('review').hidden=true;el('rows').replaceChildren();message('');update()}
-el('limit').onchange=()=>{reset();el('count').hidden=el('limit').value!=='custom'};
-el('count').oninput=reset;
-el('clear').onclick=reset;
-el('stop').onclick=()=>{stop=true;message('Devam eden istek bitince duracak…')};
-function reviewButtons(i){
- if(!i.card||!i.review||i.actions)return;
- const area=document.createElement('div'),again=document.createElement('button'),yes=document.createElement('button');
- area.className='row';again.textContent='Tekrar kontrol et';yes.textContent='ClickUp’ta gördüm';
- again.type=yes.type='button';
- const act=async manual=>{
-   if(busy)return;
-   if(manual&&!confirm('Bu mesajdaki tüm ekleri hedef ClickUp sohbetinde gördün mü? Sadece aktarım kaydı güncellenecek.'))return;
-   busy=true;update();el('stop').hidden=true;
-   try{
-    const j=await api({action:manual?'confirmImage':'checkImage',review:i.review,ts:i.r.ts,parent:i.r.parent,confirmed:manual});
-    i.note.textContent=i.result=j.status;
-    if(!j.pending){area.remove();i.review='';i.card.className='';if(i.r.deferred)i.note.textContent+=' Kalan ekler için yeniden önizle.'}
-    message(items.filter(x=>x.review).length+' mesaj kontrol bekliyor. Hiçbir dosya yeniden gönderilmedi.');
-   }catch(e){message(e.message,true)}
-   finally{busy=false;update()}
- };
- again.onclick=()=>act(false);yes.onclick=()=>act(true);
- area.append(again,yes);i.card.append(area);i.actions=area;i.card.className='waiting';
-}
-
-function paint(){
- const root=el('rows');root.replaceChildren();
- let start=0;
- function append(){
-  const end=Math.min(start+50,items.length);
-  for(;start<end;start++){
-   const i=items[start],r=i.r;
-   const card=document.createElement('article'),label=document.createElement('label'),box=document.createElement('input'),txt=document.createElement('pre'),note=document.createElement('small');
-   box.type='checkbox';box.checked=!!i.pick;box.disabled=!!r.skip||!!i.done||!!i.review;
-   box.onchange=()=>{i.pick=box.checked;update()};label.append(box,document.createTextNode(r.author+' · '+r.date+' TSİ'+r.thread));
-   const files=(r.files||[]).map(f=>(f.inline?'Görsel · ':'Dosya · ')+f.name+'  ·  '+(f.size>=1048576?(f.size/1048576).toFixed(2).replace('.',',')+' MiB':Math.ceil(f.size/1024)+' KiB'));
-   txt.textContent=r.skip||[r.text,...files].filter(Boolean).join('\\n');
-   note.textContent=i.result||(i.review?(r.deferred?'Önce bu görsel aktarımını doğrula. Ardından kalan '+r.deferred+' ek için yeniden önizle.':'Mesaj oluşturuldu. Ekleri kontrol et. Yeniden gönderilmeyecek.'):r.skip?'Atlandı':[
-     r.verify?'Sadece önceki gönderimi doğrula':r.only?'Önceki aktarım korunur. Yalnızca eksik dosyalar yeni mesaj olarak gider.':files.length?'Dosyalar tek mesajda gönderilecek.':'',
-     r.missing?r.missing+' ek kapsam dışında kalacak. '+r.reason:''].filter(Boolean).join(' '));
-   card.append(label,txt,note);root.append(card);i.box=box;i.note=note;i.card=card;reviewButtons(i);
-  }
-  if(start<items.length){
-   const more=document.createElement('button');more.textContent='Sonraki mesajları göster';
-   more.onclick=()=>{more.remove();append()};root.append(more);
-  }
- }
- append();
-}
-el('all').onchange=()=>{for(const i of eligible()){i.pick=el('all').checked;if(i.box)i.box.checked=i.pick}update()};
-el('preview').onclick=async()=>{
- if(busy)return;
- reset();
- const mode=el('limit').value;
- const n=mode==='all'?Infinity:Number(mode==='custom'?el('count').value:mode);
- if(mode!=='all'&&(!Number.isSafeInteger(n)||n<1))return message('Pozitif bir tam sayı gir.',true);
- busy=true;stop=false;update();
- try{
-  let before=null,mainCount=0;
-  const seen=new Set();
-  function collect(page){
-    const names=page.recipients.join(', ');
-    if(recipients&&recipients!==names)throw Error('Katılımcılar değişti. Yeniden önizle.');
-    recipients=names;
-    for(const r of page.rows){
-      if(seen.has(r.ts))continue;
-      seen.add(r.ts);items.push({r,pick:false,review:r.review});
-    }
-  }
-  do{
-   message(items.length+' kayıt okundu. Önizleme hazırlanıyor…');
-   const j=await api({action:'preview',remaining:n===Infinity?'all':n-mainCount,before});
-   mainCount+=j.rows.length;collect(j);
-   for(const parent of j.threads){
-     if(stop)break;
-     let cursor='',after='';
-     do{
-       message(items.length+' mesaj okundu. Yanıtlar alınıyor…');
-       const page=await api({action:'preview',parent,cursor,after,remaining:'all'});
-       collect(page);cursor=page.cursor;after=page.after;
-       if((cursor||after)&&!stop)await pause(1250);
-     }while((cursor||after)&&!stop);
-   }
-   before=j.next;
-   if(before && mainCount<n && !stop)await pause(1300);
-  }while(before && mainCount<n && !stop);
-  if(stop){reset();message('Önizleme durduruldu. Mesaj gönderilmedi.');return}
-  if(!current().entry.self)el('target').textContent=(current().entry.group?'ClickUp grup DM’i · ':'Ortak ClickUp DM’i · ')+recipients+'. Tüm katılımcılar geçmişi görebilir ve bildirim alabilir.';
-  items.sort((a,b)=>a.r.ts.localeCompare(b.r.ts));paint();el('review').hidden=!items.length;
-  const pending=items.filter(i=>i.review).length;
-  message(items.length+' kayıt okundu. '+eligible().length+' mesaj seçilebilir. '+(pending?pending+' mesaj kontrol bekliyor.':'Henüz gönderim yapılmadı.'));
- }catch(e){reset();message(e.message,true)}finally{busy=false;update()}
-};
-el('send').onclick=async()=>{
- const list=selected();
- const totalFiles=list.reduce((n,i)=>n+(i.r.verify?0:i.r.files?.length||0),0);
- if(busy||!list.length||!confirm(current().entry.label+' · '+list.length+' mesaj kontrol edilecek. '+(totalFiles?totalFiles+' dosya ClickUp’a yüklenecek. İçerikler zararlı yazılım veya hassas bilgi için taranmaz. ':'')+(current().entry.self?'Kişisel sohbetine aktarmak istiyor musun?':'Ortak DM katılımcıları · '+recipients+'. Gerekirse yeni DM oluşturulur. Her mesaj kendi gerçek yazarının hesabından gönderilir. İzni olmayan yazarın mesajı aktarılmaz. Katılımcılar bildirim alabilir. Aktarılsın mı?')))return;
- busy=true;stop=false;update();let done=0,prior=0;
- try{
-  let waiting=0,locked=0;
-  for(const i of list){
-   if(stop)break;
-   message((done+prior+waiting+locked+1)+' / '+list.length+' kontrol ediliyor…');
-   const j=await api({action:'send',share:!current().entry.self,ts:i.r.ts,parent:i.r.parent,rev:i.r.rev});
-   if(j.locked)locked++;else if(j.pending){waiting++;i.review=j.review;reviewButtons(i)}
-   else if(j.status.startsWith('Önceden'))prior++;else done++;
-   i.done=true;i.pick=false;i.result=j.status;
-   if(i.note)i.note.textContent=j.status;
-   if(i.box){i.box.checked=false;i.box.disabled=true}
-   if(done+prior+waiting+locked<list.length&&!stop)await pause(current().entry.self?1300:Math.max(3300,recipients.split(', ').length*1350));
-  }
-  message((stop?'Durduruldu. ':'Tamamlandı. ')+done+' yeni, '+prior+' önceden aktarılmış. '+(locked?locked+' kayıt için başka bir işlem var. Yeniden önizle. ':'')+(waiting?waiting+' mesaj kontrol bekliyor.':''));
- }catch(e){message(e.message+' Devam etmeden önce ClickUp’ı kontrol et.',true)}
- finally{busy=false;update()}
-};
-let inventoryRows=[];
-const states={none:'Talep edilmedi',requested:'Aktarım istendi',done:'İşlem bitti',closed:'İzin kapalı'};
-function paintInventory(){
- const q=el('findPrivate').value.toLocaleLowerCase('tr').trim(),filter=el('filterState').value;
- const rows=inventoryRows.filter(c=>(!filter||filter==='any'||filter===c.state)&&(!el('outside').checked||c.member===false)&&[c.label,...c.contacts].join(' ').toLocaleLowerCase('tr').includes(q));
- el('counts').textContent=rows.length+' / '+inventoryRows.length+' özel kanal · '+rows.filter(r=>r.state==='none').length+' talep bekliyor';
- const root=el('privateRows');root.replaceChildren();
- for(const c of rows){
-  const card=node('article',''),status=node('span',states[c.state]);
-  status.className='tag '+c.state;
-  card.append(status,node('strong',c.label+(c.archived?' · Arşiv':'')),node('small',c.member===null?'Üyelik bilinmiyor':c.member?'Üyesin':'Üye değilsin'));
-  if(c.contacts.length)card.append(node('small','Listeyi paylaşanlar · '+c.contacts.join(', ')));
-  card.append(node('small','Son kayıt · '+new Date(c.seen*1000).toLocaleString('tr-TR',{timeZone:'Europe/Istanbul'})+' TSİ'));
-  if(c.ids.length)card.append(btn('İzin kayıtlarına git',()=>{const a=el('job-'+c.ids[0]);if(a){a.scrollIntoView({block:'center'});a.focus()}},'light'));
-  root.append(card);
- }
- if(!rows.length)root.append(node('small','Bu filtreye uyan kayıt yok.'));
-}
-for(const key of ['filterState','outside','findPrivate'])el(key).oninput=paintInventory;
-async function changeInventory(remove){
- if(working||busy)return;
- const msg=remove?'Paylaştığın kanal listesi silinsin mi? Ayrı verdiğin aktarım izinleri korunur.':'Üyesi olduğun dahili özel Slack kanallarının adları ve arşiv durumu, iş e-postanla birlikte 7 gün boyunca geçiş yöneticilerine gösterilsin mi? Mesaj ve dosya alınmaz. Bu işlem aktarım izni vermez.';
- if(!confirm(msg))return;
- lockPanel(true);
- try{
-  const result=await api({action:remove?'dropIndex':'shareIndex',approved:true});
-  notice(remove?'Liste paylaşımın kaldırıldı.':result.count+' özel kanalın adı paylaşıldı. Aktarım talebi açılmadı.');
- }catch(e){notice(e.message,true)}
- finally{lockPanel(false);await refreshBoard()}
-}
-el('publishIndex').onclick=()=>changeInventory(false);
-el('dropIndex').onclick=()=>changeInventory(true);
-let channelList=[],running='',cancelJob=false,working=false;
-const approved=new Set();
-const notice=(t,err=false)=>{el('notice').className=err?'err':'';el('notice').textContent=t};
-function node(tag,t){const x=document.createElement(tag);x.textContent=t;return x}
-function btn(t,action,style=''){const b=node('button',t);b.type='button';b.className=style;b.onclick=action;return b}
-function lockPanel(flag){
- working=flag;
- for(const id of ['showBoard','showChannels','showDM','reload','logout','approve','publishIndex','dropIndex'])el(id).disabled=flag;
- el('approve').disabled=flag||!approved.size;
-}
-async function tab(id){
- if(busy||working)return;
- for(const name of ['Board','Channels','DM'])el('show'+name).setAttribute('aria-pressed',String(name===id));
- el('boardView').hidden=id!=='Board';el('channelsView').hidden=id!=='Channels';
- el('range').hidden=id!=='DM';reset();notice('');
- if(id==='DM'){await loadSources();return}
- dmEpoch++;
- if(id==='Board'){await refreshBoard();return}
- lockPanel(true);approved.clear();el('catalog').replaceChildren();el('query').value='';
- try{
-  notice('Slack ve ClickUp kanalları alınıyor…');
-  const data=await api({action:'channels'});
-  const norm=x=>x.trim().replace(/^#/,'').toLowerCase();
-  channelList=data.sources.map(src=>({src,match:data.targets.filter(x=>x.private===src.entry.private&&norm(x.label)===norm(src.entry.label)).length===1}));
-  renderCatalog();notice(channelList.length+' kanal listelendi. Eksik hedef, aktarım başlatıldığında oluşturulabilir.');
- }catch(e){channelList=[];notice(e.message,true)}finally{lockPanel(false)}
-}
-function grantCount(){el('approve').disabled=working||!approved.size;el('approve').textContent=approved.size?approved.size+' kanala 7 gün izin ver':'Kanal seç'}
-function renderCatalog(){
- const root=el('catalog');root.replaceChildren();const query=el('query').value.toLocaleLowerCase('tr');
- for(const {src,match} of channelList){
-  const e=src.entry;if(!e.label.toLocaleLowerCase('tr').includes(query))continue;
-  const row=node('label',''),b=node('input','');b.type='checkbox';b.checked=approved.has(src);
-  b.onchange=()=>{if(b.checked)approved.add(src);else approved.delete(src);grantCount()};
-  row.append(b,node('span',e.label+(e.archived?' · Arşiv':'')),node('small',(e.private?'Özel':'Açık')+' · '+(match?'Hedef bulundu':'Hedef kontrolü')));root.append(row);
- }
- grantCount();
-}
-el('query').oninput=renderCatalog;
-el('approve').onclick=async()=>{
- const chosen=[...approved];
- if(!chosen.length||working||!confirm(chosen.map(x=>x.entry.label).join(', ')+' için yöneticiye 7 gün aktarım başlatma izni verilsin mi? Çıkış yapmak izni kaldırmaz. Mevcut izinler uzatılmaz. Hedef yoksa aynı ad ve gizlilikle kanal açılabilir. Yazar adları ve izin durumu yöneticilere gösterilir. Tüm gerekli yazarlar izin verince yalnızca kendi yazdığın mesajlar ve ekler senin ClickUp hesabından ortak kanala gönderilir. İzni Takip sekmesinden kaldırabilirsin.'))return;
- lockPanel(true);el('catalog').inert=true;let n=0;
- try{
-  for(const source of chosen){
-   await api({action:'grant',source,approved:true,consentVersion,allowCreate:true});n++;approved.delete(source);
-  }
-  notice(n+' kanal için izin kaydı mevcut. Yönetici tarayabilir; diğer mesaj yazarlarının izinleri tamamlandığında aktarım başlayabilir. Mevcut izinlerin süresi uzatılmaz.');
- }catch(e){notice(n+' kanal kaydedildi. '+e.message,true)}
- finally{el('catalog').inert=false;lockPanel(false);renderCatalog()}
-};
-async function refreshBoard(){
- if(working||busy)return;
- lockPanel(true);
- try{
-  const {jobs,admin,index=[],meta,membershipKnown}=await api({action:'board'});
-  el('dropIndex').hidden=!meta;
-  el('publishIndex').textContent=meta?'Listemi güncelle':'Listeyi paylaş';
-  el('myIndex').textContent=meta?meta.count+' kanal · Paylaşım bitişi · '+localTime(meta.seen+604800):'Listen paylaşılmıyor.';
-  el('privateBoard').hidden=!admin;
-  if(admin){
-   inventoryRows=index;el('outside').disabled=!membershipKnown;
-   if(!membershipKnown)el('outside').checked=false;
-   el('memberWarning').textContent=membershipKnown?'':'Slack üyeliğin doğrulanamadı. Üyelik filtresi kapalı.';
-   paintInventory();
-  }
-  el('metrics').textContent=jobs.length?jobs.length+' izin kaydı   ·   '+jobs.filter(j=>j.active&&j.stage!=='done').length+' açık   ·   '+jobs.filter(j=>j.stage==='done').length+' tamamlanmış':'Henüz kayıt yok. Kanal izni ver sekmesinden bir kanal seçebilirsin.';
-  const root=el('jobs');root.replaceChildren();
-  for(const j of jobs){
-   const li=node('article',''),row=node('div',''),p=node('progress',''),info=node('small','');
-   li.id='job-'+j.id;li.tabIndex=-1;row.className='row';p.setAttribute('aria-label','İşlenen mesajlar');
-   function show(x){
-    p.max=Math.max(1,x.total||0);p.value=(x.done||0)+(x.skipped||0)+(x.review||0);
-    info.textContent=x.flag+' · '+(x.total||0)+' kayıt · '+(x.done||0)+' doğrulandı · '+(x.skipped||0)+' atlandı · '+(x.review||0)+' kontrol gerekli';
-   }
-   show(j);
-   li.append(node('strong',j.label+' · '+(j.priv?'Özel':'Açık')+(j.mine?' · Benim iznim':'')),node('small',j.active?'İzin bitişi · '+localTime(j.expiry):'Yetki kapalı'),p,info,row);
-   if(admin&&j.scanned){
-    const status=node('div','');status.className='shareBox';
-    status.append(node('strong','Yazar izinleri · '+j.authorized+'/'+j.required));
-    status.append(node('small',j.ready?'İzin kayıtları tamam. Aktarım öncesi tüm yazar hesapları doğrulanacak.':'Eksik, süresi dolmuş veya geçmişi kapsamayan kanal izni var. Aktarım başlatılamaz.'));
-    for(const a of j.authors||[])status.append(node('small',(a.allowed?'✓ İzin var · ':'○ İzin bekleniyor · ')+a.name+' · '+a.messages+' mesaj'));
-    if(!j.required)status.append(node('small','Yeni aktarılacak uygun mesaj yazarı yok.'));
-    li.append(status);
-   }
-   if(admin&&j.active&&j.stage!=='done'){
-    let action=j.scanned?'send':'scan';
-    const run=async(mode)=>{
-     const sending=mode==='send';
-     if(working||sending&&!j.ready)return;
-     if(!confirm(sending?j.label+' kanalındaki uygun mesajlar kendi yazarlarının hesaplarından gönderilecek. Gerekirse aynı ad ve gizlilikle yeni kanal açılır. Bildirim gidebilir. Önceki aktarımlar tekrar gönderilmez. Onaylıyor musun?':j.label+' geçmişini yazar izinleri için tara. Mesaj içeriği gösterilmez veya gönderilmez.'))return;
-     lockPanel(true);running=j.id;cancelJob=false;startJob.hidden=true;retry.hidden=true;stopJob.hidden=false;
-     try{
-      while(!cancelJob){
-       const v=await api({action:'step',id:j.id,mode,confirmed:true,create:sending});show(v);
-       if(mode==='rescan')mode='scan';
-       if(v.halt||cancelJob)break;
-       for(let n=v.wait||4;n>0&&!cancelJob;n--)await pause(1000);
+  // Runs without a browser: continues started transfers, then cleans up expired permissions.
+  async scheduled(event,env){
+    const db=env.DB,last=Number(await init(db).then(()=>getMeta(db,'cron'))||0),t=now();
+    await setMeta(db,'cron',t);
+    if(last&&t>last)await setMeta(db,'every',t-last);
+    if(Number(await getMeta(db,'purged')||0)<t-600){await purge(db);await setMeta(db,'purged',t)}
+    if(vaultReady(env)&&env.SLACK_TEAM_ID)await runAll(env,/^\*(\/1)? \* \* \* \*$/.test(event?.cron||'* * * * *')?52000:240000);
+  },
+  async fetch(req,env,ctx){
+    const url=new URL(req.url),p=url.pathname,nonce=rand();
+    const brand=branding(env);
+    const headers={'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Frame-Options':'DENY',
+      'Strict-Transport-Security':'max-age=31536000','Cross-Origin-Opener-Policy':'same-origin','Permissions-Policy':'camera=(), microphone=(), geolocation=()',
+      'Content-Security-Policy':"default-src 'none'; img-src data: "+brand.origin+"; font-src data:; script-src 'nonce-"+nonce+"'; style-src 'nonce-"+nonce+"'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"};
+    const json=(j,status=200)=>Response.json(j,{status,headers});
+    const back=()=>new Response(null,{status:303,headers:{...headers,Location:'/'}});
+    const callback=req.method==='GET'&&['/callback/slack','/callback/clickup'].includes(p);
+    let phase='Ayarlar',session;
+    try{
+      cfg(env);
+      check(url.protocol==='https:'&&url.origin===env.APP_ORIGIN,'APP_ORIGIN ayarını kontrol et. Sonda / kullanma.');
+      if(req.method==='GET'&&p==='/'&&!url.search)return new Response(page(nonce,brand),{headers:{...headers,'Content-Type':'text/html;charset=UTF-8'}});
+      const s=session=await openCookie(req,env);
+      if(callback){
+        phase=p.endsWith('/slack')?'Slack OAuth':'ClickUp OAuth';
+        const fresh=await exchange(env,s,p.split('/')[2],url.searchParams);
+        if(fresh.ct){
+          await init(env.DB);
+          fresh.login=rand();
+          await recordLogin(env.DB,fresh);
+          await arrived(env.DB,fresh);
+          if(s.rotation)await storeRotation(env,fresh,s.rotation);
+          if(s.dmConsent===consentVersion)try{await grantDM(env,fresh);await wakeDMs(env.DB,scopeOf(fresh),fresh.uid)}catch{fresh.error='DM izni kaydedilemedi. İzni tekrar ver.'}
+          if(s.inventory===true)try{await shareIndex(env,{...fresh,st:s.st})}catch{fresh.error='Kanal adları paylaşılamadı. Kanallar sekmesinden yeniden deneyebilirsin.'}
+        }
+        phase+=' • Oturum kaydı';
+        headers['Set-Cookie']=await seal(env,fresh);
+        return back();
       }
-     }catch(e){notice(e.message,true)}
-     finally{running='';lockPanel(false);await refreshBoard()}
-    };
-    const startJob=btn(j.scanned?(j.done?'Aktarıma devam et':'Aktarımı başlat'):'Yazar izinlerini tara',()=>run(action));
-    startJob.disabled=j.scanned&&!j.ready;
-    const retry=btn('Yeniden tara',()=>run('rescan'),'light');retry.hidden=!j.scanned;
-    const stopJob=btn('Duraklat',async()=>{
-     if(running!==j.id)return;
-     cancelJob=true;
-     try{await api({action:'pause',id:j.id});notice('Yeni adımlar durduruldu. Başlamış istek tamamlanabilir.')}catch(e){notice(e.message,true)}
-    },'light');stopJob.hidden=true;row.append(startJob,retry,stopJob);
-   }
-   if(j.mine&&j.active){
-    const verify=btn('İzni doğrula',()=>verifyGrant(verify,j.id),'light');
-    row.append(verify);
-   }
-   if(j.mine&&j.active)row.append(btn('İzni kaldır',async()=>{
-    if(!confirm('Bu kanala verdiğin izin silinsin mi? Gönderilmiş mesajlar kalır.'))return;
-    try{await api({action:'revoke',id:j.id});if(j.id===running)cancelJob=true;notice('İzin ve saklanan erişim bilgileri kaldırıldı.');await refreshBoard()}catch(e){notice(e.message,true)}
-   },'danger'));
-   root.append(li);
+      if(req.method!=='POST'||p!=='/api'||url.search||req.headers.get('Origin')!==url.origin||
+         req.headers.get('Content-Type')!=='application/json'||Number(req.headers.get('Content-Length')||0)>65536)return json({error:'İstek reddedildi.'},403);
+      const input=JSON.parse(await readBody(req,65536)),action=input.action;
+      phase='Oturum';
+      if(action==='logout'){
+        if(s.login){
+          await init(env.DB);
+          await env.DB.prepare('DELETE FROM mc_login WHERE space=? AND actor=? AND login=?').bind(scopeOf(s),s.uid,s.login).run();
+          if(s.rot)await purge(env.DB).catch(()=>{});
+        }
+        headers['Set-Cookie']=clearCookie;
+        return json({ok:true});
+      }
+      await init(env.DB);
+      if(s.login){
+        const live=await env.DB.prepare('SELECT 1 AS ok FROM mc_login WHERE space=? AND actor=? AND login=? AND expires>?').bind(scopeOf(s),s.uid,s.login,now()).first();
+        if(!live){
+          headers['Set-Cookie']=clearCookie;
+          if(action==='status')return json({slack:false,ready:false,dmPermission:false,vault:vaultReady(env)});
+          return json({error:'Oturum kapatıldı. Yeniden bağlan.'},401);
+        }
+      }
+      const {team,workspace}=spaces(env);
+      const auth=!!(s.st||s.rot)&&s.team===team&&allowed(env,s.email),ready=!!(auth&&s.ct&&s.workspace===workspace&&s.session&&s.login);
+      if(action==='status')return json(await status(env,s,auth,ready));
+      if(action==='slack'||action==='clickup'){
+        check(action==='slack'||auth&&!ready,'Önce Slack hesabını bağla.');
+        if(action==='clickup'&&input.dmConsent===true)check(input.consentVersion===consentVersion,'Yeni izin koşulları için sayfayı yenile.');
+        const state=rand(),until=now()+600;
+        const keep=action==='slack'?{inventory:input.inventory===true}:{inventory:input.inventory===true,dmConsent:input.dmConsent===true?consentVersion:null,uid:s.uid,st:s.st,rotation:s.rotation,canFiles:s.canFiles,groups:s.groups,groupRead:s.groupRead,email:s.email,team};
+        headers['Set-Cookie']=await seal(env,{...keep,provider:action,state,until,exp:until});
+        return json({url:authURL(env,action,state)});
+      }
+      if(!ready)return json({error:'Oturum süresi doldu. Yeniden bağlan.'},401);
+      phase='İşlem';
+      return json(await act(env,s,input,ctx));
+    }catch(e){
+      if(!(e instanceof Stop))console.error(JSON.stringify({level:'error',code:'request',phase,text:String(e?.message).slice(0,200)}));
+      const error=e instanceof Stop?e.message:platformLimit(e)?'Cloudflare’in tek çalıştırmadaki istek sınırı doldu. Worker’ın Workers Paid planında olduğunu kontrol et.':phase+' • Beklenmeyen hata. Yeniden dene.';
+      if(callback&&url.origin===env.APP_ORIGIN&&env.SESSION_SECRET?.length>=32){
+        const keep=p==='/callback/clickup'&&session?.provider==='clickup'&&session.state&&session.state===url.searchParams.get('state')&&session.until>now()&&
+          session.st&&session.team===spaces(env).team&&allowed(env,session.email);
+        const saved=keep?{uid:session.uid,team:session.team,email:session.email,st:session.st,rotation:session.rotation,canFiles:session.canFiles,groups:session.groups,groupRead:session.groupRead,exp:session.exp}:{exp:now()+180};
+        headers['Set-Cookie']=await seal(env,{...saved,error});
+        return back();
+      }
+      return json({error,wait:e.wait||e.again||0},e.wait?429:400);
+    }
   }
- }catch(e){notice(e.message,true);el('metrics').textContent='Kayıtlar alınamadı.'}
- finally{lockPanel(false)}
-}
-el('reload').onclick=async()=>{
- if(working||busy)return;
- try{
-  const j=await api({action:'status'});
-  if(!j.ready){location.replace('/');return}
-  paintAccess(j);await refreshBoard();
- }catch(e){notice(e.message,true)}
 };
-for(const mode of ['Board','Channels','DM'])el('show'+mode).onclick=()=>tab(mode);
-
-start();
-</script></body></html>`}

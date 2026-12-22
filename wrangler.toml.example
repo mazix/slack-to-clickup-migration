@@ -13,6 +13,7 @@ CLICKUP_WORKSPACE_ID = "REPLACE_WITH_WORKSPACE_ID"
 SLACK_CLIENT_ID = "REPLACE_WITH_CLIENT_ID"
 CLICKUP_CLIENT_ID = "REPLACE_WITH_CLIENT_ID"
 MIGRATION_ADMINS = "admin@example.org"
+MIGRATION_OWNER = "admin@example.org"
 ENABLE_GROUP_DMS = "list"
 
 [[d1_databases]]
@@ -20,5 +21,9 @@ binding = "DB"
 database_name = "migration-center"
 database_id = "REPLACE_WITH_D1_ID"
 
+# Every minute. This is what moves messages while nobody has the page open.
 [triggers]
-crons = ["*/15 * * * *"]
+crons = ["* * * * *"]
+
+[observability]
+enabled = true

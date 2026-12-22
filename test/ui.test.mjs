@@ -1,0 +1,146 @@
+// The interface as the Worker serves it, clicked through against simulated Slack and ClickUp.
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {world,ts,clock,approval,file,png} from './sim.mjs';
+import {visit} from './dom.mjs';
+
+const read=name=>readFileSync(new URL('../'+name,import.meta.url),'utf8');
+const people=()=>({U1:{email:'u1@example.org',cu:'1',name:'Ada Yılmaz'},U2:{email:'u2@example.org',cu:'2',name:'Baran Koç'},U3:{email:'u3@example.org',cu:'3',name:'<img src=x>'},UX:{email:'cem@example.org',name:'Cem',deleted:true}});
+const say=(n,user,text,more)=>({ts:ts(n),user,text,...more});
+function office(vars){
+  const w=world(people(),vars);
+  w.slack.C1={id:'C1',name:'genel',members:['U1','U2','U3']};w.history.C1=Array.from({length:30},(_,i)=>say(i+1,'U'+(i%3+1),'m'+i));
+  w.slack.C2={id:'C2',name:'satış',members:['U1','U2']};w.history.C2=[say(1,'U1','a'),say(2,'U2','b')];
+  w.slack.C3={id:'C3',name:'gizli',priv:true,members:['U1']};w.history.C3=[say(1,'U1','g')];
+  w.slack.D1={id:'D1',members:['U1','U2']};w.history.D1=[say(1,'U1','selam'),say(2,'U2','merhaba')];
+  return w;
+}
+// Follows the redirect to the provider and back, then opens the page again.
+async function authorize(w,c,ui,id){
+  const url=new URL(ui.redirect),slack=url.hostname==='slack.com';
+  const r=await c.request('/callback/'+(slack?'slack':'clickup')+'?code='+(slack?id:w.users[id].cu)+'&state='+url.searchParams.get('state'));
+  assert.equal(r.status,303);
+  return visit(c);
+}
+
+test('a first visit: two accounts, an equal choice about direct messages, and a remembered wish',async()=>{
+  const w=office(),c=w.client('U2');let ui=await visit(c);
+  assert.match(ui.text(),/Slack’ten ClickUp’a geçiyoruz/);assert.equal(ui.find('button',/ClickUp|DM izniyle/).length,0,'one step at a time');
+  await ui.check(/Özel kanallarımın adlarını/);await ui.click(/Slack’i bağla/);ui=await authorize(w,c,ui,'U2');
+  assert.match(ui.text(),/Slack bağlandı/);assert.equal(ui.find('label',/Özel kanallarımın/)[0].all().find(n=>n.tag==='input').checked,true);
+  const [yes,no]=[/Evet, DM izniyle bağla/,/Hayır, yalnızca bağla/].map(t=>ui.find('button',t)[0]);
+  assert.equal(yes.attributes.class,no.attributes.class,'neither answer is pushed');
+  await ui.click(/Hayır, yalnızca bağla/);ui=await authorize(w,c,ui,'U2');
+  assert.match(ui.text(),/Senden .* adım bekleniyor/);assert.equal(w.get('SELECT COUNT(*) n FROM mc_dm_grants').n,0);assert.equal(w.get('SELECT COUNT(*) n FROM mc_index').n,1);
+  assert.equal(w.shown().length,0);assert.doesNotMatch(ui.text('nav'),/Kanallar|Kişiler|Kayıtlar/);
+});
+
+test('an employee reads the terms, can still say no, and approves everything that waits in one go',async()=>{
+  const w=office(),a=await w.client('U1').login();await a.allow('#genel','#satış');await w.cron(2);
+  await a.op('#genel','start');await a.op('#satış','start');await w.cron(1);
+  const ui=await visit(await w.client('U2').login());
+  assert.match(ui.text(),/2 kanal senin iznini bekliyor: #genel, #satış/);
+  await ui.click(/2 kanala izin ver/);
+  const terms=ui.text('box');for(const part of [/7 gün/,/izin süresince yazılan yeni mesajlar/,/Ayrılan veya giriş yapamayan yazarların/,/şifreli saklanır/,/İstediğin an kaldırabilirsin/])assert.match(terms,part);
+  await ui.click(/Vazgeç/,'box');assert.equal(ui.el('box').open,false);assert.equal(w.get("SELECT COUNT(*) n FROM mc_jobs WHERE actor='U2'").n,0);
+  await ui.click(/2 kanala izin ver/);await ui.click(/^İzin ver$/,'box');
+  assert.match(ui.text('toasts'),/2 kanala izin verildi/);assert.match(ui.text(),/Şu anda senden izin bekleyen kanal yok/);
+  await w.cron(2);assert.equal(w.move('#satış').stage,'done','approval alone was enough');
+  await ui.advance(20000);await ui.go('izinler');assert.match(ui.text(),/#genelDiğer yazarların izni bekleniyor\. Bitiş/);assert.match(ui.text(),/#satışBitti\. Bitiş/);
+});
+
+test('the owner starts what is ready, sees it arrive, and is told what still blocks closing Slack',async()=>{
+  const w=office(),a=await w.client('U1').login(),b=await w.client('U2').login(),e=await w.client('U3').login();
+  await a.allow('#genel','#satış');await b.allow('#genel','#satış');await e.allow('#genel');await w.cron(2);
+  const ui=await visit(a);
+  assert.match(ui.text(),/Geçişin %0’ı tamam/);await ui.click(/2 hazır kanalı başlat/);await ui.click(/Aktarımı başlat/,'box');
+  for(let i=0;i<40&&w.all("SELECT 1 FROM mc_moves WHERE stage!='done'").length;i++)await ui.advance(7000);
+  await ui.advance(7000);await ui.advance(7000);
+  assert.equal(w.shown().length,32,'an open page is enough, no cron ran');assert.match(ui.text(),/Bütün kanallar ClickUp’ta/);
+  assert.match(ui.text(),/Slack’te0mesaj/);assert.match(ui.text(),/ClickUp’ta32mesaj/);
+  assert.match(ui.text(),/1 kanala henüz kimse izin vermedi/);assert.match(ui.text(),/3 kişi henüz sohbetlerini taşımadı/);
+  await ui.go('kanallar');assert.match(ui.text(),/Henüz izin verilmemiş kanallar.*#gizli/);
+  await ui.go('kisiler');assert.match(ui.text(),/<img src=x>/,'names stay text');await ui.click(/Hatırlat/);assert.match(ui.copied[0],/Merhaba .*“Sohbetler”/s);
+  await ui.go('kayitlar');assert.match(ui.text(),/#genel Aktarım başlatıldı/);
+});
+
+test('an administrator who is not the owner is offered only what they may do',async()=>{
+  const w=office({MIGRATION_ADMINS:'u1@example.org,u2@example.org',MIGRATION_OWNER:'u1@example.org'}),a=await w.client('U1').login(),b=await w.client('U2').login();
+  w.users.G={email:'dis@musteri.com',cu:'9',name:'Müşteri'};w.channels.g={id:'g',type:'CHANNEL',name:'satış',visibility:'PUBLIC',members:['1','2','9']};
+  w.history.C3.push(say(2,'U1','ek',{files:[file(w,'F1','x.pdf','application/pdf',png,{gone:true})]}));
+  await a.allow('#satış','#gizli');await b.allow('#satış');await w.cron(1);for(const c of ['#satış','#gizli'])await a.op(c,'start');await w.cron(2);
+  const boss=await visit(a),other=await visit(b);
+  assert.match(boss.text(),/Senden karar bekleyenler/);assert.deepEqual([...new Set(boss.find('button',/^(Onayla|İncele)$/).map(n=>n.textContent))].sort(),['Onayla','İncele']);
+  assert.doesNotMatch(other.text(),/Senden karar bekleyenler/);assert.equal(other.find('button',/^(Onayla|İncele)$/).length,0);
+  await other.go('kanallar');assert.equal(other.find('button',/^(Onayla|İncele)$/).length,0);await other.click(/^#satış/);assert.match(other.text(),/Buna geçiş sorumlusu karar verir/);assert.equal(other.find('label',/harici üyeleri onayla/)[0].all().find(n=>n.tag==='input').disabled,true);
+});
+
+test('private conversations move in the background, and the page explains when the seven days are over',async()=>{
+  const w=office(),a=await w.client('U1').login(),ui=await visit(a);
+  await ui.go('sohbetler');assert.match(ui.text(),/Baran Koçİzni bekleniyor: Baran Koç/);
+  await ui.check(/^Baran Koç/);await ui.click(/1 sohbeti taşı/);assert.match(ui.text('box'),/en çok 7 gün şifreli saklanır/);
+  await ui.click(/Aktarımı başlat/,'box');await w.cron(1);await ui.advance(20000);
+  assert.match(ui.text(),/İzin bekleniyor: Baran Koç/);assert.equal(w.shown().length,0);
+  clock.t+=604800;await w.cron(12);
+  const again=await visit(await w.client('U1').login());assert.match(again.text(),/1 sohbetin aktarımı durdu/);
+  await again.go('sohbetler');assert.match(again.text(),/7 günlük aktarım iznin bitti/);
+  await again.click(/^Yeniden izin ver$/);await again.check(/İzin vermeyenlerin mesajlarını/,true,'box');await again.click(/Aktarımı başlat/,'box');
+  await w.cron(3);assert.equal(w.move('Baran Koç').stage,'done');assert.equal(w.shown().length,2);
+});
+
+test('single messages: the preview shows the destination, sends only what is ticked',async()=>{
+  const w=office(),a=await w.client('U1').login();await (await w.client('U2').login()).api('grantDM',approval);
+  const ui=await visit(a);await ui.go('sohbetler');await ui.click(/Mesaj seç/);await ui.click(/Mesajları göster/,'box');
+  assert.match(ui.text('box'),/Gideceği yer: u1@example\.org, u2@example\.org/);assert.match(ui.text('box'),/merhaba/);
+  await ui.check(/Ada Yılmaz/,true,'box');await ui.click(/1 mesajı gönder/,'box');
+  assert.match(ui.text('box'),/Gönderildi ve doğrulandı/);assert.deepEqual(w.shown().map(m=>m.content.split('\n')[1]),['selam']);
+});
+
+test('an outage is shown and passes, an ended session leads back to the sign-in',async()=>{
+  const w=office(),a=await w.client('U1').login(),ui=await visit(a),DB=w.env.DB;
+  w.env.DB={...DB,batch:async()=>{throw Error('D1_ERROR: network')}};await ui.advance(30000);assert.match(ui.text(),/yeniden denenecek/);
+  w.env.DB=DB;await ui.advance(30000);assert.doesNotMatch(ui.text(),/yeniden denenecek/);
+  clock.t+=604800;await ui.advance(30000);assert.equal(ui.reloaded,true);
+});
+
+test('the page has no inline styles, no markup from strings and nothing left to fill in',async()=>{
+  const w=office(),{html,script}=await visit(w.client('U1')),r=await w.client('U1').request('/');
+  assert.doesNotMatch(html,/\{\{[a-z]+\}\}/);assert.doesNotMatch(script,/innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(/);
+  assert.doesNotMatch(html.replace(script,''),/\sstyle="|\son[a-z]+="/);
+  assert.doesNotMatch(html,/https?:\/\/(?!github\.com\/Dicotype|www\.w3\.org)[a-z0-9.-]+\.(?:com|org|net|io)\/[^"'\s]*\.(?:css|js|woff2?)/,'nothing is loaded from elsewhere');
+  const csp=r.headers.get('content-security-policy');for(const part of ["default-src 'none'","font-src data:","connect-src 'self'","base-uri 'none'","frame-ancestors 'none'"])assert.ok(csp.includes(part),part);
+});
+
+// preview.html would silently drift from the product if its sample answers had another shape.
+test('the sample company answers like the Worker',async()=>{
+  const w=office({MIGRATION_ADMINS:'u1@example.org'});
+  w.history.C1.push(say(40,'U1','dosya',{files:[file(w,'F1','x.pdf','application/pdf',png,{gone:true})]}));
+  const a=await w.client('U1').login(true),b=await w.client('U2').login();
+  w.slack.C8={id:'C8',name:'açık',members:['U1']};w.slack.C9={id:'C9',name:'ortak-gizli',priv:true,members:['U2']};
+  await a.allow('#genel','#satış','#gizli');await b.allow('#satış');await b.api('shareIndex',{approved:true});
+  await w.cron(2);await a.op('#satış','start');await a.op('#genel','options',{archive:true});await a.op('#genel','start');
+  await a.api('moveDMs',{...approval,sources:(await a.dms()).filter(x=>x.entry.id==='D1')});await w.cron(3);
+  w.history.D1.push(say(9,'U1','ek',{files:[file(w,'F2','plan.pdf','application/pdf',png)]}));
+  const D1=(await a.dms()).find(x=>x.entry.id==='D1'),genel=w.move('#genel').id;
+  const page={};new Function('globalThis',read('src/ui/demo.js'))(page);
+  const demo=page.demo.act,sample=demo.board().channels.find(m=>m.stats.fix).id;
+  const paths=(x,at='')=>Array.isArray(x)?x.flatMap(v=>paths(v,at+'[]')):x&&typeof x==='object'?Object.entries(x).flatMap(([k,v])=>[at+'.'+k,...paths(v,at+'.'+k)]):[];
+  const same=(name,real,mine)=>{
+    const clean=p=>[...new Set(paths(p))].filter(k=>!/\.(why|opts|people)\./.test(k)).sort(),{http,...answer}=real;
+    assert.equal(answer.error,undefined,name+' '+answer.error);
+    const missing=clean(answer).filter(k=>!clean(mine).includes(k)),extra=clean(mine).filter(k=>!clean(answer).includes(k));
+    // A list that happens to be empty on one side says nothing about its items.
+    const open=(k,other)=>{
+      const seen=clean(other);
+      for(let i=k.indexOf('[]');i>=0;i=k.indexOf('[]',i+2))if((!i||seen.includes(k.slice(0,i)))&&!seen.some(o=>o.startsWith(k.slice(0,i)+'[]')))return true;
+      return false;
+    };
+    assert.deepEqual([missing.filter(k=>!open(k,mine)),extra.filter(k=>!open(k,answer))],[[],[]],name);
+  };
+  same('status',await a.api('status'),demo.status());same('board',await a.api('board'),{...demo.board(),needs:[{entry:{id:'',label:'',channel:true,private:true,archived:true,shared:true},proof:'',n:1}],dms:(page.demo.show('staff',2),demo.board().dms),dm:demo.board().dm,index:null});
+  page.demo.show('owner',2);
+  for(const action of ['people','events','coverage','channels'])same(action,await a.api(action),demo[action]({}));
+  same('listDMs',await a.api('listDMs'),demo.listDMs());same('issues',await a.api('issues',{id:genel}),demo.issues({id:sample}));
+  same('targets',await a.api('targets',{id:genel}),demo.targets());same('preview',await a.api('preview',{source:D1,remaining:'all'}),demo.preview({source:demo.listDMs().sources[1],remaining:'all'}));
+});

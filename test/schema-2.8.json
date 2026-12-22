@@ -1,0 +1,20 @@
+[
+ "CREATE TABLE IF NOT EXISTS mc_author_checks(job TEXT,actor TEXT,grant_id TEXT,PRIMARY KEY(job,actor))",
+ "CREATE TABLE IF NOT EXISTS mc_author_rows(job TEXT,ts TEXT,actor TEXT NOT NULL,label TEXT NOT NULL,email TEXT NOT NULL,PRIMARY KEY(job,ts))",
+ "CREATE TABLE IF NOT EXISTS mc_author_scan(job TEXT PRIMARY KEY,complete INTEGER NOT NULL DEFAULT 0)",
+ "CREATE TABLE IF NOT EXISTS mc_create(space TEXT,source TEXT,stamp INTEGER,PRIMARY KEY(space,source))",
+ "CREATE TABLE IF NOT EXISTS mc_dm_grants(space TEXT NOT NULL,actor TEXT NOT NULL,login TEXT NOT NULL,expires INTEGER NOT NULL,secret TEXT NOT NULL,PRIMARY KEY(space,actor))",
+ "CREATE TABLE IF NOT EXISTS mc_index(space TEXT,actor TEXT,email TEXT,items TEXT,seen INTEGER,PRIMARY KEY(space,actor))",
+ "CREATE TABLE IF NOT EXISTS mc_jobs(id TEXT PRIMARY KEY,space TEXT NOT NULL,actor TEXT NOT NULL,source TEXT NOT NULL,label TEXT NOT NULL,priv INTEGER NOT NULL,secret TEXT,expiry INTEGER,cutoff TEXT,target TEXT,roster TEXT,stage TEXT,marker TEXT,flag TEXT,lease TEXT,until INTEGER,updated INTEGER)",
+ "CREATE TABLE IF NOT EXISTS mc_login(space TEXT,actor TEXT,login TEXT,expires INTEGER,PRIMARY KEY(space,actor,login))",
+ "CREATE TABLE IF NOT EXISTS mc_queue(job TEXT,ts TEXT,parent TEXT,thread TEXT,state TEXT,PRIMARY KEY(job,ts))",
+ "CREATE TABLE IF NOT EXISTS mc_slack_links(job TEXT PRIMARY KEY,ref TEXT NOT NULL)",
+ "CREATE TABLE IF NOT EXISTS mc_slack_tokens(ref TEXT PRIMARY KEY,space TEXT NOT NULL,actor TEXT NOT NULL,secret TEXT NOT NULL,ver INTEGER NOT NULL DEFAULT 1,lease TEXT,until INTEGER NOT NULL DEFAULT 0)",
+ "CREATE TABLE IF NOT EXISTS sent(k TEXT PRIMARY KEY,state TEXT NOT NULL)",
+ "CREATE INDEX IF NOT EXISTS mc_author_actor ON mc_author_rows(job,actor,ts)",
+ "CREATE INDEX IF NOT EXISTS mc_grants ON mc_jobs(space,source,actor,expiry)",
+ "CREATE INDEX IF NOT EXISTS mc_next ON mc_queue(job,state,ts)",
+ "CREATE INDEX IF NOT EXISTS mc_slack_by_ref ON mc_slack_links(ref)",
+ "CREATE INDEX IF NOT EXISTS mc_space ON mc_jobs(space,actor)",
+ "CREATE INDEX IF NOT EXISTS mc_threads ON mc_queue(job,thread,ts)"
+]
