@@ -1,21 +1,25 @@
-# Slack → ClickUp kurulum rehberi
+# Slack → ClickUp kurulum ve geçiş rehberi
 
-[English README](../README.md) · [Örnek yapılandırma](../wrangler.toml.example)
+[English README](../README.md) · [Örnek yapılandırma](../wrangler.toml.example) · [Veri güvenliği](../SECURITY.md)
 
-**Önce arayüzü deneyin.** Depoyu ZIP olarak indirin, arşivi açın ve `preview.html` dosyasına çift tıklayın. **Paneli dene** örnek verilerle çalışır. **Marka ve kod** üzerinden ad, renk ve logo seçebilirsiniz. Özelleştirdiğiniz dosyayı herkese açık depoya eklemeyin.
+**Önce arayüzü deneyin.** Depoyu ZIP olarak indirin, arşivi açın ve `preview.html` dosyasına çift tıklayın. Üst çubuktan giriş ekranı, çalışan ve geçiş sorumlusu görünümleri arasında geçebilirsiniz. **Marka ve kod** ile ad, renk ve logo seçip kendi `worker.js` dosyanızı indirebilirsiniz. Özelleştirdiğiniz dosyayı herkese açık depoya eklemeyin.
 
-Gerçek aktarım için yönetici bir kez kurulum yapar. Çalışanlar aynı adrese tarayıcıdan girer ve kendi hesaplarını bağlar. Bilgisayarlarına Python, Docker veya bir istemci kurmaları gerekmez.
+Yönetici kurulumu bir kez yapar. Çalışanlar aynı adrese tarayıcıdan girer ve kendi hesaplarını bağlar, bilgisayarlarına bir şey kurmaları gerekmez.
 
 ## 1. Worker ve veritabanı
 
+> **Workers Paid planı gerekir.** Ücretsiz planda tek çalıştırmada 50 dış istek ve 50 D1 sorgusu sınırı vardır, aktarım bu sınıra takılır.
+
 1. [Cloudflare panelinde](https://dash.cloudflare.com/) **Workers & Pages** bölümünden yeni bir Worker oluşturun. İlk kurulumda ayrı bir deneme ortamı kullanın.
-2. Worker'ın HTTPS adresini kopyalayın. Örneğimizde `https://migration.example.org` yerine bu adresi kullanın. Sonuna eğik çizgi eklemeyin.
-3. **D1** bölümünde bir veritabanı oluşturun. Worker'ın **Bindings** bölümünde D1 bağlantısı ekleyin. Değişken adını büyük harfle `DB` yapın, oluşturduğunuz veritabanını seçin. Worker tabloları gerektiğinde oluşturur.
-4. **Settings → Triggers → Cron Triggers** bölümünde `*/15 * * * *` zamanlamasını kaydedin. Bu işlem her 15 dakikada bir temizlik yapar. Kendiliğinden mesaj göndermez.
+2. Worker'ın HTTPS adresini kopyalayın. Aşağıdaki örneklerde `https://migration.example.org` yerine bu adresi kullanın. Sonuna eğik çizgi eklemeyin.
+3. **D1** bölümünde bir veritabanı oluşturun. Worker'ın **Bindings** bölümünde D1 bağlantısı ekleyin, değişken adını büyük harfle `DB` yapın. Worker tabloları kendisi oluşturur.
+4. **Settings → Triggers → Cron Triggers** bölümüne `* * * * *` ekleyin. Başlattığınız aktarımlar bu görevle, sayfa kapalıyken de dakikada bir ilerler. Cron değişikliğinin yayılması 15 dakika sürebilir. Panel, görevin çalışmadığını veya seyrek çalıştığını fark ederse uyarır.
 
 ## 2. Slack ve ClickUp bağlantıları
 
-[Slack Apps](https://api.slack.com/apps) üzerinden kaynak çalışma alanı için bir uygulama oluşturun. **OAuth & Permissions → Redirect URLs** bölümüne `https://migration.example.org/callback/slack` ekleyip kaydedin. **User Token Scopes** alanına aşağıdaki izinleri girin.
+[Slack Apps](https://api.slack.com/apps) üzerinden kaynak çalışma alanı için bir uygulama oluşturun. Uygulamayı dağıtıma açmayın (**Manage Distribution** kapalı kalsın). Slack, dağıtıma açık olup Marketplace onayı olmayan uygulamalarda geçmiş okumayı dakikada bir isteğe ve istek başına 15 mesaja düşürür, aktarım günlerce uzar.
+
+**OAuth & Permissions → Redirect URLs** bölümüne `https://migration.example.org/callback/slack` ekleyip kaydedin. **User Token Scopes** alanına aşağıdaki izinleri girin. Hepsi okuma iznidir.
 
 ```text
 im:read
@@ -29,61 +33,102 @@ groups:read
 groups:history
 ```
 
-Grup DM ayarınıza göre aşağıdaki ek izinleri de tanımlayın. İzinleri değiştirdikten sonra Slack uygulamasını yeniden yetkilendirin ve kullanıcıların tekrar bağlanmasını sağlayın.
+Grup DM'leri için ayarınıza göre ek izin tanımlayın. İzinleri değiştirince uygulamayı yeniden yetkilendirin, kullanıcılar da yeniden bağlansın.
 
 | ENABLE_GROUP_DMS | Ek kullanıcı izinleri | Sonuç |
 | --- | --- | --- |
 | `false` | Yok | Grup DM'leri kapalı |
-| `list` | `mpim:read` | Gruplar listelenir. Varsayılan ayardır. |
-| `true` | `mpim:read`, `mpim:history` | Grup önizlemesi ve aktarımı açık |
+| `list` | `mpim:read` | Gruplar yalnızca listelenir. Varsayılan ayardır. |
+| `true` | `mpim:read`, `mpim:history` | Grup DM'leri taşınabilir |
 
-Slack uygulamasının **Basic Information** bölümündeki Client ID ve Client Secret değerlerini sonraki adım için hazır tutun.
+Slack uygulamasının **Basic Information** bölümündeki Client ID ve Client Secret değerlerini not edin.
 
-ClickUp'ta çalışma alanı sahibi veya yöneticisi olarak **Avatar → Settings → Apps → Create new app** yolunu izleyin. Yönlendirme adresini `https://migration.example.org/callback/clickup` olarak kaydedin. Uygulamanın Client ID ve Client Secret değerlerini alın.
+ClickUp'ta çalışma alanı sahibi veya yöneticisi olarak **Avatar → Settings → Apps → Create new app** yolunu izleyin. Yönlendirme adresini `https://migration.example.org/callback/clickup` olarak kaydedin, Client ID ve Client Secret değerlerini alın.
 
 ## 3. Cloudflare ayarları
 
-Worker'da **Settings → Variables and Secrets** bölümünü açın. Aşağıdaki değerleri **Text** olarak girin. Örnek yapılandırmadaki yer tutucuları gerçek değerlerle değiştirin.
+Worker'da **Settings → Variables and Secrets** bölümünü açın. Aşağıdaki değerleri **Text** olarak girin.
 
 | Değişken | Girilecek değer |
 | --- | --- |
 | `APP_ORIGIN` | Worker'ın HTTPS adresi, örneğin `https://migration.example.org` |
-| `SLACK_TEAM_ID` | Kaynak Slack çalışma alanının T ile başlayan kimliği |
-| `CLICKUP_WORKSPACE_ID` | Hedef ClickUp çalışma alanının sayısal kimliği |
-| `ALLOWED_EMAIL_DOMAIN` | İki platformda da kullanılacak tek e-posta alan adı, örneğin `example.org` |
-| `MIGRATION_ADMINS` | Virgülle ayrılmış yönetici e-postaları. Boş bırakırsanız yönetici atanmaz. |
-| `SLACK_CLIENT_ID`, `CLICKUP_CLIENT_ID` | İlgili OAuth uygulamasının Client ID değeri |
+| `SLACK_TEAM_ID` | Slack çalışma alanının T ile başlayan kimliği |
+| `CLICKUP_WORKSPACE_ID` | ClickUp çalışma alanının sayısal kimliği |
+| `ALLOWED_EMAIL_DOMAIN` | İki platformda da kullanılan tek e-posta alan adı, örneğin `example.org` |
+| `MIGRATION_ADMINS` | Virgülle ayrılmış yönetici e-postaları. Kanal aktarımlarını başlatır ve izlerler. Boşsa yönetici yoktur. |
+| `MIGRATION_OWNER` | Geçiş sorumlusunun e-postası. Yönetici listesinde de olmalıdır. |
+| `SLACK_CLIENT_ID`, `CLICKUP_CLIENT_ID` | İlgili uygulamanın Client ID değeri |
 | `ENABLE_GROUP_DMS` | Yukarıdaki tablodan seçtiğiniz değer |
+| `MESSAGE_LANGUAGE` | Taşınan her mesajın başındaki satırın dili, `tr` veya `en`. Boşsa Türkçe. Bu satırı bütün şirket okuduğu için ilk aktarımdan önce seçin. |
 | `COMPANY_NAME`, `COMPANY_LOGO_URL`, `BRAND_COLOR` | İsteğe bağlı ad, güvenilir bir HTTPS görseli ve renk kodu, örneğin `#5941ce` |
 
-**Secret** türünde dört ayrı değer ekleyin. `SLACK_CLIENT_SECRET` ve `CLICKUP_CLIENT_SECRET` ilgili uygulamadan gelir. `SESSION_SECRET` oturumları, `MIGRATION_KEY` kayıtlı yetkileri korur. Son ikisi için parola yöneticinizle birbirinden farklı, rastgele, en az 32 karakterlik değerler üretin. Alternatif olarak terminalde aşağıdaki komutu iki kez çalıştırıp her sonucu ayrı bir alana kaydedin.
+Arayüz Türkçe ve İngilizcedir. Tarayıcısının dili Türkçe olan kişide Türkçe, diğerlerinde İngilizce açılır. Herkes üst çubuktan değiştirebilir, seçim o tarayıcıda kalır.
+
+Kişi listesini, kayıtları, izin verilmemiş kanalları ve taşınamayan mesajların listesini **yalnızca geçiş sorumlusu** görür. Tek yönetici varsa sorumlu odur. Birden fazla yönetici varken `MIGRATION_OWNER` boşsa bu görünümler herkese kapalıdır. Sorumlu dahil hiç kimse panelde mesaj metni görmez.
+
+**Secret** türünde dört değer ekleyin: `SLACK_CLIENT_SECRET`, `CLICKUP_CLIENT_SECRET`, `SESSION_SECRET` ve `MIGRATION_KEY`. Son ikisi için birbirinden farklı, rastgele, en az 32 karakterlik değerler üretin.
 
 ```sh
 openssl rand -hex 32
 ```
 
-Anahtarları depoya, destek taleplerine veya ekran görüntülerine eklemeyin. `wrangler.toml.example` komut satırından kurulum için bir şablondur. Panel kullanıyorsanız bu dosyayı yüklemeniz gerekmez.
+Anahtarları depoya, destek taleplerine veya ekran görüntülerine eklemeyin. `wrangler.toml.example` komut satırından kurulum içindir, panel kullanıyorsanız gerekmez.
 
-## 4. Yayımlama ve kontrol
+## 4. Yayımlama ve deneme
 
-Worker'da **Edit code** ile [worker.js](../worker.js) içeriğini yerleştirip **Deploy** seçin. İki test hesabıyla aşağıdaki adımları küçük ve izole bir çalışma alanında deneyin.
+Worker'da **Edit code** ile [worker.js](../worker.js) içeriğini yerleştirip **Deploy** seçin. Gerçek kanallara geçmeden önce bir deneme kanalıyla şunları görün.
 
-1. Slack ve ClickUp'a aynı iş e-postasıyla bağlanın. Önce kendinize yazdığınız üç deneme mesajını önizleyin. Hedefi kontrol edin, ardından aktarın.
-2. İkinci kullanıcıya **DM yazar izni** verdirin. Bu izin yedi gün boyunca ortak birebir ve grup sohbetlerinde geçerlidir. Yalnızca seçtiğiniz tek sohbete özgü değildir. İki kullanıcının mesajlarının kendi ClickUp hesaplarından geldiğini kontrol edin.
-3. Bir JPEG ve bir DOCX deneyin. Dosya başına 20 MiB, mesaj başına 10 ek sınırı vardır. Aynı mesajları yeniden önizleyin ve aktarılmış olarak işaretlendiklerini doğrulayın.
-4. Kanal adlarını paylaşmak aktarım başlatmaz. Kaynak kanala izin verin, yazar taramasını çalıştırın ve uygun yazarların kanal izinlerini kontrol edin. Yönetici olarak hedef üyeleri doğrulayın. Aktarım sırasında sekmeyi açık tutun.
-5. **İzni doğrula** mesaj göndermez. İzni kaldırarak sonraki aktarımın engellendiğini de kontrol edin. Çıkış yapmak yeni izinleri kendiliğinden iptal etmez.
+1. İki kişi Slack ve ClickUp hesabını aynı iş e-postasıyla bağlasın. İkisi de deneme kanalına izin versin.
+2. Kanalda birkaç mesaj, bir yanıt dizisi, bir JPEG, bir PDF ve gizli olmayan bir örnek anahtar olsun. Aktarımı başlatın ve sayfayı kapatın.
+3. ClickUp'ta yazarları, yanıtları, ekleri ve anahtarın harfi harfine geldiğini kontrol edin.
+4. Slack'e yeni bir mesaj yazın, kanalın ayrıntılarından **Yeni mesajları al** deyin. Yalnızca yeni mesaj gelmelidir.
+5. Bir kişinin iznini kaldırın ve yeni mesajının taşınmadığını görün.
 
-ClickUp mesajı aktarım anında oluşturur. Paylaşılan sohbetlerde Slack'teki yazar ve tarih, mesaj metninin başında yer alır. Kendinize yazdığınız notlara bu başlık eklenmez.
+## 5. Geçişi yürütme
 
-## Sorun giderme ve güncelleme
+1. **Duyurun.** Genel bakış ve Kişiler sekmelerindeki hatırlatma metinlerini kopyalayıp paylaşabilirsiniz. Metin, sayfanın açık olduğu dilde kopyalanır. Taşınan her mesaj ClickUp'ta yeni mesaj sayılır. Çalışanlardan geçiş boyunca sohbet bildirimlerini sessize almalarını isteyin.
+2. **Kapsamı tamamlayın.** Kanallar sekmesinin altındaki **Henüz izin verilmemiş kanallar** listesi, Slack'te kalacak kanalları gösterir. Üyesi olduğunuz kanallara kendiniz izin verebilirsiniz. Üyesi olmadığınız özel kanallar, bir üye kanal adlarını paylaşırsa görünür.
+3. **Başlatın.** Taraması biten kanallar **Hazır** görünür. Topluca başlatabilirsiniz. İzni eksik yazarı olan kanal bekler, izin gelince kendiliğinden sürer. Beklemek istemezseniz kanalın ayrıntılarında **İzin vermeyenleri bekleme** seçeneğini açın.
+4. **Karar bekleyenleri çözün.** Panel, kendi çözemediği durumları ayrı bir listede ve ne yapılacağıyla birlikte gösterir.
+5. **Slack'i yazmaya kapatın**, ardından Genel bakış'taki **Son eşitleme** ile biten kanallarda yeni mesajları alın. Yalnızca eksikler taşınır. İzinler 7 gün sürdüğü için kapanış tarihini buna göre seçin, süresi dolan izinler yeniden istenir.
+6. **Slack'i kapatmaya hazır mıyız?** listesindeki satırlar tamamlanınca Slack'ten yönetici olarak bir dışa aktarım da alıp saklayın, sonra planı kapatın. Slack planını geçiş bitmeden düşürmeyin, eski mesaj ve dosyalar gizlenir.
+7. **Temizleyin.** Slack uygulamasını ve ClickUp OAuth uygulamasını silin, Worker'ın secret değerlerini kaldırın. D1 veritabanını yeniden aktarım ihtimali bitene kadar saklayın, içindeki teslim kayıtları kopya oluşmasını önler. Sonra onu da silin.
 
-- **redirect_uri hatası** alınırsa iki uygulamanın adreslerini `APP_ORIGIN` ve doğru `/callback/...` yoluyla birebir karşılaştırın.
-- **İzin bekleniyor** görünüyorsa iki kullanıcı da hesap eşleşmesini ve ilgili DM ya da kanal iznini kontrol etsin. Giriş yapmak tek başına yazar izni vermez.
-- **Teslim sonucu belirsizse** önce ClickUp'taki mesajı ve eklerini kontrol edin. Kayıtları silip yeniden göndermek kopya oluşturabilir.
-- **Sürüm değiştirirken** önceki Worker kodunu ve ayarlarını koruyun. Aynı D1 bağlantısını ve anahtarları kullanın. Önceden şirkete özel sürüm kullandıysanız alan adı, çalışma alanı kimlikleri ve yönetici listesini ayrıca tanımlayın. Eski izinlerin süresi değişmez. Gerekirse izni kaldırıp yeniden verin.
-- **Geri dönüşte** aktarımları durdurun ve önceki uyumlu Worker sürümüne dönün. Kod değişikliği ClickUp'a ulaşmış mesajları geri almaz.
+## Ne taşınır, ne taşınmaz
+
+- Mesaj metni süzülmez. Anahtarlar, şifreler, kart ve seri numaraları olduğu gibi gider. Anahtarlar için geçiş, yenileme fırsatıdır.
+- Herkesin mesajı kendi ClickUp hesabından gönderilir. Metnin başında Slack'teki yazar ve tarih yer alır. Mesajlar çevrilmez. ClickUp'ın gösterdiği tarih aktarım anıdır, geçmiş tarihle mesaj gönderilemez.
+- Şirketten ayrılan, ClickUp hesabı olmayan veya kanalın üyesi olmayan yazarların mesajları, kanala izin veren bir üyenin hesabından **Slack arşivi** başlığıyla gönderilir.
+- Yanıtlar ClickUp'ta da yanıt olarak kalır. İletilen mesajlar alıntı, Drive gibi dış dosyalar bağlantı olarak gelir.
+- Dosya başına 500 MiB, mesaj başına 10 ek sınırı vardır. ClickUp planınızın dosya ve depolama sınırı daha düşükse o geçerlidir. Taşınamayan dosya aktarımı durdurmaz, kontrol listesine düşer.
+- Uygulama mesajları varsayılan olarak taşınmaz, yanıt almış olanlar taşınır. Kanal ayrıntılarından hepsini açabilirsiniz.
+- Emoji tepkileri, sabitlenenler, düzenleme geçmişi ve Slack sistem kayıtları taşınmaz.
+- Hız ClickUp planına bağlıdır. Free, Unlimited ve Business planlarında hesap başına dakikada 100 istek kabul edilir. Aktarım kota dolunca bekler ve kendiliğinden sürer.
+
+## Özel kanallar ve sohbetler
+
+- Özel kanal yalnızca özel bir ClickUp kanalına gider. Hedefte Slack kanalının üyesi olmayan tek bir hesap varsa aktarım başlamaz.
+- Herkese açık hedef kanalda şirket dışından hesap varsa aktarım durur, geçiş sorumlusu onaylamadan sürmez.
+- Birebir ve grup sohbetlerini yalnızca katılımcıları başlatabilir. ClickUp'ta aynı kişilerle açılan sohbete gider. Karşı taraf şirkette değilse, yalnızca taşıyan kişinin gördüğü bir arşiv kanalı açılır. Aktarım başladıktan sonra ayrılan olursa kalan mesajlar aynı sohbete gider.
+- Yöneticiler özel sohbetlerin adını ve içeriğini görmez. Geçiş sorumlusu kişi başına sayıları görür.
+
+## 2.x sürümünden yükseltme
+
+1. Süren aktarımları durdurun ve önceki `worker.js` ile ayarları saklayın.
+2. Aynı D1 bağlantısını, `SESSION_SECRET` ve `MIGRATION_KEY` değerlerini koruyun. Daha önce taşınmış mesajlar yeniden gönderilmez. Eski sürümün "gönderim sonucu belirsiz" diye bıraktığı mesajlar ClickUp'ta aranır, gerçekten gitmemiş olanlar gönderilir.
+3. `MIGRATION_OWNER` ekleyin, cron'u `* * * * *` yapın, yeni `worker.js` dosyasını yayımlayın.
+4. Herkes bir kez yeniden giriş yapar. Eski kanal izinleri kendi süresi ve koşuluyla geçerlidir, yalnızca onay anına kadar yazılanları kapsar. **İzinler → Yenile** yeni koşullara geçirir.
+5. **Geri dönüş için** aktarımları duraklatın, önceki `worker.js` dosyasını yayımlayın ve cron'u eski hâline getirin. ClickUp'a ulaşmış mesajlar geri alınmaz.
+
+## Sorun giderme
+
+- **redirect_uri hatası:** İki uygulamanın adreslerini `APP_ORIGIN` ve doğru `/callback/...` yoluyla birebir karşılaştırın.
+- **İzin bekleniyor:** Kanalın ayrıntılarında kimin beklendiği yazar. Giriş yapmak tek başına izin vermez.
+- **Hedefi seç:** ClickUp'ta aynı adda birden fazla kanal, farklı gizlilikte bir kanal veya göremediğiniz bir kanal vardır. Doğru hedefi ayrıntılardan seçin.
+- **Art arda 8 mesaj taşınamadı:** Aktarım güvenlik için durur. Kontrol listesinde nedeni görün, düzeltince sürdürün.
+- **Gönderildi mi belli değil:** ClickUp yanıtı kaybolmuş ve mesaj aranınca bulunamamıştır. ClickUp'a bakıp **ClickUp'ta var** veya **Yok, yeniden gönder** deyin.
+- **Teknik ayrıntı:** Kayıtlar sekmesini süzün veya CSV indirin. Cloudflare'de **Observability → Logs** yalnızca hata kodlarını tutar, ad ve kanal yazmaz.
 
 ### Resmî belgeler
 
-[Cloudflare D1](https://developers.cloudflare.com/d1/get-started/) · [Gizli değerler](https://developers.cloudflare.com/workers/configuration/secrets/) · [Cron](https://developers.cloudflare.com/workers/configuration/cron-triggers/) · [Slack OAuth](https://docs.slack.dev/authentication/installing-with-oauth/) · [ClickUp OAuth](https://developer.clickup.com/docs/authentication)
+[Workers sınırları](https://developers.cloudflare.com/workers/platform/limits/) · [D1 sınırları](https://developers.cloudflare.com/d1/platform/limits/) · [Cron Triggers](https://developers.cloudflare.com/workers/configuration/cron-triggers/) · [Secret değerler](https://developers.cloudflare.com/workers/configuration/secrets/) · [Slack OAuth](https://docs.slack.dev/authentication/installing-with-oauth/) · [Slack istek sınırları](https://docs.slack.dev/apis/web-api/rate-limits/) · [ClickUp istek sınırları](https://developer.clickup.com/docs/rate-limits) · [ClickUp OAuth](https://developer.clickup.com/docs/authentication)

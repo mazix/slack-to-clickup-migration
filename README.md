@@ -1,57 +1,64 @@
 # Slack → ClickUp Migration Center
 
-[Türkçe kurulum rehberi](docs/KURULUM.md) · [Data handling](SECURITY.md) · [Configuration example](wrangler.toml.example)
+[Türkçe kurulum ve geçiş rehberi](docs/KURULUM.md) · [Data handling](SECURITY.md) · [Configuration example](wrangler.toml.example)
 
-Move Slack self-notes, one-to-one conversations, group DMs and channels into ClickUp Chat. This self-hosted Cloudflare Worker uses OAuth for each user and D1 for permissions and delivery tracking. The interface is in Turkish.
+Move Slack channels, direct messages, group DMs and notes to yourself into ClickUp Chat, with threads and files, and leave Slack cleanly. A self-hosted Cloudflare Worker with OAuth for each person and D1 for permissions and delivery tracking. The interface is available in Turkish and English.
 
-**Try it offline.** Download the repository ZIP, extract it and open [preview.html](preview.html) in your browser. No account or installation is required. For real transfers, deploy [worker.js](worker.js) and follow the [setup steps](#cloudflare-setup).
+**Try it offline.** Download the repository ZIP, extract it and open [preview.html](preview.html) in your browser. It runs the real interface on a sample company, with no account and no network access. Switch between the sign-in screen, an employee and the migration owner in the top bar.
 
-| Source | Who starts the transfer | What to check |
+| Source | Who starts the transfer | What it needs |
 | --- | --- | --- |
-| Self-notes | The signed-in owner | Preview the selected messages and attachments. |
-| Direct and group messages | A conversation participant | Each other author needs an active DM grant for their messages. Group transfer requires full group mode. |
-| Channels | A migration administrator | A member authorizes the source channel. The scan identifies eligible authors who must approve before transfer. |
+| Channels | A migration administrator | One member allows the channel. Every other author allows their own messages, or the administrator decides not to wait. |
+| Direct and group messages | A participant | Each other author's DM permission, or the choice to post their messages from one's own account with their name. |
+| Notes to yourself | Their owner | Nothing else |
 
-A transfer posts new messages under the corresponding ClickUp accounts. It does not backdate messages or delete anything from Slack. Test in a dedicated destination before moving real conversations.
+## What to expect
 
-## Preview and branding
+- **Transfers run without a browser.** A cron trigger continues started transfers every minute. An open page adds speed and shows progress live.
+- **Limits are waited out.** The Worker reads ClickUp's quota headers, pauses in time and continues by itself. ClickUp allows 100 requests per minute and token on Free, Unlimited and Business, 1,000 on Business Plus and 10,000 on Enterprise.
+- **One bad message never blocks the rest.** A refused file or message is set aside with its reason, and the migration owner decides later. Eight failures in a row stop the run.
+- **Nothing is sent twice.** Every message is claimed in D1 before it is sent. If an answer gets lost, the Worker looks the message up in ClickUp before trying again.
+- **Everything is visible.** The owner sees progress per channel, who still has to act, what needs a decision, messages per hour, an exportable event log and a checklist for closing Slack. No view contains message text.
+- **Conversations stay as separate as in Slack.** A private channel moves only if everyone in the ClickUp channel is in the Slack channel. A direct message goes only to the same people. An account from outside the company in a public target stops the transfer until the owner approves it.
 
-Open **preview.html** locally. It runs on sample data and has no access to Slack, ClickUp or D1. Choose **Paneli dene** to explore the dashboard, or connect the simulated accounts one at a time. **Marka ve kod** lets you change the name, logo and primary button color and export a customized worker.js. The editor accepts PNG, JPEG and WebP files up to 140 KiB. The image stays in your local copy. Keep customized builds outside the public repository.
+Messages appear under each author's own ClickUp account. The first line names the Slack author and time, because ClickUp dates every message at the moment it is created. Messages of people who left, have no ClickUp account or are no longer in the channel are posted by a member who allowed the channel, marked **Slack arşivi** or **Slack archive**. Text is not filtered: keys, passwords and serial numbers arrive exactly as written. Slack is only read, nothing is deleted there.
 
-For a shared codebase, configure the following Worker variables separately for each installation. Variables override built-in branding. Use a square icon beside the company name.
+Not moved: emoji reactions, pins, edit history and Slack system notices. App messages are skipped unless people replied to them or the administrator turns them on.
 
-| Variable | Value |
-| --- | --- |
-| COMPANY_NAME | Display name. The default is Migration Center. |
-| COMPANY_LOGO_URL | Optional direct HTTPS image URL from a trusted host. If empty, the company name appears by itself. The browser loads the file from that origin. For offline branding embed a local logo with the editor instead. |
-| BRAND_COLOR | Six-digit hex such as #5941ce. The primary button chooses a dark or white label. |
+## Setup in short
 
-These settings never grant access. Change **ALLOWED_EMAIL_DOMAIN** to configure the single permitted email domain. Assign a separate D1 database and different keys to each organization.
+The [Turkish guide](docs/KURULUM.md) has every step, including how to run the migration and how to upgrade from 2.x.
 
-## Cloudflare setup
+1. Create a Worker on the **Workers Paid** plan with [worker.js](worker.js). The Free plan allows 50 subrequests and 50 D1 queries per invocation, which is not enough. Bind a D1 database as **DB** and add the cron trigger `* * * * *`.
+2. Create a Slack app for your own workspace and keep it **undistributed**. Slack limits distributed apps without Marketplace approval to one history request per minute. Add the user scopes im:read, im:history, users:read, users:read.email, files:read, channels:read, channels:history, groups:read and groups:history. Group DMs also need mpim:read and mpim:history with **ENABLE_GROUP_DMS=true**. The default, **list**, only lists them.
+3. Create a ClickUp OAuth app. Register `APP_ORIGIN/callback/slack` and `APP_ORIGIN/callback/clickup` with the respective provider.
+4. Set **APP_ORIGIN**, **SLACK_TEAM_ID**, **CLICKUP_WORKSPACE_ID**, **ALLOWED_EMAIL_DOMAIN**, **MIGRATION_ADMINS**, **MIGRATION_OWNER**, **SLACK_CLIENT_ID** and **CLICKUP_CLIENT_ID** as variables. Set **SLACK_CLIENT_SECRET**, **CLICKUP_CLIENT_SECRET**, **SESSION_SECRET** and **MIGRATION_KEY** as secrets. The last two are independent random values of at least 32 characters.
+5. Try a test channel with two people before any real conversation.
 
-1. Create a module Worker with **worker.js** and bind a D1 database named **DB**. The application creates its tables as needed. Set a cron trigger of `*/15 * * * *` for cleanup. The cron handler never sends messages.
-2. Set **APP_ORIGIN** to the exact HTTPS origin without a trailing slash. Configure **SLACK_TEAM_ID**, **CLICKUP_WORKSPACE_ID** and **ALLOWED_EMAIL_DOMAIN** (for example, example.org). Use **MIGRATION_ADMINS** for the comma-separated list of administrators. An empty list grants no admin access.
-3. Create Slack and ClickUp OAuth applications. Register **APP_ORIGIN/callback/slack** and **APP_ORIGIN/callback/clickup** with the respective providers, replacing APP_ORIGIN with the actual origin. Configure **SLACK_CLIENT_ID** and **CLICKUP_CLIENT_ID**.
-4. Use Worker secrets for **SLACK_CLIENT_SECRET**, **CLICKUP_CLIENT_SECRET**, **SESSION_SECRET** and **MIGRATION_KEY**. Generate two independent random values for the last two, each at least 32 characters. Keep them out of the repository. Changing the session secret invalidates sessions. Changing the migration key makes stored grants unreadable.
-5. Configure Slack user scopes im:read, im:history, users:read, users:read.email, files:read, channels:read, channels:history, groups:read and groups:history. Use **ENABLE_GROUP_DMS=false** to disable group chat. The default **list** mode adds mpim:read. Full group chat support uses **true** and adds both mpim:read and mpim:history.
-6. Publish to an isolated test workspace first. Use two accounts to check identities, visibility, grant revocation, attachments and duplicate prevention before a production rollout. Keep your existing D1 database and the same keys when upgrading within one organization.
+Administrators run channel transfers. The person list, the event log, uncovered channels and undelivered messages are visible to the one person in **MIGRATION_OWNER**, or to the only administrator. With several administrators and no owner, nobody sees them.
 
-## Behavior and limits
+### Permissions
 
-- The connection screen offers an independent ClickUp sign-in without DM consent. A DM grant applies across shared direct and group conversations. It lets other participants transfer that author’s messages under the author’s ClickUp identity for seven days. The admin view does not list DM content.
-- A channel grant runs for seven days and covers history up to its approval time. After scanning, all eligible authors must grant access for that channel. The admin must start the transfer and keep the browser tab open.
-- Sign-out ends the current session. Reconnecting, checking a grant or refreshing Slack credentials does not extend a grant. Revocation blocks subsequent requests. An in-flight request may finish. Previous grants keep their original deadlines and conditions.
-- **İzni doğrula** checks the owner's stored permission and provider identity. It does not send a test message or guarantee that a future write will succeed.
-- The Worker stores encrypted credentials and job metadata in D1, plus delivery receipts for duplicate prevention. Rotating Slack credentials are refreshed on demand when Slack supplies a refresh token. Lost provider access can require reauthorization. The Worker processes message text and attachments during a transfer. Restrict dashboard, D1 and secret access.
-- ClickUp receives new messages. Shared messages include the original author and timestamp in the text. Self-notes omit this header. Individual attachments are limited to 20 MiB, with at most 10 per message. File contents are not scanned. Some message types or external files are skipped. Check review items before retrying.
+A permission lasts seven days from approval. It covers existing messages and those written while it is valid. It can be withdrawn at any time, which takes effect before the next message is sent. Signing out does not end it, and signing in again does not extend it. Permissions given in 2.x keep their original terms and cover messages up to their approval.
 
-## Tests
+### Languages
 
-With Node.js 24, run `npm test` in this folder. No packages need to be installed. Tests use in-memory SQLite and mock provider responses. They do not deploy the Worker or validate real provider accounts. The included preview contains a copy of the release code. Export a newly branded build from a matching preview version, or work directly with worker.js and environment settings.
+The interface opens in Turkish if the browser is set to Turkish and in English otherwise. Everyone can switch in the header, and the choice stays in that browser. **MESSAGE_LANGUAGE** (`tr` or `en`, Turkish by default) sets the language of the line above each moved message. The whole company reads that line, so choose it before the first transfer. The text of the messages is never translated.
+
+### Branding
+
+**COMPANY_NAME**, **COMPANY_LOGO_URL** (an HTTPS image) and **BRAND_COLOR** (six-digit hex) set the appearance. The colour fills the interface as messages arrive. **Brand and code** in the preview exports a worker.js with your name, colour, message language and an embedded logo of up to 140 KiB. Keep customised builds out of the public repository. None of these settings grant access.
+
+### Limits
+
+Up to 500 MiB per file and 10 files per message, unless your ClickUp plan allows less. Files that cannot move are listed, and the message still arrives. Messages over 39,000 characters are split. Files are not scanned for malware.
+
+## Development
+
+The sources are in [src](src). `npm run build` joins them into **worker.js** and **preview.html** without any packages. `npm test` checks that both files are current, then runs whole transfers and the interface against simulated Slack, ClickUp and D1, with Node.js 24. The tests do not contact real providers.
 
 ## References
 
-[Slack brand assets](https://slack.com/media-kit) · [ClickUp brand assets](https://clickup.com/brand) · [Slack token rotation](https://docs.slack.dev/authentication/using-token-rotation/) · [ClickUp OAuth](https://developer.clickup.com/docs/authentication)
+[Slack rate limits](https://docs.slack.dev/apis/web-api/rate-limits/) · [ClickUp rate limits](https://developer.clickup.com/docs/rate-limits) · [Workers limits](https://developers.cloudflare.com/workers/platform/limits/) · [D1 limits](https://developers.cloudflare.com/d1/platform/limits/) · [Slack token rotation](https://docs.slack.dev/authentication/using-token-rotation/) · [ClickUp OAuth](https://developer.clickup.com/docs/authentication) · [Slack brand assets](https://slack.com/media-kit) · [ClickUp brand assets](https://clickup.com/brand)
 
-Slack and ClickUp marks identify the products involved. Their owners retain their trademarks. No endorsement is implied.
+Slack and ClickUp marks identify the products involved. Their owners retain their trademarks. No endorsement is implied. The typefaces Funnel Sans and Funnel Display are used under the [SIL Open Font License](src/ui/OFL.txt). Emoji names come from [emoji-datasource](https://github.com/iamcal/emoji-data) by Cal Henderson, MIT License.

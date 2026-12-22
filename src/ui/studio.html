@@ -1,0 +1,24 @@
+<!-- data-en holds the English text, data-en-label the English accessible name. studio.js swaps them. -->
+<aside id="studio" aria-label="Önizleme" data-en-label="Preview">
+<p><b data-en="Preview">Önizleme</b> <span data-en="Sample data only, no account is connected.">Örnek veriler kullanılır, hiçbir hesaba bağlanılmaz.</span></p>
+<div class="segments" role="group" aria-label="Görünüm" data-en-label="View">
+<button type="button" data-view="login" aria-pressed="false" data-en="Sign-in screen">Giriş ekranı</button>
+<button type="button" data-view="staff" aria-pressed="false" data-en="Employee">Çalışan</button>
+<button type="button" data-view="owner" aria-pressed="true" data-en="Migration owner">Geçiş sorumlusu</button>
+</div>
+<button type="button" class="btn" id="brandOpen" data-en="Brand and code">Marka ve kod</button>
+</aside>
+<dialog id="brandBox" aria-labelledby="brandTitle">
+<div class="boxhead"><h2 id="brandTitle" data-en="Brand and Worker code">Marka ve Worker kodu</h2><button type="button" class="x" id="brandClose" aria-label="Kapat" data-en-label="Close"><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15"/></svg></button></div>
+<div class="boxbody">
+<label class="field"><span data-en="Company name">Şirket adı</span><input id="brandName" class="search" maxlength="60" placeholder="Migration Center"></label>
+<div class="field"><span data-en="Colour">Renk</span><span class="swatch"><input type="color" id="brandColor" value="{{color}}" aria-label="Renk seç" data-en-label="Choose a colour"><input id="brandHex" class="search" maxlength="7" value="{{color}}" aria-label="Renk kodu" data-en-label="Colour code"></span></div>
+<label class="field">Logo<input type="file" id="brandLogo" accept="image/png,image/jpeg,image/webp"></label>
+<p class="hint" data-en="PNG, JPEG or WebP, up to 140 KB. The logo stays in this file. Changes show at once on the page behind.">PNG, JPEG veya WebP, en fazla 140 KB. Logo bu dosyadan dışarı çıkmaz. Değişiklikler arkadaki ekranda hemen görünür.</p>
+<label class="field"><span data-en="Message language">Mesaj dili</span><select id="brandLanguage" class="search"><option value="tr">Türkçe</option><option value="en">English</option></select></label>
+<p class="hint" data-en="The line above every moved message is written in this language. Everyone chooses the language of the interface for themselves.">Taşınan her mesajın başındaki satır bu dilde yazılır. Arayüz dilini herkes kendisi seçer.</p>
+<p id="brandNote" role="status"></p>
+<details><summary data-en="Show the code of worker.js">worker.js kodunu göster</summary><textarea id="code" class="text" rows="10" readonly spellcheck="false" aria-label="worker.js">{{code}}</textarea></details>
+</div>
+<div class="boxfoot"><button type="button" class="btn" id="codeCopy" data-en="Copy code">Kodu kopyala</button><button type="button" class="btn main" id="codeSave" data-en="Download worker.js">worker.js indir</button></div>
+</dialog>

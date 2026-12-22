@@ -1,17 +1,28 @@
 # Data handling and reporting
 
-Run a separate Worker and D1 database for each organization. Restrict access to the Worker code, secrets, database, logs and backups to trusted operators. The domain, workspace IDs and administrator list control access. Display names and logos have no role in authorization.
+Run a separate Worker and D1 database for each organisation. Restrict access to the Worker code, secrets, database, logs and backups to trusted operators. The email domain, workspace IDs, administrators and owner control access. Display names and logos have no role in authorisation.
 
 ## What the service handles
 
-- OAuth credentials are used to read Slack conversations and write to ClickUp on behalf of authorized users. The Worker processes message bodies and file bytes in transit. Files are not scanned for malware.
-- D1 stores encrypted credentials, authorization and session records, job state and delivery receipts. Metadata can include user IDs, email addresses, channel names, participant lists and timestamps. Treat the entire database as sensitive.
-- A DM grant covers the author's messages in shared conversations. Channel grants are separate. New grants last seven days from approval and can be revoked independently of sign-out. An in-flight request can complete. Expiration does not delete delivered messages or all tracking metadata.
-- Keep the original D1 binding for duplicate detection. Changing the migration key makes stored credentials unreadable. Plan any key change together with reauthorization.
+- **Message text and files** pass through the Worker while they are copied. They are never written to D1 or to logs. They are not filtered: credentials that people pasted into Slack arrive in ClickUp as written. Files are not scanned for malware.
+- **D1 stores** encrypted credentials, permission and session records, progress per message (Slack timestamp, author ID, state and the reason when something failed), names and email addresses of authors, channel names, delivery receipts, messages per hour and an event log. The names of files that failed in private conversations are not stored. Treat the entire database as sensitive.
+- **Credentials** are sealed with AES-GCM and bound to their row. The session cookie is encrypted, HttpOnly and tied to a record that sign-out deletes. When Slack rotates tokens, the cookie holds no Slack token at all.
+- **Retention.** Progress details are deleted after 30 quiet days, routine events and hourly counts after 60 days. Credentials are erased when a permission ends or is withdrawn. Receipts and the audit trail stay until you delete the database, because receipts are what prevents duplicates.
+
+## Who sees what
+
+- A person sees their own conversations, permissions and progress. Previews of message text are shown only to someone who can read the same message in Slack.
+- Administrators see channel names, progress and the names of authors in channels whose transfer was allowed.
+- The migration owner additionally sees the people of the company with their sign-in and permission state, counts of their private conversations without names, the event log, channels nobody allowed yet and the list of undelivered channel messages with links to Slack. Slack decides who can open such a link. An administrator who leaves the ClickUp workspace loses the panel within minutes.
+- The server never moves a private conversation into a place that includes someone who was not part of it. It compares the members before every run and stops if anyone else is in there.
+
+## When the migration is over
+
+Remove the Slack app and the ClickUp OAuth app, then delete the Worker's secrets. Keep the D1 database until no further run is needed, then delete it. Rotate credentials that were shared in chat.
 
 ## Before sharing a build
 
-Only commit the generic Worker, its matching offline preview and placeholder configuration. Keep custom exports, credentials, database dumps, browser traces and actual message samples private. Run `npm test` with Node.js 24 before publishing. Use synthetic test users in an isolated workspace to verify sender identity and target membership before transferring sensitive data.
+Only commit the generic Worker, its matching preview and placeholder configuration. Keep custom exports, credentials, database dumps, browser traces and message samples private. Run `npm test` before publishing.
 
 ## Reporting a concern
 

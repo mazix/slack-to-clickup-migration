@@ -1,0 +1,142 @@
+// Permissions: how long they last, what ends them, and what they never cover. Mock providers only.
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {world,ts,clock,approval,site,load,team,ws} from './sim.mjs';
+
+const WEEK=604800,space=team+'-'+ws,mod=await load('dmWriter,openCookie,hydrateSlack,colleague,allowed,openGrant,lockValue,context');
+const people=()=>({U1:{email:'u1@example.org',cu:'1',name:'Ada'},U2:{email:'u2@example.org',cu:'2',name:'Baran'}});
+function office(vars){
+  const w=world(people(),vars);
+  w.slack.C1={id:'C1',name:'genel',members:['U1','U2']};w.history.C1=[{ts:ts(1),user:'U1',text:'bir'},{ts:ts(2),user:'U2',text:'iki'}];
+  w.dm=()=>w.get('SELECT * FROM mc_dm_grants');w.job=()=>w.get("SELECT * FROM mc_jobs WHERE source='C1' ORDER BY updated DESC");
+  return w;
+}
+const near=(a,b)=>assert.ok(Math.abs(a-b)<60,a+' is not close to '+b);
+const session=async(w,c)=>mod.openCookie(new Request(site,{headers:{Cookie:c.cookie}}),w.env);
+const ada={uid:'U1',click:'1',email:'u1@example.org'};
+
+test('seven days from each approval; signing in again, checking or approving twice never moves the deadline',async()=>{
+  const w=office(),a=await w.client('U1').login(),t=clock.t;
+  assert.equal((await a.api('status')).dmPermission,false);near((await a.api('status')).sessionExpires,t+WEEK);
+  clock.t+=3600;await a.api('grantDM',approval);const dm=w.dm().expires;near(dm,t+3600+WEEK);
+  clock.t+=3600;await a.allow('#genel');const {id,expiry}=w.job();near(expiry,t+7200+WEEK);
+  clock.t+=7200;const b=await w.client('U1').login(true);await b.api('grantDM',approval);await b.allow('#genel');
+  assert.equal(w.dm().expires,dm);assert.equal(w.job().id,id);assert.equal(w.job().expiry,expiry);
+  assert.equal((await b.api('verifyGrant')).expires,dm);assert.equal((await b.api('verifyGrant',{id})).expires,expiry);
+  assert.equal(w.get("SELECT COUNT(*) n FROM sent").n,0,'a check sends nothing');
+  // Both end on the second, before any cleanup ran.
+  clock.t=dm-5;assert.ok(await mod.dmWriter(w.env,space,ada));
+  clock.t=dm+1;assert.ok(w.dm());assert.equal(await mod.dmWriter(w.env,space,ada),null);assert.equal((await b.api('status')).dmPermission,false);
+  clock.t=expiry+1;assert.ok(w.job().secret);assert.equal((await b.api('board')).grants[0].active,false);
+  await w.cron(12);assert.equal(w.job().secret,null);assert.equal(w.dm(),undefined);
+});
+
+test('signing out and withdrawing are independent, stored access is unreadable',async()=>{
+  const w=office(),a=await w.client('U1').login(true),copy=w.client('U1');
+  await a.allow('#genel');const {id}=w.job();copy.cookie=a.cookie;
+  assert.ok(![w.dm().secret,w.job().secret].some(x=>/slack-|cu-/.test(x)));
+  await a.api('logout');assert.match(a.set,/Max-Age=0/);assert.equal((await copy.api('status')).ready,false,'a copied cookie ends with the session');
+  assert.ok(w.dm()&&w.job().secret);
+  const writer=await mod.dmWriter(w.env,space,ada),valid=()=>{const r=writer.live();return !!w.get('SELECT 1 x WHERE '+r.sql,...r.args)};
+  assert.ok(valid());
+  const b=await w.client('U1').login();assert.ok((await b.api('status')).dmPermission);
+  await b.api('revokeDM',{approved:true});assert.equal(valid(),false,'the rule checked before every message notices the withdrawal');assert.ok(w.job().secret);
+  await b.api('grantDM',approval);assert.equal(valid(),false,'a new permission does not revive the old one');
+  await b.api('revoke',{id});assert.equal(w.job().secret,null);assert.ok(w.dm());
+});
+
+test('approval needs the current terms',async()=>{
+  const w=office(),a=await w.client('U1').login(),{sources}=await a.api('channels');
+  for(const old of [{approved:true},{approved:true,consentVersion:'7d-v1'},{consentVersion:'7d-v2'}]){
+    assert.match((await a.api('grantDM',old)).error,/koşulları güncellendi/);assert.match((await a.api('grant',{...old,source:sources[0]})).error,/koşulları güncellendi/);
+    assert.match((await a.api('moveDMs',{...old,sources:[]})).error,/koşulları güncellendi/);
+  }
+  assert.equal(w.dm(),undefined);assert.equal(w.job(),undefined);
+});
+
+test('a permission given under the 2.x terms covers nothing written after its approval',async()=>{
+  const w=office(),a=await w.client('U1').login(),b=await w.client('U2').login(),{sources}=await a.api('channels');
+  await a.allow('#genel');await b.allow('#genel');
+  for(const j of w.all('SELECT * FROM mc_jobs')){   // the same rows as an upgraded 2.x database holds them
+    const old={...j,cutoff:Math.floor(clock.t)+'.000000'},secret=await mod.lockValue(w.env.MIGRATION_KEY,mod.context(w.env,old),await mod.openGrant(w.env,j));
+    w.db.prepare('UPDATE mc_jobs SET cutoff=?,secret=?,terms=1 WHERE id=?').run(old.cutoff,secret,j.id);
+  }
+  clock.t+=600;w.history.C1.push({ts:Math.floor(clock.t)+'.000100',user:'U2',text:'izinden sonra'});
+  assert.ok((await a.api('board')).grants[0].old);
+  await a.op('#genel','start');await w.cron(3);
+  assert.deepEqual(w.texts(),['bir','iki'],'later messages are not even read');
+  // Ada renews: the channel is read to the end, and Baran is asked before his later message moves.
+  assert.equal((await a.api('grant',{...approval,allowCreate:true,source:sources[0]})).error,undefined);
+  assert.deepEqual(w.all("SELECT terms,secret IS NOT NULL live FROM mc_jobs WHERE actor='U1' ORDER BY terms"),[{terms:1,live:0},{terms:2,live:1}]);
+  await a.op('#genel','sync');await w.cron(3);
+  assert.equal(w.move('#genel').code,'perm');assert.equal(w.shown().length,2);
+  const [need]=(await b.api('board')).needs;await b.api('grant',{...approval,source:need});await w.cron(2);
+  assert.deepEqual(w.texts(),['bir','iki','izinden sonra']);
+});
+
+test('rotating Slack access: one refresh chain for session and permission, removed when both are gone',async()=>{
+  const w=office();w.rotate=true;
+  const a=await w.client('U1').login(true);await a.allow('#genel');const {id,expiry}=w.job();
+  const s=await session(w,a);assert.ok(!s.rotation&&!s.st,'the cookie holds no Slack token');
+  assert.ok(!w.get('SELECT * FROM mc_slack_tokens').secret.includes('refresh-'));
+  clock.t+=43300;await a.api('channels');assert.equal(w.refreshes,1);await a.api('channels');assert.equal(w.refreshes,1);
+  await a.api('logout');assert.ok(w.get('SELECT ref FROM mc_slack_tokens'),'the permission still needs the chain');
+  clock.t+=43300;await w.cron(2);assert.equal(w.refreshes,2);assert.equal(w.stale,0);assert.equal(w.job().expiry,expiry);
+  w.rotate=false;const b=await w.client('U1').login();await b.api('revoke',{id});
+  assert.equal(w.get('SELECT ref FROM mc_slack_tokens'),undefined);assert.ok(w.dm());
+});
+
+test('with rotating Slack access no request of the page goes out without a token',async()=>{
+  const w=office();w.rotate=true;w.slack.D1={id:'D1',members:['U1','U2']};w.history.D1=[{ts:ts(1),user:'U1',text:'x'}];
+  const a=await w.client('U1').login(true);await a.allow('#genel');await w.cron(1);
+  const source=(await a.api('listDMs')).sources[0],{id}=w.move('#genel'),row=(await a.api('preview',{source,remaining:'all'})).rows[0],message={source,share:true,ts:row.ts,parent:'',rev:row.rev};
+  w.afterPost=()=>new Response('x',{status:502});await a.api('send',message);w.afterPost=null;
+  const inputs={settle:{...message,how:'seen'},preview:{source,remaining:'all'},issues:{id},targets:{id},move:{id,op:'sync'},moveDMs:{...approval,sources:[source]},shareIndex:approval,grantDM:approval,resolve:{id,ts:row.ts,how:'seen'},verifyGrant:{},dropIndex:approval,revokeDM:approval};
+  for(const action of ['board','tick','people','events','coverage','channels','listDMs',...Object.keys(inputs)]){
+    clock.t+=700;   // longer than anything stays in memory
+    const r=await a.api(action,inputs[action]);assert.equal(r.error,undefined,action+' '+r.error);
+  }
+  assert.deepEqual(w.log.filter(r=>/slack\.com$/.test(r.host)&&!r.path.includes('oauth')&&!r.auth.startsWith('slack-')),[]);
+});
+
+test('parallel readers never spend a refresh token twice, and a refused refresh extends nothing',async()=>{
+  const w=office();w.rotate=true;
+  const a=await w.client('U1').login(true);await a.allow('#genel');const {expiry}=w.job(),{expires}=w.dm(),s=await session(w,a);
+  clock.t+=43300;
+  const got=await Promise.allSettled([1,2,3].map(()=>mod.hydrateSlack(w.env,{...s})));
+  assert.ok(got.some(r=>r.status==='fulfilled'));assert.equal(w.refreshes,1);
+  clock.t+=43300;w.denyRefresh=true;assert.match((await a.api('channels')).error,/yenilenemedi/);
+  assert.equal(w.job().expiry,expiry);assert.equal(w.dm().expires,expires);
+});
+
+test('a permission can only be checked and withdrawn by the person who gave it',async()=>{
+  const w=office(),a=await w.client('U1').login(true),b=await w.client('U2').login();
+  await a.allow('#genel');const {id}=w.job();
+  assert.match((await b.api('verifyGrant',{id})).error,/bulunamadı/);await b.api('revoke',{id});assert.ok(w.job().secret);
+  assert.match((await b.api('verifyGrant')).error,/bulunamadı/);assert.ok(w.dm());
+});
+
+test('an ended session is told apart from an error, so the page can offer the sign-in again',async()=>{
+  const w=office(),a=await w.client('U1').login();
+  clock.t+=WEEK+5;assert.equal((await a.api('status')).ready,false);assert.equal((await a.api('board')).http,401);
+});
+
+test('branding cannot insert markup and is separate from who may enter',async()=>{
+  const w=office({COMPANY_NAME:'Demo & Co <test>',BRAND_COLOR:'#005944',COMPANY_LOGO_URL:'https://assets.example.org/logo.svg?x=2&y=4'}),a=w.client('U1');
+  const r=await a.request('/'),text=await r.text();
+  assert.ok(text.includes('Demo &amp; Co &lt;test&gt;'));assert.ok(text.includes('--accent:#005944;'));assert.ok(text.includes('https://assets.example.org/logo.svg?x=2&amp;y=4'));
+  assert.match(r.headers.get('content-security-policy'),/img-src data: https:\/\/assets\.example\.org;/);
+  await a.login();w.env.ALLOWED_EMAIL_DOMAIN='wrong.example.org';assert.equal((await a.api('status')).ready,false);
+});
+
+test('an unusable logo or colour falls back, a missing company domain closes the site',async()=>{
+  const w=office({COMPANY_LOGO_URL:'javascript:alert(1)',BRAND_COLOR:'red;--oops:1'}),a=w.client('U1'),doc=await (await a.request('/')).text();
+  assert.doesNotMatch(doc,/javascript:alert|--oops:1/);assert.ok(doc.includes('id="companyLogo" hidden'));assert.match(doc,/--accent:#5941ce/);
+  w.env.ALLOWED_EMAIL_DOMAIN='';assert.equal((await a.request('/')).status,400);
+});
+
+test('only one exact company domain counts as inside',()=>{
+  const env={ALLOWED_EMAIL_DOMAIN:'example.org'},s={email:'u1@example.org'};
+  assert.equal(mod.colleague('team@example.org',s),true);
+  for(const address of ['no@other.org','x@other.org@example.org','y@notexample.org','z@sub.example.org']){assert.equal(mod.colleague(address,s),false);assert.equal(mod.allowed(env,address),false)}
+});
