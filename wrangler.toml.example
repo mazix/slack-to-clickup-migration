@@ -1,0 +1,24 @@
+name = "migration-center"
+main = "worker.js"
+compatibility_date = "2025-12-01"
+
+[vars]
+APP_ORIGIN = "https://migration.example.org"
+ALLOWED_EMAIL_DOMAIN = "example.org"
+COMPANY_NAME = "Example"
+COMPANY_LOGO_URL = ""
+BRAND_COLOR = "#5941ce"
+SLACK_TEAM_ID = "REPLACE_WITH_TEAM_ID"
+CLICKUP_WORKSPACE_ID = "REPLACE_WITH_WORKSPACE_ID"
+SLACK_CLIENT_ID = "REPLACE_WITH_CLIENT_ID"
+CLICKUP_CLIENT_ID = "REPLACE_WITH_CLIENT_ID"
+MIGRATION_ADMINS = "admin@example.org"
+ENABLE_GROUP_DMS = "list"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "migration-center"
+database_id = "REPLACE_WITH_D1_ID"
+
+[triggers]
+crons = ["*/15 * * * *"]
