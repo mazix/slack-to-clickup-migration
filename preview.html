@@ -49,7 +49,9 @@ a{color:var(--link)}
 .head .inner{display:flex;align-items:center;gap:32px;min-height:64px;padding:0 var(--gutter)}
 .brand{display:flex;align-items:center;gap:10px;font-size:17px;min-width:0}
 .brand strong{font-family:var(--display);letter-spacing:-.01em}
-.brand img{max-width:120px;height:34px;object-fit:contain}
+.brand img{max-width:160px;height:34px;object-fit:contain}
+/* A logo usually spells the name already, so it takes its place. data-own: no company name is set, the product's name is enough once. */
+.brand img:not([hidden])~strong,.brand[data-own] img[hidden]~span{display:none}
 .brand span{color:var(--soft);font-size:14px;padding-left:10px;border-left:1px solid var(--line);white-space:nowrap}
 #nav{display:flex;gap:22px;align-self:stretch;margin-left:auto}
 #nav a{display:flex;align-items:center;gap:7px;color:var(--soft);text-decoration:none;font-weight:500;border-block:2px solid transparent;white-space:nowrap}
@@ -299,6 +301,8 @@ dialog::backdrop{background:#0009}
 .toast{padding:12px 18px;border-radius:14px 14px 3px 14px;background:#000;color:#fff;animation:rise .2s ease-out}
 .toast[data-kind=bad]{background:var(--red);border-radius:14px 14px 14px 3px}
 
+/* Between the phone layout and a wide window, a logo and six tabs leave no room for the product's name. */
+@media(min-width:981px) and (max-width:1220px){.brand img{max-width:132px}.brand img:not([hidden])~span{display:none}}
 @media(max-width:980px){
   .head .inner{flex-wrap:wrap;gap:0 16px;min-height:58px;padding-top:10px}
   .brand{flex:1}
@@ -386,11 +390,11 @@ dialog::backdrop{background:#0009}
 <label class="field"><span data-en="Company name">Şirket adı</span><input id="brandName" class="search" maxlength="60" placeholder="Migration Center"></label>
 <div class="field"><span data-en="Colour">Renk</span><span class="swatch"><input type="color" id="brandColor" value="#5941ce" aria-label="Renk seç" data-en-label="Choose a colour"><input id="brandHex" class="search" maxlength="7" value="#5941ce" aria-label="Renk kodu" data-en-label="Colour code"></span></div>
 <label class="field">Logo<input type="file" id="brandLogo" accept="image/png,image/jpeg,image/webp"></label>
-<p class="hint" data-en="PNG, JPEG or WebP, up to 140 KB. The logo stays in this file. Changes show at once on the page behind.">PNG, JPEG veya WebP, en fazla 140 KB. Logo bu dosyadan dışarı çıkmaz. Değişiklikler arkadaki ekranda hemen görünür.</p>
+<p class="hint" data-en="PNG, JPEG or WebP, up to 140 KB. It takes the place of the name in the header. The logo stays in this file. Changes show at once on the page behind.">PNG, JPEG veya WebP, en fazla 140 KB. Başlıkta şirket adının yerini alır. Logo bu dosyadan dışarı çıkmaz. Değişiklikler arkadaki ekranda hemen görünür.</p>
 <label class="field"><span data-en="Message language">Mesaj dili</span><select id="brandLanguage" class="search"><option value="tr">Türkçe</option><option value="en">English</option></select></label>
 <p class="hint" data-en="The line above every moved message is written in this language. Everyone chooses the language of the interface for themselves.">Taşınan her mesajın başındaki satır bu dilde yazılır. Arayüz dilini herkes kendisi seçer.</p>
 <p id="brandNote" role="status"></p>
-<details><summary data-en="Show the code of worker.js">worker.js kodunu göster</summary><textarea id="code" class="text" rows="10" readonly spellcheck="false" aria-label="worker.js">// Slack → ClickUp Migration Center • Cloudflare Worker (ES module) • 3.0.0
+<details><summary data-en="Show the code of worker.js">worker.js kodunu göster</summary><textarea id="code" class="text" rows="10" readonly spellcheck="false" aria-label="worker.js">// Slack → ClickUp Migration Center • Cloudflare Worker (ES module) • 3.0.1
 // Built from src/ by build.mjs. Change the sources, not this file.
 
 // ── core ──────────────────────────────────────────────────────────────────
@@ -582,7 +586,7 @@ async function clickPages(token,path,key,params=''){
 
 // Appearance is independent of the list of identities allowed into the workspace.
 const defaults={"name": "Migration Center", "domain": "", "team": "", "workspace": "", "admins": "", "logo": "", "color": "#5941ce", "language": "tr"};
-const version='3.0.0';
+const version='3.0.1';
 const companyDomain=env=>mail(env.ALLOWED_EMAIL_DOMAIN??defaults.domain);
 const matchesDomain=(email,domain)=>/^[^@\s]+@[^@\s]+$/.test(mail(email))&amp;&amp;mail(email).split('@')[1]===domain;
 const allowed=(env,email)=>matchesDomain(email,companyDomain(env));
@@ -2903,7 +2907,7 @@ const parts={
 &lt;/style>&lt;/head>
 &lt;body>
 &lt;header class="head">&lt;div class="inner">
-&lt;div class="brand">&lt;img id="companyLogo" {{logo}} alt="" referrerpolicy="no-referrer">&lt;strong>{{name}}&lt;/strong>&lt;span {{product}}>Migration Center&lt;/span>&lt;/div>
+&lt;div class="brand" {{own}}>&lt;img id="companyLogo" {{logo}} alt="{{alt}}" referrerpolicy="no-referrer">&lt;strong>{{name}}&lt;/strong>&lt;span>Migration Center&lt;/span>&lt;/div>
 &lt;nav id="nav">&lt;/nav>
 &lt;div id="account">&lt;/div>
 &lt;/div>&lt;/header>
@@ -2962,7 +2966,9 @@ a{color:var(--link)}
 .head .inner{display:flex;align-items:center;gap:32px;min-height:64px;padding:0 var(--gutter)}
 .brand{display:flex;align-items:center;gap:10px;font-size:17px;min-width:0}
 .brand strong{font-family:var(--display);letter-spacing:-.01em}
-.brand img{max-width:120px;height:34px;object-fit:contain}
+.brand img{max-width:160px;height:34px;object-fit:contain}
+/* A logo usually spells the name already, so it takes its place. data-own: no company name is set, the product's name is enough once. */
+.brand img:not([hidden])~strong,.brand[data-own] img[hidden]~span{display:none}
 .brand span{color:var(--soft);font-size:14px;padding-left:10px;border-left:1px solid var(--line);white-space:nowrap}
 #nav{display:flex;gap:22px;align-self:stretch;margin-left:auto}
 #nav a{display:flex;align-items:center;gap:7px;color:var(--soft);text-decoration:none;font-weight:500;border-block:2px solid transparent;white-space:nowrap}
@@ -3212,6 +3218,8 @@ dialog::backdrop{background:#0009}
 .toast{padding:12px 18px;border-radius:14px 14px 3px 14px;background:#000;color:#fff;animation:rise .2s ease-out}
 .toast[data-kind=bad]{background:var(--red);border-radius:14px 14px 14px 3px}
 
+/* Between the phone layout and a wide window, a logo and six tabs leave no room for the product's name. */
+@media(min-width:981px) and (max-width:1220px){.brand img{max-width:132px}.brand img:not([hidden])~span{display:none}}
 @media(max-width:980px){
   .head .inner{flex-wrap:wrap;gap:0 16px;min-height:58px;padding-top:10px}
   .brand{flex:1}
@@ -4271,8 +4279,9 @@ boot();`].join('\n\n'),
 };
 // Replaces {{name}} marks. Values may contain marks themselves, one level deep.
 function page(nonce,brand,lang){
+  const own=brand.name==='Migration Center';
   const values={...parts,nonce,lang,version,consent:consentVersion,name:brand.name,domain:brand.domain,accent:brand.accent,ink:brand.ink,icon:icon(brand.accent),
-    logo:brand.logo?'src="'+brand.logo+'"':'hidden',product:brand.name==='Migration Center'?'hidden':''};
+    logo:brand.logo?'src="'+brand.logo+'"':'hidden',alt:own?'':brand.name,own:own?'data-own':''};
   const fill=(text,depth=0)=>text.replace(/\{\{([a-z]+)\}\}/g,(all,k)=>k in values?depth&lt;1?fill(values[k],depth+1):values[k]:all);
   return fill(parts.shell);
 }
@@ -4483,12 +4492,12 @@ export default {
 <div class="boxfoot"><button type="button" class="btn" id="codeCopy" data-en="Copy code">Kodu kopyala</button><button type="button" class="btn main" id="codeSave" data-en="Download worker.js">worker.js indir</button></div>
 </dialog>
 <header class="head"><div class="inner">
-<div class="brand"><img id="companyLogo" hidden alt="" referrerpolicy="no-referrer"><strong>Migration Center</strong><span hidden>Migration Center</span></div>
+<div class="brand" data-own><img id="companyLogo" hidden alt="" referrerpolicy="no-referrer"><strong>Migration Center</strong><span>Migration Center</span></div>
 <nav id="nav"></nav>
 <div id="account"></div>
 </div></header>
 <main id="main"></main>
-<footer class="foot"><p id="note"></p><p>v3.0.0</p></footer>
+<footer class="foot"><p id="note"></p><p>v3.0.1</p></footer>
 <dialog id="box" aria-labelledby="boxTitle"></dialog>
 <div id="toasts" role="status" aria-live="polite"></div>
 <noscript><p class="quiet">Bu sayfa için JavaScript gerekli. This page needs JavaScript.</p></noscript>
@@ -5675,10 +5684,10 @@ globalThis.demo.restart=()=>{beat++;Object.assign(S,{me:null,board:null,dms:null
   function show(){
     root.style.setProperty('--accent',brand.color);root.style.setProperty('--on',labelOn(brand.color));
     document.querySelector('.brand strong').textContent=brand.name||'Migration Center';
-    document.querySelector('.brand span').hidden=!brand.name;
+    document.querySelector('.brand').toggleAttribute('data-own',!brand.name);
     const logo=$('companyLogo');
     if(brand.logo)logo.src=brand.logo;
-    logo.hidden=!brand.logo;
+    logo.hidden=!brand.logo;logo.alt=brand.name;
   }
   const source=$('code').value;
   function build(){

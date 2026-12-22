@@ -1,4 +1,4 @@
-// Slack → ClickUp Migration Center • Cloudflare Worker (ES module) • 3.0.0
+// Slack → ClickUp Migration Center • Cloudflare Worker (ES module) • 3.0.1
 // Built from src/ by build.mjs. Change the sources, not this file.
 
 // ── core ──────────────────────────────────────────────────────────────────
@@ -190,7 +190,7 @@ async function clickPages(token,path,key,params=''){
 
 // Appearance is independent of the list of identities allowed into the workspace.
 const defaults={"name": "Migration Center", "domain": "", "team": "", "workspace": "", "admins": "", "logo": "", "color": "#5941ce", "language": "tr"};
-const version='3.0.0';
+const version='3.0.1';
 const companyDomain=env=>mail(env.ALLOWED_EMAIL_DOMAIN??defaults.domain);
 const matchesDomain=(email,domain)=>/^[^@\s]+@[^@\s]+$/.test(mail(email))&&mail(email).split('@')[1]===domain;
 const allowed=(env,email)=>matchesDomain(email,companyDomain(env));
@@ -2511,7 +2511,7 @@ const parts={
 </style></head>
 <body>
 <header class="head"><div class="inner">
-<div class="brand"><img id="companyLogo" {{logo}} alt="" referrerpolicy="no-referrer"><strong>{{name}}</strong><span {{product}}>Migration Center</span></div>
+<div class="brand" {{own}}><img id="companyLogo" {{logo}} alt="{{alt}}" referrerpolicy="no-referrer"><strong>{{name}}</strong><span>Migration Center</span></div>
 <nav id="nav"></nav>
 <div id="account"></div>
 </div></header>
@@ -2570,7 +2570,9 @@ a{color:var(--link)}
 .head .inner{display:flex;align-items:center;gap:32px;min-height:64px;padding:0 var(--gutter)}
 .brand{display:flex;align-items:center;gap:10px;font-size:17px;min-width:0}
 .brand strong{font-family:var(--display);letter-spacing:-.01em}
-.brand img{max-width:120px;height:34px;object-fit:contain}
+.brand img{max-width:160px;height:34px;object-fit:contain}
+/* A logo usually spells the name already, so it takes its place. data-own: no company name is set, the product's name is enough once. */
+.brand img:not([hidden])~strong,.brand[data-own] img[hidden]~span{display:none}
 .brand span{color:var(--soft);font-size:14px;padding-left:10px;border-left:1px solid var(--line);white-space:nowrap}
 #nav{display:flex;gap:22px;align-self:stretch;margin-left:auto}
 #nav a{display:flex;align-items:center;gap:7px;color:var(--soft);text-decoration:none;font-weight:500;border-block:2px solid transparent;white-space:nowrap}
@@ -2820,6 +2822,8 @@ dialog::backdrop{background:#0009}
 .toast{padding:12px 18px;border-radius:14px 14px 3px 14px;background:#000;color:#fff;animation:rise .2s ease-out}
 .toast[data-kind=bad]{background:var(--red);border-radius:14px 14px 14px 3px}
 
+/* Between the phone layout and a wide window, a logo and six tabs leave no room for the product's name. */
+@media(min-width:981px) and (max-width:1220px){.brand img{max-width:132px}.brand img:not([hidden])~span{display:none}}
 @media(max-width:980px){
   .head .inner{flex-wrap:wrap;gap:0 16px;min-height:58px;padding-top:10px}
   .brand{flex:1}
@@ -3879,8 +3883,9 @@ boot();`].join('\n\n'),
 };
 // Replaces {{name}} marks. Values may contain marks themselves, one level deep.
 function page(nonce,brand,lang){
+  const own=brand.name==='Migration Center';
   const values={...parts,nonce,lang,version,consent:consentVersion,name:brand.name,domain:brand.domain,accent:brand.accent,ink:brand.ink,icon:icon(brand.accent),
-    logo:brand.logo?'src="'+brand.logo+'"':'hidden',product:brand.name==='Migration Center'?'hidden':''};
+    logo:brand.logo?'src="'+brand.logo+'"':'hidden',alt:own?'':brand.name,own:own?'data-own':''};
   const fill=(text,depth=0)=>text.replace(/\{\{([a-z]+)\}\}/g,(all,k)=>k in values?depth<1?fill(values[k],depth+1):values[k]:all);
   return fill(parts.shell);
 }

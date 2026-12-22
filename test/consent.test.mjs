@@ -129,6 +129,16 @@ test('branding cannot insert markup and is separate from who may enter',async()=
   await a.login();w.env.ALLOWED_EMAIL_DOMAIN='wrong.example.org';assert.equal((await a.api('status')).ready,false);
 });
 
+test('in the header a logo takes the place of the company name',async()=>{
+  const head=async env=>{const t=await (await office(env).client('U1').request('/')).text();return {bar:t.match(/<div class="brand"[\s\S]*?<\/div>/)[0],rules:t.match(/<style[\s\S]*?<\/style>/)[0]}};
+  const logo='https://assets.example.org/logo.svg',named=await head({COMPANY_NAME:'Demo',COMPANY_LOGO_URL:logo}),bare=await head({COMPANY_LOGO_URL:logo}),plain=await head({});
+  // The name is still there for screen readers and for a logo that does not load.
+  assert.match(named.bar,/^<div class="brand" ><img id="companyLogo" src="[^"]+" alt="Demo"/);assert.ok(named.bar.includes('<strong>Demo</strong><span>Migration Center</span>'));
+  assert.ok(named.rules.includes('.brand img:not([hidden])~strong,.brand[data-own] img[hidden]~span{display:none}'));
+  assert.match(bare.bar,/^<div class="brand" data-own><img id="companyLogo" src="[^"]+" alt=""/);
+  assert.match(plain.bar,/^<div class="brand" data-own><img id="companyLogo" hidden alt=""/);
+});
+
 test('an unusable logo or colour falls back, a missing company domain closes the site',async()=>{
   const w=office({COMPANY_LOGO_URL:'javascript:alert(1)',BRAND_COLOR:'red;--oops:1'}),a=w.client('U1'),doc=await (await a.request('/')).text();
   assert.doesNotMatch(doc,/javascript:alert|--oops:1/);assert.ok(doc.includes('id="companyLogo" hidden'));assert.match(doc,/--accent:#5941ce/);
