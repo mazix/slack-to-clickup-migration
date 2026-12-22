@@ -14,8 +14,9 @@ const parts={
 };
 // Replaces {{name}} marks. Values may contain marks themselves, one level deep.
 export function page(nonce,brand,lang){
+  const own=brand.name==='Migration Center';
   const values={...parts,nonce,lang,version,consent:consentVersion,name:brand.name,domain:brand.domain,accent:brand.accent,ink:brand.ink,icon:icon(brand.accent),
-    logo:brand.logo?'src="'+brand.logo+'"':'hidden',product:brand.name==='Migration Center'?'hidden':''};
+    logo:brand.logo?'src="'+brand.logo+'"':'hidden',alt:own?'':brand.name,own:own?'data-own':''};
   const fill=(text,depth=0)=>text.replace(/\{\{([a-z]+)\}\}/g,(all,k)=>k in values?depth<1?fill(values[k],depth+1):values[k]:all);
   return fill(parts.shell);
 }

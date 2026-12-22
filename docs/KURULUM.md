@@ -60,7 +60,7 @@ Worker'da **Settings → Variables and Secrets** bölümünü açın. Aşağıda
 | `SLACK_CLIENT_ID`, `CLICKUP_CLIENT_ID` | İlgili uygulamanın Client ID değeri |
 | `ENABLE_GROUP_DMS` | Yukarıdaki tablodan seçtiğiniz değer |
 | `MESSAGE_LANGUAGE` | Taşınan her mesajın başındaki satırın dili, `tr` veya `en`. Boşsa Türkçe. Bu satırı bütün şirket okuduğu için ilk aktarımdan önce seçin. |
-| `COMPANY_NAME`, `COMPANY_LOGO_URL`, `BRAND_COLOR` | İsteğe bağlı ad, güvenilir bir HTTPS görseli ve renk kodu, örneğin `#5941ce` |
+| `COMPANY_NAME`, `COMPANY_LOGO_URL`, `BRAND_COLOR` | İsteğe bağlı ad, güvenilir bir HTTPS görseli ve renk kodu, örneğin `#5941ce`. Logo varsa başlıkta adın yerini alır, ad tarayıcı sekmesinde görünür. |
 
 Arayüz Türkçe ve İngilizcedir. Tarayıcısının dili Türkçe olan kişide Türkçe, diğerlerinde İngilizce açılır. Herkes üst çubuktan değiştirebilir, seçim o tarayıcıda kalır.
 

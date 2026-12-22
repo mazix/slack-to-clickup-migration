@@ -13,10 +13,10 @@
   function show(){
     root.style.setProperty('--accent',brand.color);root.style.setProperty('--on',labelOn(brand.color));
     document.querySelector('.brand strong').textContent=brand.name||'Migration Center';
-    document.querySelector('.brand span').hidden=!brand.name;
+    document.querySelector('.brand').toggleAttribute('data-own',!brand.name);
     const logo=$('companyLogo');
     if(brand.logo)logo.src=brand.logo;
-    logo.hidden=!brand.logo;
+    logo.hidden=!brand.logo;logo.alt=brand.name;
   }
   const source=$('code').value;
   function build(){

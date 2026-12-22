@@ -14,7 +14,7 @@ export function preview(worker,read){
   script+=`
 globalThis.demo.restart=()=>{beat++;Object.assign(S,{me:null,board:null,dms:null,channels:null,people:null,events:null,coverage:null,tab:'',find:{},box:null});S.open.clear();S.pick.clear();trail.length=0;history.replaceState(null,'',location.pathname);boot()};`;
   const values={lang:'tr',style:ui('style.css')+'\n'+ui('studio.css'),fonts:ui('fonts.css'),script,version,consent,name:brand.name,domain:'example.org',accent:brand.color,ink:'#fff',color:brand.color,
-    logo:'hidden',product:'hidden',icon:'data:,',slacklogo:picture('slack.svg'),clicklogo:picture('clickup.svg'),
+    logo:'hidden',alt:'',own:'data-own',icon:'data:,',slacklogo:picture('slack.svg'),clicklogo:picture('clickup.svg'),
     code:worker.replace(/&/g,'&amp;').replace(/</g,'&lt;')};
   const fill=(text,depth=0)=>text.replace(/\{\{([a-z]+)\}\}/g,(all,k)=>k in values?depth<1&&k!=='code'?fill(values[k],depth+1):values[k]:all);
   let html=once(ui('index.html'),'<meta charset="utf-8">',`<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'; connect-src 'none'">`);
