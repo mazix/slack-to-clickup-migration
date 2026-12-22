@@ -6,7 +6,7 @@
 #studio .segments button[aria-pressed=true]{color:#000;box-shadow:none}
 #studio .btn{min-height:36px;border-color:#565b63;background:none;color:#fff}
 #studio .btn:hover{background:#24262a}
-.field{display:grid;grid-template-columns:110px minmax(0,1fr);align-items:center;gap:12px;font-weight:550}
+.field{display:grid;grid-template-columns:135px minmax(0,1fr);align-items:center;gap:12px;font-weight:550}
 .field .search{width:100%}
 .swatch{display:flex;gap:10px}
 .swatch input[type=color]{width:52px;height:40px;padding:3px;border:1px solid #c9ced5;border-radius:9px;background:#fff;cursor:pointer}

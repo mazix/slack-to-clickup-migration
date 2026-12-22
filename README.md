@@ -2,7 +2,7 @@
 
 [Türkçe kurulum ve geçiş rehberi](docs/KURULUM.md) · [Data handling](SECURITY.md) · [Configuration example](wrangler.toml.example)
 
-Move Slack channels, direct messages, group DMs and notes to yourself into ClickUp Chat, with threads and files, and leave Slack cleanly. A self-hosted Cloudflare Worker with OAuth for each person and D1 for permissions and delivery tracking. The interface is in Turkish.
+Move Slack channels, direct messages, group DMs and notes to yourself into ClickUp Chat, with threads and files, and leave Slack cleanly. A self-hosted Cloudflare Worker with OAuth for each person and D1 for permissions and delivery tracking. The interface is available in Turkish and English.
 
 **Try it offline.** Download the repository ZIP, extract it and open [preview.html](preview.html) in your browser. It runs the real interface on a sample company, with no account and no network access. Switch between the sign-in screen, an employee and the migration owner in the top bar.
 
@@ -21,7 +21,7 @@ Move Slack channels, direct messages, group DMs and notes to yourself into Click
 - **Everything is visible.** The owner sees progress per channel, who still has to act, what needs a decision, messages per hour, an exportable event log and a checklist for closing Slack. No view contains message text.
 - **Conversations stay as separate as in Slack.** A private channel moves only if everyone in the ClickUp channel is in the Slack channel. A direct message goes only to the same people. An account from outside the company in a public target stops the transfer until the owner approves it.
 
-Messages appear under each author's own ClickUp account. The first line names the Slack author and time, because ClickUp dates every message at the moment it is created. Messages of people who left, have no ClickUp account or are no longer in the channel are posted by a member who allowed the channel, marked **Slack arşivi**. Text is not filtered: keys, passwords and serial numbers arrive exactly as written. Slack is only read, nothing is deleted there.
+Messages appear under each author's own ClickUp account. The first line names the Slack author and time, because ClickUp dates every message at the moment it is created. Messages of people who left, have no ClickUp account or are no longer in the channel are posted by a member who allowed the channel, marked **Slack arşivi** or **Slack archive**. Text is not filtered: keys, passwords and serial numbers arrive exactly as written. Slack is only read, nothing is deleted there.
 
 Not moved: emoji reactions, pins, edit history and Slack system notices. App messages are skipped unless people replied to them or the administrator turns them on.
 
@@ -41,9 +41,13 @@ Administrators run channel transfers. The person list, the event log, uncovered 
 
 A permission lasts seven days from approval. It covers existing messages and those written while it is valid. It can be withdrawn at any time, which takes effect before the next message is sent. Signing out does not end it, and signing in again does not extend it. Permissions given in 2.x keep their original terms and cover messages up to their approval.
 
+### Languages
+
+The interface opens in Turkish if the browser is set to Turkish and in English otherwise. Everyone can switch in the header, and the choice stays in that browser. **MESSAGE_LANGUAGE** (`tr` or `en`, Turkish by default) sets the language of the line above each moved message. The whole company reads that line, so choose it before the first transfer. The text of the messages is never translated.
+
 ### Branding
 
-**COMPANY_NAME**, **COMPANY_LOGO_URL** (an HTTPS image) and **BRAND_COLOR** (six-digit hex) set the appearance. The colour fills the interface as messages arrive. **Marka ve kod** in the preview exports a worker.js with your name, colour and an embedded logo of up to 140 KiB. Keep customised builds out of the public repository. None of these settings grant access.
+**COMPANY_NAME**, **COMPANY_LOGO_URL** (an HTTPS image) and **BRAND_COLOR** (six-digit hex) set the appearance. The colour fills the interface as messages arrive. **Brand and code** in the preview exports a worker.js with your name, colour, message language and an embedded logo of up to 140 KiB. Keep customised builds out of the public repository. None of these settings grant access.
 
 ### Limits
 

@@ -124,7 +124,7 @@ test('the sample company answers like the Worker',async()=>{
   w.history.D1.push(say(9,'U1','ek',{files:[file(w,'F2','plan.pdf','application/pdf',png)]}));
   const D1=(await a.dms()).find(x=>x.entry.id==='D1'),genel=w.move('#genel').id;
   const page={};new Function('globalThis',read('src/ui/demo.js'))(page);
-  const demo=page.demo.act,sample=demo.board().channels.find(m=>m.stats.fix).id;
+  const demo=(action,more)=>page.demo.answer({action,...more},'tr'),sample=demo('board').channels.find(m=>m.stats.fix).id;
   const paths=(x,at='')=>Array.isArray(x)?x.flatMap(v=>paths(v,at+'[]')):x&&typeof x==='object'?Object.entries(x).flatMap(([k,v])=>[at+'.'+k,...paths(v,at+'.'+k)]):[];
   const same=(name,real,mine)=>{
     const clean=p=>[...new Set(paths(p))].filter(k=>!/\.(why|opts|people)\./.test(k)).sort(),{http,...answer}=real;
@@ -138,9 +138,9 @@ test('the sample company answers like the Worker',async()=>{
     };
     assert.deepEqual([missing.filter(k=>!open(k,mine)),extra.filter(k=>!open(k,answer))],[[],[]],name);
   };
-  same('status',await a.api('status'),demo.status());same('board',await a.api('board'),{...demo.board(),needs:[{entry:{id:'',label:'',channel:true,private:true,archived:true,shared:true},proof:'',n:1}],dms:(page.demo.show('staff',2),demo.board().dms),dm:demo.board().dm,index:null});
+  same('status',await a.api('status'),demo('status'));same('board',await a.api('board'),{...demo('board'),needs:[{entry:{id:'',label:'',channel:true,private:true,archived:true,shared:true},proof:'',n:1}],dms:(page.demo.show('staff',2),demo('board').dms),dm:demo('board').dm,index:null});
   page.demo.show('owner',2);
-  for(const action of ['people','events','coverage','channels'])same(action,await a.api(action),demo[action]({}));
-  same('listDMs',await a.api('listDMs'),demo.listDMs());same('issues',await a.api('issues',{id:genel}),demo.issues({id:sample}));
-  same('targets',await a.api('targets',{id:genel}),demo.targets());same('preview',await a.api('preview',{source:D1,remaining:'all'}),demo.preview({source:demo.listDMs().sources[1],remaining:'all'}));
+  for(const action of ['people','events','coverage','channels','listDMs'])same(action,await a.api(action),demo(action));
+  same('issues',await a.api('issues',{id:genel}),demo('issues',{id:sample}));same('targets',await a.api('targets',{id:genel}),demo('targets'));
+  same('preview',await a.api('preview',{source:D1,remaining:'all'}),demo('preview',{source:demo('listDMs').sources[1],remaining:'all'}));
 });

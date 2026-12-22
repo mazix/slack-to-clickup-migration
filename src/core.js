@@ -1,7 +1,31 @@
 // Small helpers shared by every module. No network access, no stored state.
 export const enc=new TextEncoder();
-export class Stop extends Error {}
+
+// Every text a person reads exists in Turkish and in English. T(turkish, english) keeps both, J`…` joins
+// texts with plain parts, and the reader's language is picked when an answer leaves the Worker.
+export const T=(tr,en)=>({tr,en});
+const isText=x=>typeof x?.tr==='string'&&typeof x.en==='string';
+export function J(glue,...parts){
+  const side=k=>glue.reduce((out,piece,i)=>out+piece+(i<parts.length?isText(parts[i])?parts[i][k]:parts[i]:''),'');
+  return T(side('tr'),side('en'));
+}
+export const plural=(n,one)=>n+' '+one+(n===1?'':'s');
+export function inLanguage(x,lang){
+  if(Array.isArray(x))return x.map(v=>inLanguage(v,lang));
+  if(!x||typeof x!=='object')return x;
+  return isText(x)?x[lang]:Object.fromEntries(Object.entries(x).map(([k,v])=>[k,inLanguage(v,lang)]));
+}
+// Stored texts keep both languages as JSON. Rows of earlier releases are plain Turkish.
+export const packed=(x,max=400)=>isText(x)?JSON.stringify(T(x.tr.slice(0,max),x.en.slice(0,max))):String(x).slice(0,max);
+export function unpacked(s){
+  if(typeof s==='string'&&s.startsWith('{"tr":'))try{return JSON.parse(s)}catch{}
+  return s;
+}
+export class Stop extends Error{
+  constructor(text){super(isText(text)?text.tr:text);this.text=text}
+}
 export function check(ok,why){if(!ok)throw new Stop(why)}
+
 export async function hash(s){
   const buf=await crypto.subtle.digest('SHA-256',enc.encode(s));
   return [...new Uint8Array(buf)].map(x=>x.toString(16).padStart(2,'0')).join('');
@@ -17,10 +41,6 @@ export const clickID=x=>typeof x==='string'&&/^[a-zA-Z0-9_-]{1,128}$/.test(x);
 export const cleanName=n=>String(n||'').replace(/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g,' ').trim().slice(0,80);
 export const htmlSafe=value=>String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 export const byLabel=(a,b)=>a.label.localeCompare(b.label,'tr');
-const dates=new Intl.DateTimeFormat('tr-TR',{timeZone:'Europe/Istanbul',day:'2-digit',month:'2-digit',
-  year:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});
-export const slackDate=ts=>dates.format(new Date(Number(ts)*1000));
-export const clock=seconds=>dates.format(new Date(seconds*1000)).slice(-8,-3);
 export const WEEK=7*24*60*60;
 export const scopeOf=s=>s.team+'-'+s.workspace;
 

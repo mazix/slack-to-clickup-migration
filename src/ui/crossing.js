@@ -4,19 +4,25 @@ const decisions=new Set(['target','members','guests','breaker','identity','error
 const waits=new Set(['perm','archive','reader','noclick']);
 function phase(m){
   const s=m.stats||{},say=(key,text)=>({key,text});
-  if(m.stage==='out')return say('out','Kapsam dışı');
-  if(m.stage==='done')return s.fix?say('look','Bitti, '+num(s.fix)+' mesaj kontrol bekliyor'):say('done','Bitti');
-  if(decisions.has(m.code))return say('stop','Senden karar bekliyor');
-  if(waits.has(m.code))return say('wait','İzin bekliyor');
-  if(m.code==='paused'||!m.run&&m.goal==='send')return say('paused','Duraklatıldı');
-  if(m.code==='ready'||m.stage==='send'&&m.goal!=='send')return say('ready','Başlatmaya hazır');
-  if(m.code==='quota')return say('move',m.next?'Kota doldu, '+hour(m.next)+' sularında sürecek':'Kota doldu, birazdan sürecek');
-  if(m.code==='retry')return say('move','Kısa bir aradan sonra sürecek');
-  if(m.stage!=='send')return say('scan',s.ok?'Yeni mesajlar aranıyor':'Geçmiş taranıyor');
-  return say('move','Taşınıyor');
+  if(m.stage==='out')return say('out',T('Kapsam dışı','Left out'));
+  if(m.stage==='done')return s.fix?say('look',T('Bitti, '+num(s.fix)+' mesaj kontrol bekliyor','Done, '+some(s.fix,'message')+' to check')):say('done',T('Bitti','Done'));
+  if(decisions.has(m.code))return say('stop',T('Senden karar bekliyor','Needs your decision'));
+  if(waits.has(m.code))return say('wait',T('İzin bekliyor','Waiting for permission'));
+  if(m.code==='paused'||!m.run&&m.goal==='send')return say('paused',T('Duraklatıldı','Paused'));
+  if(m.code==='ready'||m.stage==='send'&&m.goal!=='send')return say('ready',T('Başlatmaya hazır','Ready to start'));
+  if(m.code==='quota')return say('move',m.next?T('Kota doldu, '+hour(m.next)+' sularında sürecek','Rate limit reached, continues around '+hour(m.next)):T('Kota doldu, birazdan sürecek','Rate limit reached, continues shortly'));
+  if(m.code==='retry')return say('move',T('Kısa bir aradan sonra sürecek','Continues after a short break'));
+  if(m.stage!=='send')return say('scan',s.ok?T('Yeni mesajlar aranıyor','Looking for new messages'):T('Geçmiş taranıyor','Scanning the history'));
+  return say('move',T('Taşınıyor','Moving'));
 }
-const stateText=m=>['wait','stop'].includes(m.phase.key)&&m.flag?m.flag.replace(' · ',': '):m.phase.text;
+// Where a person has to act, the server says why. Everything else is said by the state itself.
+function stateText(m){
+  if(!['wait','stop'].includes(m.phase.key)||!m.flag)return m.phase.text;
+  const why=m.flag.replace(' · ',': ');
+  return m.code==='error'&&m.next?why.replace(/\.?$/,'. ')+T(hour(m.next)+' sularında yeniden denenecek.','Trying again around '+hour(m.next)+'.'):why;
+}
 const share=m=>{const s=m.stats||{};return s.total?1-(s.left||0)/s.total:0};
+const percent=x=>T('%'+Math.floor(x*100),Math.floor(x*100)+'%');
 const sum=(moves,key)=>moves.reduce((n,m)=>n+(m.stats?.[key]||0),0);
 
 // ── The crossing ───────────────────────────────────────────────────────────
@@ -62,13 +68,13 @@ function plan(items,W){
 const watch=node=>new ResizeObserver(()=>{if(node.clientWidth!==seaWidth){seaWidth=node.clientWidth;draw()}}).observe(node);
 function crossing(items,unit,open){
   const W=seaWidth||1160,shown=items.filter(x=>x.phase.key!=='out'),p=plan(shown,W),moves=shown.map(x=>x.m),px=n=>Math.round(n*10)/10+'px';
-  const count={slack:sum(moves,'left'),click:sum(moves,'ok')};
-  return h('div.sea',{born:watch,role:'img','aria-label':'Slack’te '+num(count.slack)+' mesaj kaldı, '+num(count.click)+' mesaj ClickUp’a ulaştı',css:{'--h':px(p.height)},onpointerleave:()=>{if(tip){tip=null;draw()}}},
+  const count={slack:sum(moves,'left'),click:sum(moves,'ok')},units=n=>unit==='channel'?T(num(n)+' kanal',some(n,'channel')):T(num(n)+' sohbet',some(n,'conversation'));
+  return h('div.sea',{born:watch,role:'img','aria-label':T('Slack’te '+num(count.slack)+' mesaj kaldı, '+num(count.click)+' mesaj ClickUp’a ulaştı',some(count.slack,'message')+' left in Slack, '+some(count.click,'message')+' arrived in ClickUp'),css:{'--h':px(p.height)},onpointerleave:()=>{if(tip){tip=null;draw()}}},
     p.lands.map(l=>h('div.land',{key:l.side,'data-side':l.side,css:{'--x':px(l.x),'--y':px(l.y),'--w':px(l.w),'--h':px(l.h)}},
-      h('span.where',h('img',{src:logos[l.side],alt:''}),l.side==='slack'?'Slack’te':'ClickUp’ta'),
-      h('strong',num(count[l.side]),h('span','mesaj')),h('span.unit',num(l.n)+' '+unit+(l.side==='slack'&&p.more>0?', '+p.more+' tanesi daha yolda':'')))),
+      h('span.where',h('img',{src:logos[l.side],alt:''}),l.side==='slack'?T('Slack’te','In Slack'):T('ClickUp’ta','In ClickUp')),
+      h('strong',num(count[l.side]),h('span',T('mesaj',count[l.side]===1?'message':'messages'))),h('span.unit',units(l.n)+(l.side==='slack'&&p.more>0?T(', '+p.more+' tanesi daha yolda',', '+p.more+' more on the way'):'')))),
     p.lanes.map(l=>h('div.lane',{key:l.x.id,'data-s':l.x.phase.key,css:{'--x':px(l.x0),'--y':px(l.y),'--w':px(l.w),'--p':String(l.p)}},
-      h('span.laneName',l.x.m.label),h('span.laneNote',l.x.phase.key==='move'?'%'+Math.floor(l.p*100):l.x.phase.text),h('i.track',h('i.wake')))),
+      h('span.laneName',l.x.m.label),h('span.laneNote',l.x.phase.key==='move'?percent(l.p):l.x.phase.text),h('i.track',h('i.wake')))),
     shown.map(x=>{
       const at=p.spots.get(x.id);
       return h('i.bubble',{key:x.id,'data-s':x.phase.key,css:{'--x':px(at.x),'--y':px(at.y),'--size':px(at.size)},onclick:()=>open(x),
@@ -76,9 +82,10 @@ function crossing(items,unit,open){
     }),
     tip&&h('span.tip',{css:{'--x':px(between(tip.x,110,W-110)),'--y':px(tip.y)}},tip.text));
 }
-const legendText={scan:'Taranıyor',ready:'Hazır',wait:'İzin bekliyor',stop:'Karar bekliyor',paused:'Duraklatıldı',move:'Taşınıyor',look:'Kontrol bekliyor',done:'Bitti',out:'Kapsam dışı'};
+const legendText=()=>({scan:T('Taranıyor','Scanning'),ready:T('Hazır','Ready'),wait:T('İzin bekliyor','Waiting for permission'),stop:T('Karar bekliyor','Needs a decision'),paused:T('Duraklatıldı','Paused'),
+  move:T('Taşınıyor','Moving'),look:T('Kontrol bekliyor','To check'),done:T('Bitti','Done'),out:T('Kapsam dışı','Left out')});
 function legend(items,open){
   const n={};
   for(const x of items)n[x.phase.key]=(n[x.phase.key]||0)+1;
-  return h('div.legend',Object.keys(legendText).filter(k=>n[k]).map(k=>h('button',{key:k,type:'button',onclick:()=>open(k)},mark(k),legendText[k],h('b',num(n[k])))));
+  return h('div.legend',Object.entries(legendText()).filter(([k])=>n[k]).map(([k,text])=>h('button',{key:k,type:'button',onclick:()=>open(k)},mark(k),text,h('b',num(n[k])))));
 }

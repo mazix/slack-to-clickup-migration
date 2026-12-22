@@ -1,5 +1,5 @@
 // D1 schema, event log and small settings. Message text, file bytes and tokens never enter these tables.
-import {now,WEEK} from './core.js';
+import {now,WEEK,packed} from './core.js';
 
 const schema='3';
 const tables=[
@@ -59,7 +59,7 @@ export async function getMeta(db,k){return (await db.prepare('SELECT v FROM mc_m
 // Levels: audit (who allowed or changed what), info, warn, error. Rows are written in one statement.
 export async function record(db,space,rows){
   if(!rows.length)return;
-  const list=rows.map(r=>({at:r.at||now(),level:r.level,actor:r.actor||'',move:r.move||'',code:r.code||'',text:String(r.text).slice(0,400)}));
+  const list=rows.map(r=>({at:r.at||now(),level:r.level,actor:r.actor||'',move:r.move||'',code:r.code||'',text:packed(r.text)}));
   await db.prepare(`INSERT INTO mc_events(space,at,level,actor,move,code,text)
     SELECT ?,json_extract(value,'$.at'),json_extract(value,'$.level'),json_extract(value,'$.actor'),json_extract(value,'$.move'),json_extract(value,'$.code'),json_extract(value,'$.text') FROM json_each(?)`)
     .bind(space,JSON.stringify(list)).run();
@@ -75,7 +75,7 @@ export async function purge(db){
     db.prepare('DELETE FROM mc_index WHERE seen<=?').bind(t-WEEK),
     db.prepare('DELETE FROM mc_login WHERE expires<=?').bind(t),
     db.prepare('DELETE FROM mc_dm_grants WHERE expires<=?').bind(t),
-    db.prepare("UPDATE mc_jobs SET secret=NULL,updated=?,stage='closed',flag='Süre doldu' WHERE secret IS NOT NULL AND expiry<=?").bind(t,t),
+    db.prepare("UPDATE mc_jobs SET secret=NULL,updated=?,stage='closed',flag='expired' WHERE secret IS NOT NULL AND expiry<=?").bind(t,t),
     db.prepare('DELETE FROM mc_jobs WHERE secret IS NULL AND updated<?').bind(t-30*DAY),
     // Progress details go after a quiet month. Receipts stay, so nothing is ever sent twice.
     ...['mc_items','mc_replies','mc_authors'].map(name=>db.prepare('DELETE FROM '+name+' WHERE move IN (SELECT id FROM mc_moves WHERE updated<?)').bind(t-30*DAY)),

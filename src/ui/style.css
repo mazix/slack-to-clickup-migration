@@ -49,6 +49,8 @@ a{color:var(--link)}
 #account{display:flex;align-items:center;gap:12px;color:var(--soft);font-size:13.5px;min-width:0}
 #account span{max-width:170px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #account .btn{min-height:34px;padding:0 12px}
+#account .btn.plain{padding:0 8px;margin-inline:-8px;color:var(--soft);font-weight:500}
+#account .btn.plain:hover:not(:disabled){background:none;color:var(--ink)}
 main{flex:1;width:100%;padding:44px var(--gutter) 72px}
 .foot{display:flex;justify-content:space-between;gap:20px;padding:18px var(--gutter);border-top:1px solid var(--line);color:var(--soft);font-size:13px}
 .top{display:grid;gap:14px;margin-bottom:38px}

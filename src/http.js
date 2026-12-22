@@ -2,7 +2,7 @@
 //   wait      seconds until the provider accepts calls again (HTTP 429)
 //   rejected  the provider refused the request, nothing was created (4xx)
 //   transient the outcome is unknown or temporary (timeout, network, 5xx, unreadable answer)
-import {Stop,check,now} from './core.js';
+import {Stop,check,now,T,J} from './core.js';
 
 export const meter={http:0};
 const quotas=new Map();
@@ -40,18 +40,18 @@ export async function requestJSON(url,options,label,ms=18000){
   try{res=await timed(url,options,ms)}
   catch(e){
     const late=e?.name==='TimeoutError'||e?.name==='AbortError';
-    throw Object.assign(new Stop(label+(late?' • Zaman aşımı.':' • API bağlantısı kurulamadı.')),{transient:true,detail:late?'timeout':'network'});
+    throw Object.assign(new Stop(J`${label} • ${late?T('Zaman aşımı.','Timed out.'):T('API bağlantısı kurulamadı.','The API could not be reached.')}`),{transient:true,detail:late?'timeout':'network'});
   }
   noteQuota(options.headers?.Authorization,res);
   if(res.ok){
     let j;
-    try{j=await res.json()}catch{throw Object.assign(new Stop(label+' • API yanıtı okunamadı.'),{transient:true,status:res.status,detail:'invalid json'})}
-    if(!j||typeof j!=='object')throw Object.assign(new Stop(label+' • Boş yanıt.'),{transient:true,status:res.status,detail:'empty'});
+    try{j=await res.json()}catch{throw Object.assign(new Stop(J`${label} • ${T('API yanıtı okunamadı.','The answer could not be read.')}`),{transient:true,status:res.status,detail:'invalid json'})}
+    if(!j||typeof j!=='object')throw Object.assign(new Stop(J`${label} • ${T('Boş yanıt.','Empty answer.')}`),{transient:true,status:res.status,detail:'empty'});
     return j;
   }
   if(res.status===429){
     discard(res);
-    throw Object.assign(new Stop(label+' • Kota doldu. Kısa süre sonra devam edilecek.'),{wait:Math.min(3600,Math.max(1,Math.ceil(resetIn(res)||62))),status:429});
+    throw Object.assign(new Stop(J`${label} • ${T('Kota doldu. Kısa süre sonra devam edilecek.','Rate limit reached. It continues shortly.')}`),{wait:Math.min(3600,Math.max(1,Math.ceil(resetIn(res)||62))),status:429});
   }
   let detail='';
   try{
@@ -59,7 +59,7 @@ export async function requestJSON(url,options,label,ms=18000){
     let j={};try{j=JSON.parse(text)}catch{}
     detail=tidy([j.ECODE,j.err||j.message||j.error].filter(x=>typeof x==='string').join(' '));
   }catch{}
-  const e=new Stop(label+' • HTTP '+res.status+(res.status===413?'. ClickUp dosyayı boyutu nedeniyle reddetti.':res.status===401?'. Hesabı yeniden bağla.':'.'));
+  const e=new Stop(J`${label} • HTTP ${res.status}.${res.status===413?T(' ClickUp dosyayı boyutu nedeniyle reddetti.',' ClickUp refused the file because of its size.'):res.status===401?T(' Hesabı yeniden bağla.',' Connect the account again.'):''}`);
   e.status=res.status;e.detail=detail;
   if(rejections.has(res.status)||res.status>=300&&res.status<400)e.rejected=true;else e.transient=true;
   throw e;
@@ -76,7 +76,7 @@ async function call(url,token,label,body){
     ...(body?{body:JSON.stringify(body)}:{})},label);
   if(j.ok===false){
     const code=tidy(j.error);
-    const e=new Stop(label+' • '+(deadLogin.has(code)||['channel_not_found','not_in_channel','thread_not_found'].includes(code)?code:'erişim sağlanamadı'));
+    const e=new Stop(J`${label} • ${deadLogin.has(code)||['channel_not_found','not_in_channel','thread_not_found'].includes(code)?code:T('erişim sağlanamadı','no access')}`);
     e.code=code;e.detail=code;
     if(slackHiccup.has(code))e.transient=true;else e.rejected=true;
     throw e;
@@ -84,37 +84,37 @@ async function call(url,token,label,body){
   return j;
 }
 export const stCall=(token,op,params={})=>call('https://slack.com/api/'+op+'?'+new URLSearchParams(params),token,'Slack '+op);
-export const cuCall=(token,path,label,body)=>call('https://api.clickup.com/api/'+path,token,'ClickUp '+label,body);
+export const cuCall=(token,path,label,body)=>call('https://api.clickup.com/api/'+path,token,J`ClickUp ${label}`,body);
 
 export function rowsOf(j,key){
   const rows=[j?.data,j?.[key],j?.data?.[key],j].find(Array.isArray);
-  check(rows,'ClickUp • '+key+' yanıtı doğrulanamadı.');
+  check(rows,T('ClickUp • '+key+' yanıtı doğrulanamadı.','ClickUp • The answer about '+key+' could not be verified.'));
   return rows;
 }
 export async function slackPages(token,op,params,key,limit=200){
   const out=[];let cursor='';
   for(let n=0;n<40;n++){
     const j=await stCall(token,op,{...params,limit,...(cursor?{cursor}:{})});
-    check(Array.isArray(j[key]),'Slack listesi eksik.');
+    check(Array.isArray(j[key]),T('Slack listesi eksik.','The Slack list is incomplete.'));
     out.push(...j[key]);
     const next=j.response_metadata?.next_cursor;
     if(!next)return out;
-    check(next!==cursor,'Slack listesi ilerlemedi.');cursor=next;
+    check(next!==cursor,T('Slack listesi ilerlemedi.','The Slack list did not move on.'));cursor=next;
   }
-  throw new Stop('Slack sayfa sınırı aşıldı. Eksik liste kullanılmadı.');
+  throw new Stop(T('Slack sayfa sınırı aşıldı. Eksik liste kullanılmadı.','Slack returned too many pages. The incomplete list was not used.'));
 }
 export const nextCursor=j=>j.next_cursor||j.pagination?.next_cursor||j.data?.next_cursor||j.data?.pagination?.next_cursor||'';
 export async function clickPages(token,path,key,params=''){
   const rows=[];let cursor='';
   for(let n=0;n<40;n++){
-    const j=await cuCall(token,path+'?limit=50'+params+(cursor?'&cursor='+encodeURIComponent(cursor):''),'listesi');
+    const j=await cuCall(token,path+'?limit=50'+params+(cursor?'&cursor='+encodeURIComponent(cursor):''),T('listesi','list'));
     rows.push(...rowsOf(j,key));
     const next=nextCursor(j);
     if(!next){
-      check(!j.has_more&&!j.data?.has_more&&!j.pagination?.has_more&&!j.data?.pagination?.has_more,'ClickUp listesi eksik.');
+      check(!j.has_more&&!j.data?.has_more&&!j.pagination?.has_more&&!j.data?.pagination?.has_more,T('ClickUp listesi eksik.','The ClickUp list is incomplete.'));
       return rows;
     }
-    check(next!==cursor,'ClickUp listesi ilerlemedi.');cursor=next;
+    check(next!==cursor,T('ClickUp listesi ilerlemedi.','The ClickUp list did not move on.'));cursor=next;
   }
-  throw new Stop('ClickUp sayfa sınırı aşıldı. Eksik liste kullanılmadı.');
+  throw new Stop(T('ClickUp sayfa sınırı aşıldı. Eksik liste kullanılmadı.','ClickUp returned too many pages. The incomplete list was not used.'));
 }

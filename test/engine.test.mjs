@@ -230,7 +230,7 @@ test('a conversation with someone who left goes to a channel only its owner can 
   const a=await w.client('U1').login(),b=await w.client('U2').login(true);
   const list=await a.dms();assert.deepEqual(list.map(x=>[x.entry.id,x.status]),[['D0','self'],['D9','vault'],['G1','ready']]);
   await a.api('moveDMs',{...approval,sources:list});await w.cron(3);
-  for(const label of ['Cem','Kendime mesajlar'])assert.equal(w.move(label).stage,'done',w.move(label).flag);
+  for(const label of ['Cem',''])assert.equal(w.move(label).stage,'done',w.move(label).flag);
   const by=id=>w.shown().filter(m=>m.channel===id),vault=Object.values(w.channels).find(c=>c.type==='CHANNEL');
   assert.deepEqual([vault.visibility,vault.members],['PRIVATE',['1']]);assert.match(vault.name,/^Slack DM · Cem · Ada$/);
   assert.deepEqual(by(vault.id).map(m=>m.content.split(' · ')[0]),['Slack arşivi','Slack']);

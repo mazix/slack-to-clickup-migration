@@ -1,8 +1,8 @@
 // Delivers one Slack message exactly once. The receipt in "sent" is claimed before the request and
 // settled after it, so a lost answer is looked up in ClickUp instead of being sent again blindly.
-import {Stop,check,hash,now,clickID} from './core.js';
+import {Stop,check,hash,now,clickID,T} from './core.js';
 import {cuCall,rowsOf,nextCursor} from './http.js';
-import {item,heading,pieces,plainEnough,escaped,same,flat,lostText} from './content.js';
+import {item,heading,pieces,plainEnough,escaped,same,flat,wordsOf} from './content.js';
 import {uploadFile,embed,hasFiles} from './files.js';
 
 const settleAfter=30;   // seconds before an unanswered request is looked up
@@ -10,6 +10,7 @@ const resendAfter=75;   // seconds before a message that is certainly absent may
 export const receiptKey=(owner,ts)=>hash(JSON.stringify([owner,ts]));
 export const messageAuthor=msg=>msg.user_id??msg.creator_id??msg.user?.id??msg.creator?.id??msg.author?.id??msg.author_id;
 const chat=job=>'v3/workspaces/'+job.workspace+'/chat/';
+const requests={send:T('mesaj gönderimi','message delivery'),reply:T('yanıt gönderimi','reply delivery'),look:T('gönderim kontrolü','delivery check'),open:T('gönderim doğrulaması','delivery verification')};
 
 // What is still missing, judging by the receipt. Older releases used several closing states.
 export function outstanding(state,files,miss=''){
@@ -39,8 +40,8 @@ async function claim(job,writer,k,ts,to,prior){
   ]);
   if(done[1].meta.changes===1)return;
   const state=(await load(db,k)).state;
-  if((state||'')!==(prior||''))throw Object.assign(new Stop('Bu mesaj şu anda başka bir işlemde.'),{again:10,taken:true});
-  throw Object.assign(new Stop('Aktarım durduruldu veya yazar izni kalktı.'),{lost:true});
+  if((state||'')!==(prior||''))throw Object.assign(new Stop(T('Bu mesaj şu anda başka bir işlemde.','Another run is working on this message.')),{again:10,taken:true});
+  throw Object.assign(new Stop(T('Aktarım durduruldu veya yazar izni kalktı.','The transfer was stopped or the author withdrew the permission.')),{lost:true});
 }
 const release=(job,k,from,prior)=>(prior?job.db.prepare('UPDATE sent SET state=? WHERE k=? AND state=?').bind(prior,k,from)
   :job.db.prepare('DELETE FROM sent WHERE k=? AND state=?').bind(k,from)).run();
@@ -51,20 +52,20 @@ const settle=(job,k,state,msg,miss='')=>job.db.batch([
 
 async function post(job,writer,k,ts,prior,to,body,parent,flatBody){
   await claim(job,writer,k,ts,to,prior);
-  const send=async(path,label,content)=>{
-    const res=await cuCall(writer.ct,path,label,{type:'message',...body,content}),msg=res.data??res;
-    if(!clickID(String(msg.id??'')))throw Object.assign(new Stop('ClickUp mesaj kimliği alınamadı.'),{transient:true,detail:'message id'});
+  const send=async(path,name,content)=>{
+    const res=await cuCall(writer.ct,path,name,{type:'message',...body,content}),msg=res.data??res;
+    if(!clickID(String(msg.id??'')))throw Object.assign(new Stop(T('ClickUp mesaj kimliği alınamadı.','ClickUp returned no message ID.')),{transient:true,detail:'message id'});
     return {...msg,id:String(msg.id)};
   };
   try{
     if(parent){
-      try{return await send(chat(job)+'messages/'+parent+'/replies','yanıt gönderimi',body.content)}
+      try{return await send(chat(job)+'messages/'+parent+'/replies',requests.reply,body.content)}
       // The thread cannot take replies. The refusal is certain, so the message goes to the conversation itself.
       catch(e){if(!e.rejected||![400,404].includes(e.status))throw e}
       delete body.send_reply_to_channel;
-      return await send(chat(job)+'channels/'+job.target+'/messages','mesaj gönderimi',flatBody);
+      return await send(chat(job)+'channels/'+job.target+'/messages',requests.send,flatBody);
     }
-    return await send(chat(job)+'channels/'+job.target+'/messages','mesaj gönderimi',body.content);
+    return await send(chat(job)+'channels/'+job.target+'/messages',requests.send,body.content);
   }catch(e){
     if(e.wait||e.rejected)await release(job,k,to,prior);
     else if(e.transient)e.again=settleAfter;   // the claim stays: the message may exist
@@ -76,7 +77,7 @@ async function find(job,writer,since,match,parent,format){
   for(const path of [parent&&'messages/'+parent+'/replies','channels/'+job.target+'/messages'].filter(Boolean)){
     let cursor='',sure=false;
     for(let n=0;n<8&&!sure;n++){
-      const j=await cuCall(writer.ct,chat(job)+path+'?limit=100&content_format='+encodeURIComponent(format)+(cursor?'&cursor='+encodeURIComponent(cursor):''),'gönderim kontrolü');
+      const j=await cuCall(writer.ct,chat(job)+path+'?limit=100&content_format='+encodeURIComponent(format)+(cursor?'&cursor='+encodeURIComponent(cursor):''),requests.look);
       const rows=rowsOf(j,path.endsWith('replies')?'replies':'messages');
       const hit=rows.find(r=>String(messageAuthor(r))===writer.click&&match(r));
       if(hit)return hit;
@@ -90,7 +91,7 @@ async function find(job,writer,since,match,parent,format){
 }
 const samePerson=(msg,writer)=>{
   const who=messageAuthor(msg);
-  if(who!=null&&String(who)!==writer.click)throw Object.assign(new Stop('Mesaj beklenen ClickUp hesabından gitmedi. Aktarım durduruldu.'),{identity:true});
+  if(who!=null&&String(who)!==writer.click)throw Object.assign(new Stop(T('Mesaj beklenen ClickUp hesabından gitmedi. Aktarım durduruldu.','The message did not come from the expected ClickUp account. The transfer was stopped.')),{identity:true});
 };
 // ClickUp answered with an id, so the message exists. This only notices when it looks different.
 async function readBack(job,writer,msg,looksRight,format){
@@ -99,7 +100,7 @@ async function readBack(job,writer,msg,looksRight,format){
   // An answer without the text is opened again a few times per run. Doing it always would halve the speed.
   if(msg.content===undefined&&(job.opened=(job.opened||0)+1)>3)return true;
   try{
-    const r=await cuCall(writer.ct,chat(job)+'messages/'+msg.id+'?content_format='+encodeURIComponent(format),'gönderim doğrulaması'),fresh=r.data??r;
+    const r=await cuCall(writer.ct,chat(job)+'messages/'+msg.id+'?content_format='+encodeURIComponent(format),requests.open),fresh=r.data??r;
     samePerson(fresh,writer);
     return looksRight(fresh);
   }catch(e){if(e.identity)throw e;return true}
@@ -108,11 +109,11 @@ async function readBack(job,writer,msg,looksRight,format){
 // An earlier attempt never got an answer. Look it up before doing anything else.
 async function resume(job,writer,k,known,match,parent,format){
   const age=now()-known.at;
-  if(age<settleAfter)throw Object.assign(new Stop('Önceki isteğin sonucu bekleniyor.'),{again:settleAfter-age});
+  if(age<settleAfter)throw Object.assign(new Stop(T('Önceki isteğin sonucu bekleniyor.','Waiting for the result of the previous request.')),{again:settleAfter-age});
   const hit=await find(job,writer,known.at-120,match,parent,format);
   if(hit)return {hit};
   if(hit===undefined)return {unsure:true};
-  if(age<resendAfter)throw Object.assign(new Stop('Önceki isteğin sonucu kontrol ediliyor.'),{again:resendAfter-age});
+  if(age<resendAfter)throw Object.assign(new Stop(T('Önceki isteğin sonucu kontrol ediliyor.','Checking the result of the previous request.')),{again:resendAfter-age});
   await release(job,k,known.state,known.prior);
   return {gone:true};
 }
@@ -120,9 +121,9 @@ async function resume(job,writer,k,known,match,parent,format){
 // A 2.x release stopped here without an answer and did not note when. Its message is looked for in the
 // whole conversation, which is read once per run. Found means delivered, certainly absent means it can be
 // sent. A message from the same second with another text stays a question for a person.
-async function resumeOld(job,writer,k,known,m,row,parent,format){
-  const age=now()-(job.born||0);
-  if(age<300)throw Object.assign(new Stop('Önceki sürümün son isteği bekleniyor.'),{again:300-age});
+async function resumeOld(job,writer,k,known,m,parent,format){
+  const age=now()-(job.born||0),row=item(m,{...job.source,lang:'tr'});   // 2.x wrote Turkish headers only
+  if(age<300)throw Object.assign(new Stop(T('Önceki sürümün son isteği bekleniyor.','Waiting for the last request of the earlier release.')),{again:300-age});
   const starts=[(m.text||'').replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&amp;/g,'&'),row.body].map(t=>flat(t).slice(0,80));
   const compare=x=>{
     const [first,...rest]=String(x.content??'').split('\n'),text=flat(rest.join('\n'));
@@ -143,7 +144,7 @@ async function resumeOld(job,writer,k,known,m,row,parent,format){
 async function readWhole(job,writer,path,format){
   const rows=[];let cursor='';
   for(let n=0;n<40;n++){
-    const j=await cuCall(writer.ct,chat(job)+path+'?limit=100&content_format='+encodeURIComponent(format)+(cursor?'&cursor='+encodeURIComponent(cursor):''),'gönderim kontrolü');
+    const j=await cuCall(writer.ct,chat(job)+path+'?limit=100&content_format='+encodeURIComponent(format)+(cursor?'&cursor='+encodeURIComponent(cursor):''),requests.look);
     rows.push(...rowsOf(j,path.endsWith('replies')?'replies':'messages'));
     cursor=nextCursor(j);
     if(!cursor)return {rows,all:true};
@@ -182,19 +183,20 @@ export async function deliver(job,m,pickWriter,hint){
     }
     return got;
   }
-  const refs=got=>got.map(([pic,id],i)=>embed(pic,id,i+1)).join('\n');
+  const refs=got=>got.map(([pic,id],i)=>embed(pic,id,i+1,source)).join('\n');
   const missing=()=>lost.filter(x=>x.id).map(x=>x.id).join(',');
 
-  const text=t=>join(head(t),row.body);
   if(state==='sending'||state==='pending'){
-    const r=!known.at?await resumeOld(job,writer,k,known,m,row,parent,'text/plain'):await resume(job,writer,k,known,x=>same(x.content,text(true))||same(x.content,text(false))||
-      !source.self&&flat(x.content).startsWith(flat(text(!!parent)).slice(0,160)),parent,'text/plain');
+    // MESSAGE_LANGUAGE may have changed since the unanswered request, so both wordings are this message.
+    const wordings=['tr','en'].map(lang=>{const s={...source,lang},r=item(m,s);return [true,false,!!parent].map(threaded=>join(heading(r,s,{archive:writer.archive,threaded}),r.body))});
+    const r=!known.at?await resumeOld(job,writer,k,known,m,parent,'text/plain'):await resume(job,writer,k,known,x=>wordings.some(([a,b,start])=>same(x.content,a)||same(x.content,b)||
+      !source.self&&flat(x.content).startsWith(flat(start).slice(0,160))),parent,'text/plain');
     if(r.unsure)return {state:'fix',note:'unsure'};
     if(r.hit){known.msg=String(r.hit.id);await settle(job,k,state='done',known.msg)}else state='';
   }
   if(state==='sending:image'&&!known.at){
     // Older releases sent pictures and documents of one message in two steps. Both kinds together cannot be told apart.
-    const r=new Set(row.files.map(f=>!!f.legacy)).size>1?{unsure:true}:await resumeOld(job,writer,k,known,m,row,parent,'text/md');
+    const r=new Set(row.files.map(f=>!!f.legacy)).size>1?{unsure:true}:await resumeOld(job,writer,k,known,m,parent,'text/md');
     if(r.unsure||r.hit&&!/attachment/i.test(JSON.stringify([r.hit.content,r.hit.attachments])))return {state:'fix',note:'unsure'};
     if(r.hit){known.msg=String(r.hit.id);await settle(job,k,'done:files',known.msg,missing());return close()}
     state='';known={};
@@ -254,7 +256,7 @@ export async function deliver(job,m,pickWriter,hint){
     got??=await upload(todo.files);
     if(got.length){
       // Files on their own message carry the author line too, so they stay readable after a later retry.
-      const content=t=>join(escaped(head(t,row.body?' · ekler':'')),'\n'+refs(got)).trim();
+      const content=t=>join(escaped(head(t,row.body?' · '+wordsOf(source).files:'')),'\n'+refs(got)).trim();
       const msg=await post(job,writer,k,row.ts,state,'sending:image',{content_format:'text/md',content:content(true),...broadcast},parent,content(false));
       if(!row.body)known.msg=msg.id;
       await settle(job,k,'done:files',row.body?'':msg.id,missing());
@@ -265,8 +267,7 @@ export async function deliver(job,m,pickWriter,hint){
 
   function close(){
     if(!lost.length)return {state:'ok',note:notes[0]||'',msg:known.msg||''};
-    const names=job.names===false?lost.length+' dosya':lost.map(x=>x.name).join(', ');
-    return {state:'fix',note:'file|'+names.slice(0,240)+' · '+lostText[lost[0].why],msg:known.msg||''};
+    return {state:'fix',note:'file|'+lost[0].why+'|'+(job.names===false?'#'+lost.length:lost.map(x=>x.name).join(', ').slice(0,240)),msg:known.msg||''};
   }
 }
 
@@ -277,8 +278,8 @@ export async function decide(db,owner,ts,how){
     await settle({db},k,'done:manualfiles','','');
     return 'ok';
   }
-  check(how==='resend','Geçersiz seçim.');
-  check(!known.at||now()-known.at>=settleAfter,'Önceki istek henüz sonuçlanmadı. Yarım dakika sonra dene.');
+  check(how==='resend',T('Geçersiz seçim.','Not a valid choice.'));
+  check(!known.at||now()-known.at>=settleAfter,T('Önceki istek henüz sonuçlanmadı. Yarım dakika sonra dene.','The previous request has no result yet. Try again in half a minute.'));
   if(state==='sending'||state==='pending')await db.prepare('DELETE FROM sent WHERE k=? AND state=?').bind(k,state).run();
   else if(state==='sending:image')await release({db},k,state,known.prior);
   return 'new';

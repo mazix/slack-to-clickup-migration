@@ -20,7 +20,7 @@ test('the offline preview contains this exact Worker and cannot reach a network'
 
 test('the public build names no organisation, person, workspace or secret',()=>{
   const defaults=JSON.parse(worker.match(/^const defaults=(.+);$/m)[1]);
-  assert.deepEqual(defaults,{name:'Migration Center',domain:'',team:'',workspace:'',admins:'',logo:'',color:'#5941ce'});
+  assert.deepEqual(defaults,{name:'Migration Center',domain:'',team:'',workspace:'',admins:'',logo:'',color:'#5941ce',language:'tr'});
   const sample=read('wrangler.toml.example');
   assert.match(sample,/^ALLOWED_EMAIL_DOMAIN = "example.org"$/m);assert.match(sample,/^MIGRATION_ADMINS = "admin@example.org"$/m);assert.match(sample,/^MIGRATION_OWNER = "admin@example.org"$/m);
   for(const key of ['SLACK_TEAM_ID','CLICKUP_WORKSPACE_ID','SLACK_CLIENT_ID','CLICKUP_CLIENT_ID','database_id'])assert.ok(sample.includes(key+' = "REPLACE_WITH_'),key);
@@ -50,7 +50,7 @@ test('only full group mode asks Slack for group history',()=>{
 test('notes to oneself stay as written, shared messages name the author and the Slack time',()=>{
   const row=api.item(msg,source);
   assert.equal(api.heading(row,{...source,self:true}),'');assert.equal(row.body,'hello');
-  assert.equal(api.heading(row,source),'Slack · Alex · '+row.date+' TSİ');assert.equal(api.heading(row,source,{archive:true}),'Slack arşivi · Alex · '+row.date+' TSİ');
+  assert.equal(api.heading(row,source),'Slack · Alex · '+row.date);assert.equal(api.heading(row,source,{archive:true}),'Slack arşivi · Alex · '+row.date);
 });
 
 test('files travel with their message; receipts of earlier releases leave only what is missing',()=>{

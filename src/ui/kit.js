@@ -1,11 +1,19 @@
+// ── Language ───────────────────────────────────────────────────────────────
+// Every text stands in the code twice, T(turkish, english). A reader starts in the language of the browser,
+// can switch in the header, and the choice stays on this device.
+let lang=/^tr\b/i.test(navigator.language||'')?'tr':'en';
+try{lang=['tr','en'].find(x=>x===localStorage.getItem('language'))||lang}catch{}
+document.documentElement.lang=lang;
+const T=(tr,en)=>lang==='tr'?tr:en;
+
 // ── Requests ───────────────────────────────────────────────────────────────
 // Every request goes through this one line. The offline preview replaces it with sample data.
-const send=body=>fetch('/api',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+const send=body=>fetch('/api',{method:'POST',headers:{'Content-Type':'application/json','Accept-Language':lang},body:JSON.stringify(body)});
 const consentVersion='{{consent}}';
 async function api(action,extra={}){
   let r,j;
-  try{r=await send({action,...extra})}catch{throw Error('Bağlantı kurulamadı. İnternetini kontrol edip yeniden dene.')}
-  try{j=await r.json()}catch{throw Error('Sunucu yanıtı okunamadı. Birazdan yeniden dene.')}
+  try{r=await send({action,...extra})}catch{throw Error(T('Bağlantı kurulamadı. İnternetini kontrol edip yeniden dene.','No connection. Check your internet and try again.'))}
+  try{j=await r.json()}catch{throw Error(T('Sunucu yanıtı okunamadı. Birazdan yeniden dene.','The server’s answer could not be read. Try again shortly.'))}
   if(r.status===401){location.reload();throw Error(j.error)}
   if(j.error)throw Object.assign(Error(j.error),{wait:j.wait||0});
   return j;
@@ -95,17 +103,22 @@ function toast(text,kind='ok'){
 const now=()=>Math.floor(Date.now()/1000)+S.drift;
 
 // ── Words and numbers ──────────────────────────────────────────────────────
-const format=(options,locale='tr-TR')=>{const f=new Intl.DateTimeFormat(locale,{timeZone:'Europe/Istanbul',...options});return t=>f.format(t*1000)};
-const numbers=new Intl.NumberFormat('tr-TR'),num=n=>numbers.format(n||0);
+const made=new Map(),once=(key,make)=>made.get(key)||made.set(key,make()).get(key),locale=()=>T('tr-TR','en-GB');
+// Times are shown in the reader's own time zone.
+const format=(options,fixed)=>t=>once((fixed||lang)+JSON.stringify(options),()=>new Intl.DateTimeFormat(fixed||locale(),options)).format(t*1000);
+const num=n=>once(lang,()=>new Intl.NumberFormat(locale())).format(n||0);
 const day=format({day:'numeric',month:'short'}),hour=format({hour:'2-digit',minute:'2-digit',hourCycle:'h23'}),fullTime=format({dateStyle:'short',timeStyle:'medium'},'sv-SE');
+const moment=format({day:'numeric',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
 const when=t=>day(t)+' '+hour(t);
+// English plural with its number: 1 channel, 2 channels
+const some=(n,one)=>num(n)+' '+one+(n===1?'':'s');
 function span(s){
   s=Math.max(0,Math.round(s));
-  if(s<60)return s+' sn';
-  const m=Math.round(s/60),H=Math.floor(m/60),d=Math.floor(H/24);
-  return d?d+' gün'+(H%24?' '+H%24+' sa':''):H?H+' sa'+(m%60?' '+m%60+' dk':''):m+' dk';
+  if(s<60)return s+T(' sn',' s');
+  const m=Math.round(s/60),H=Math.floor(m/60),d=Math.floor(H/24),hours=n=>n+T(' sa',' h'),minutes=n=>n+T(' dk',' min');
+  return d?T(d+' gün',some(d,'day'))+(H%24?' '+hours(H%24):''):H?hours(H)+(m%60?' '+minutes(m%60):''):minutes(m);
 }
-const list=(names,max=3)=>names.length<=max?names.join(', '):names.slice(0,max).join(', ')+' ve '+(names.length-max)+' tane daha';
+const list=(names,max=3)=>names.length<=max?names.join(', '):names.slice(0,max).join(', ')+T(' ve '+(names.length-max)+' tane daha',' and '+(names.length-max)+' more');
 // Turkish possessive after a number, as it is read aloud: %87’si, %40’ı, %53’ü
 function suffix(n){
   const ones=['','i','si','ü','ü','i','sı','si','i','u'],tens=['','u','si','u','ı','si','ı','i','i','ı'];
@@ -128,12 +141,12 @@ const facts=(...rows)=>h('dl.facts',rows.filter(Boolean).map(([k,v])=>h('div',{k
 const notice=(kind,...kids)=>h('div.notice',{'data-kind':kind,role:kind==='bad'?'alert':null},kids);
 function bar(m){
   const s=m.stats||{},all=s.total||0,part=n=>all?n/all*100:0,moved=(s.ok||0)+(s.skip||0);
-  return h('div.bar',{role:'progressbar','aria-label':m.label+' ilerlemesi','aria-valuemin':0,'aria-valuemax':100,'aria-valuenow':Math.floor(part(all-(s.left||0)))},
+  return h('div.bar',{role:'progressbar','aria-label':T(m.label+' ilerlemesi','Progress of '+m.label),'aria-valuemin':0,'aria-valuemax':100,'aria-valuenow':Math.floor(part(all-(s.left||0)))},
     h('i',{css:{'--w':part(moved)+'%'}}),s.fix?h('i.fix',{css:{'--w':Math.max(1,part(s.fix))+'%'}}):null);
 }
 async function copy(text,done){
   try{await navigator.clipboard.writeText(text);toast(done)}
-  catch{S.box={title:'Metni kopyala',body:()=>[h('textarea.text',{readonly:true,rows:12,value:text,'aria-label':'Metin',born:n=>n.select()})]};draw()}
+  catch{S.box={title:T('Metni kopyala','Copy the text'),body:()=>[h('textarea.text',{readonly:true,rows:12,value:text,'aria-label':T('Metin','Text'),born:n=>n.select()})]};draw()}
 }
 
 // ── Dialogs ────────────────────────────────────────────────────────────────
@@ -147,9 +160,9 @@ function closeBox(answer=null){
 function dialog(){
   const box=S.box;
   if(!box)return [];
-  return [h('div.boxhead',h('h2',{id:'boxTitle'},box.title),h('button.x',{type:'button','aria-label':'Kapat',onclick:()=>closeBox()},icon(icons.close))),
+  return [h('div.boxhead',h('h2',{id:'boxTitle'},box.title),h('button.x',{type:'button','aria-label':T('Kapat','Close'),onclick:()=>closeBox()},icon(icons.close))),
     h('div.boxbody',box.body(box.form)),
     box.foot?h('div.boxfoot',box.foot(box.form)):box.ok&&h('div.boxfoot',
-      h('button.btn',{type:'button',onclick:()=>closeBox()},box.cancel||'Vazgeç'),
+      h('button.btn',{type:'button',onclick:()=>closeBox()},T('Vazgeç','Cancel')),
       h('button.btn.main',{type:'button',disabled:box.ready&&!box.ready(box.form),onclick:()=>closeBox(box.form)},box.ok))];
 }

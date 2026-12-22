@@ -1,8 +1,9 @@
 // What each person sees. Everybody gets their own work, administrators get channel transfers, and
 // only the migration owner gets the views that cut across people. No view contains message text.
-import {check,stamp,now,WEEK,scopeOf,byLabel} from './core.js';
+import {check,stamp,now,WEEK,scopeOf,byLabel,unpacked,T,J} from './core.js';
 import {stCall} from './http.js';
 import {admin,owner,ownerEmail,allowed} from './config.js';
+import {noteDetail} from './content.js';
 import {directory} from './directory.js';
 import {signEntries,listChannels,privateIndex} from './sources.js';
 import {dmSource} from './grants.js';
@@ -12,7 +13,7 @@ import {decide} from './deliver.js';
 
 // A channel permission covers an author when it is active, matches the channel's visibility and reaches the last message.
 const covered="EXISTS(SELECT 1 FROM mc_jobs g WHERE g.space=m.space AND g.source=m.source AND g.actor=a.actor AND g.priv=m.priv AND g.secret IS NOT NULL AND g.expiry>? AND (g.terms>=2 OR g.cutoff>a.last))";
-const view=m=>({id:m.id,kind:m.kind,source:m.source,label:m.label,priv:!!m.priv,target:m.target_name||'',stage:m.stage,goal:m.goal,run:!!m.run,busy:m.until>now(),code:m.code,flag:m.flag,next:m.next,
+const view=m=>({id:m.id,kind:m.kind,source:m.source,label:m.label,priv:!!m.priv,target:m.target_name||'',stage:m.stage,goal:m.goal,run:!!m.run,busy:m.until>now(),code:m.code,flag:unpacked(m.flag),next:m.next,
   stats:JSON.parse(m.stats),opts:JSON.parse(m.opts),started:m.started,updated:m.updated,finished:m.finished});
 // "full" adds the authors of every channel. An open page polls without them and keeps the last list.
 export async function board(env,s,full=true){
@@ -64,7 +65,7 @@ export async function events(env,s,input){
   const rows=(await env.DB.prepare('SELECT id,at,level,actor,code,text FROM mc_events WHERE space=? AND id<?'+(level?' AND level=?':'')+' ORDER BY id DESC LIMIT 100').bind(scopeOf(s),before,...(level?[level]:[])).all()).results;
   let names={};
   if(rows.some(r=>r.actor))try{names=(await directory(env,s)).names}catch{}
-  return {events:rows.map(({actor,...r})=>({...r,who:actor?names[actor]||actor:''})),next:rows.length===100?rows.at(-1).id:null};
+  return {events:rows.map(({actor,text,...r})=>({...r,text:unpacked(text),who:actor?names[actor]||actor:''})),next:rows.length===100?rows.at(-1).id:null};
 }
 // Slack channels nobody has allowed yet. Private ones appear only when the owner is a member or a member shared their list.
 export async function coverage(env,s){
@@ -84,7 +85,7 @@ export async function coverage(env,s){
 }
 export async function shareIndex(env,s){
   const data=await privateIndex(s),body=JSON.stringify(data);
-  check(body.length<1500000,'Liste tek kayıt için çok büyük.');
+  check(body.length<1500000,T('Liste tek kayıt için çok büyük.','The list is too large for one record.'));
   await env.DB.prepare('INSERT OR REPLACE INTO mc_index(space,actor,email,items,seen) VALUES(?,?,?,?,?)').bind(scopeOf(s),s.uid,s.email,body,now()).run();
   return {count:data.length};
 }
@@ -97,14 +98,13 @@ export async function issues(env,s,id){
   let site='';
   try{const u=new URL((await stCall(s.st,'auth.test')).url);if(u.protocol==='https:'&&u.hostname.endsWith('.slack.com'))site=u.origin}catch{}
   return {rows:rows.map(r=>{
-    const cut=r.note.indexOf('|'),code=cut<0?r.note:r.note.slice(0,cut);
-    return {ts:r.ts,name:r.name,state:r.state,code,detail:cut<0?'':r.note.slice(cut+1),
+    return {ts:r.ts,name:r.name,state:r.state,code:r.note.split('|')[0],detail:noteDetail(r.note),
       link:site?site+'/archives/'+mv.source+'/p'+r.ts.replace('.','')+(r.root!==r.ts?'?thread_ts='+r.root+'&cid='+mv.source:''):''};
   }),why:JSON.parse(mv.stats).why||{}};
 }
 export async function resolve(env,s,input){
   const db=env.DB,mv=await moveFor(db,s,input.id,owner(s,env));
-  check(stamp(input.ts),'Geçersiz mesaj.');
+  check(stamp(input.ts),T('Geçersiz mesaj.','Not a valid message.'));
   const keep=mv.kind==='channel'?{center:2,team:s.team,dm:mv.source,workspace:s.workspace}:JSON.parse(mv.roster);
   const put=(state,note='')=>db.prepare('UPDATE mc_items SET state=?,note=?,tries=0 WHERE move=? AND ts=?').bind(state,note,mv.id,input.ts).run();
   if(input.how==='seen'){await decide(db,keep,input.ts,'seen');await put('ok')}
@@ -113,8 +113,8 @@ export async function resolve(env,s,input){
     if(input.how==='resend')await decide(db,keep,input.ts,'resend');
     await put('new');
     await requeue(db,mv.id);
-  }else check(false,'Geçersiz seçim.');
+  }else check(false,T('Geçersiz seçim.','Not a valid choice.'));
   await tally(db,mv);
-  await audit(db,mv.space,s.uid,(mv.kind==='channel'?mv.label:'DM')+' · Bir mesaj için karar · '+({seen:'ClickUp’ta görüldü',leave:'taşınmayacak',retry:'yeniden denenecek',resend:'yeniden gönderilecek'})[input.how],mv.id);
+  await audit(db,mv.space,s.uid,J`${mv.kind==='channel'?mv.label:'DM'} · ${T('Bir mesaj için karar','Decision for one message')} · ${{seen:T('ClickUp’ta görüldü','seen in ClickUp'),leave:T('taşınmayacak','stays in Slack'),retry:T('yeniden denenecek','tried again'),resend:T('yeniden gönderilecek','sent again')}[input.how]}`,mv.id);
   return {ok:true};
 }

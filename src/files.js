@@ -1,13 +1,14 @@
 // Copies one Slack file into ClickUp. Small files are buffered, large ones are streamed.
-import {Stop,hash,rand,enc} from './core.js';
+import {Stop,hash,rand,enc,T} from './core.js';
 import {requestJSON,stCall,timed,discard} from './http.js';
-import {localFile,fileMime,fileName,maxFileBytes} from './content.js';
+import {localFile,fileMime,fileName,maxFileBytes,wordsOf} from './content.js';
 
 // Several conversations move at once inside 128 MB of memory, and a buffered file exists in a few copies.
 const buffered=4*1024*1024;
+const uploading=T('ClickUp dosya yükleme','ClickUp file upload');
 const attachmentID=x=>typeof x==='string'&&/^[A-Za-z0-9_.-]{1,200}$/.test(x);
 // "why" is a reason code: the message continues without this file and the file is reported.
-const lose=(why,detail,status)=>{throw Object.assign(new Stop('Dosya aktarılamadı.'),{why,detail,status})};
+const lose=(why,detail,status)=>{throw Object.assign(new Stop(T('Dosya aktarılamadı.','The file could not be moved.')),{why,detail,status})};
 const patience=size=>90000+Math.min(600000,Math.ceil(Math.max(0,size)/1048576)*2000);
 
 function fileURL(f){
@@ -42,10 +43,10 @@ async function download(token,f,pic){
   const url=fileURL(f);
   let res;
   try{res=await timed(url,{headers:{Authorization:'Bearer '+token}},patience(pic.size))}
-  catch{throw Object.assign(new Stop('Slack dosyası indirilemedi.'),{transient:true,detail:'file download'})}
+  catch{throw Object.assign(new Stop(T('Slack dosyası indirilemedi.','The Slack file could not be downloaded.')),{transient:true,detail:'file download'})}
   if(res.status!==200)discard(res);
-  if(res.status===429)throw Object.assign(new Stop('Slack dosya kotası doldu.'),{wait:Number(res.headers.get('Retry-After'))||60});
-  if(res.status>=500)throw Object.assign(new Stop('Slack dosyası indirilemedi. HTTP '+res.status),{transient:true,status:res.status,detail:'file download'});
+  if(res.status===429)throw Object.assign(new Stop(T('Slack dosya kotası doldu.','Slack’s rate limit for files was reached.')),{wait:Number(res.headers.get('Retry-After'))||60});
+  if(res.status>=500)throw Object.assign(new Stop(T('Slack dosyası indirilemedi. HTTP '+res.status,'The Slack file could not be downloaded. HTTP '+res.status)),{transient:true,status:res.status,detail:'file download'});
   if(res.status!==200||!res.body)lose(res.status===404||res.status===410?'missing':'access','slack file',res.status);
   const type=(res.headers.get('content-type')||'').split(';')[0].trim().toLowerCase();
   const html=type==='text/html'||type==='application/xhtml+xml';
@@ -95,12 +96,12 @@ async function streamFile(body,pic,size,target,headers){
       try{await last.write(end);await last.close()}finally{last.releaseLock()}
     }catch{
       await data.writable.abort().catch(()=>{});
-      throw Object.assign(new Stop('Dosya akışı tamamlanmadı.'),{transient:true,detail:'file stream'});
+      throw Object.assign(new Stop(T('Dosya akışı tamamlanmadı.','The file stream was interrupted.')),{transient:true,detail:'file stream'});
     }
   };
   try{
     const [response]=await Promise.all([requestJSON(target,{method:'POST',
-      headers:{...headers,'Content-Type':'multipart/form-data; boundary='+boundary},body:data.readable},'ClickUp dosya yükleme',patience(size)),pump()]);
+      headers:{...headers,'Content-Type':'multipart/form-data; boundary='+boundary},body:data.readable},uploading,patience(size)),pump()]);
     return response;
   }catch(e){
     ac.abort();
@@ -130,12 +131,12 @@ export async function uploadFile({db,reader,writer,workspace,target,key},m,pic){
     else{
       let got;
       try{got=await readAll(body,maxFileBytes)}
-      catch(e){if(e.why)throw e;throw Object.assign(new Stop('Slack dosyası yarıda kesildi.'),{transient:true,detail:'file stream'})}
+      catch(e){if(e.why)throw e;throw Object.assign(new Stop(T('Slack dosyası yarıda kesildi.','The Slack file was cut off.')),{transient:true,detail:'file stream'})}
       settleType(pic,got.chunks);
       const form=new FormData();
       form.append('attachment',new Blob(got.chunks,{type:pic.mime}),pic.name);
       got.chunks.length=0;
-      res=await requestJSON(endpoint,{method:'POST',headers,body:form},'ClickUp dosya yükleme',patience(got.used));
+      res=await requestJSON(endpoint,{method:'POST',headers,body:form},uploading,patience(got.used));
     }
   }catch(e){
     // Signed out or unknown channel is about the account or the target, not about this file.
@@ -143,11 +144,11 @@ export async function uploadFile({db,reader,writer,workspace,target,key},m,pic){
     throw e;
   }
   const root=res.data??res,obj=root.attachment??root.attachments?.[0]??root[0]??root,id=obj?.id??obj?.attachment_id;
-  if(!attachmentID(id))throw Object.assign(new Stop('ClickUp ek kimliği alınamadı.'),{transient:true,detail:'attachment id'});
+  if(!attachmentID(id))throw Object.assign(new Stop(T('ClickUp ek kimliği alınamadı.','ClickUp returned no attachment ID.')),{transient:true,detail:'attachment id'});
   await db.prepare('INSERT OR REPLACE INTO sent(k,state) VALUES(?,?)').bind(k,'file:'+id).run();
   return id;
 }
-export const embed=(pic,id,n)=>(pic.inline?'![Görsel ':'[Dosya ')+n+'](#attachment#'+id+')';
+export const embed=(pic,id,n,source)=>(pic.inline?'!['+wordsOf(source).image:'['+wordsOf(source).file)+' '+n+'](#attachment#'+id+')';
 
 // Match only attachment references returned for this message. Never open signed links.
 export function hasFiles(msg,ids){

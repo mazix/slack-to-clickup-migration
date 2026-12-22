@@ -1,5 +1,5 @@
 // Who is who in both products. Accounts are matched by company e-mail address only.
-import {check,mail,now,slackUID,cleanName,scopeOf} from './core.js';
+import {check,mail,now,slackUID,cleanName,scopeOf,T} from './core.js';
 import {slackPages,cuCall} from './http.js';
 import {colleague} from './config.js';
 
@@ -16,9 +16,9 @@ async function publicChannels(key,s){
 export async function directory(env,s,fresh=false){
   const key=env.DB.raw??env.DB,space=scopeOf(s),hit=cache.get(key);
   if(!fresh&&hit?.space===space&&hit.until>now())return hit;
-  const [users,teams,channels]=await Promise.all([slackPages(s.st,'users.list',{},'members'),cuCall(s.ct,'v2/team','üye eşleştirme'),publicChannels(key,s)]);
+  const [users,teams,channels]=await Promise.all([slackPages(s.st,'users.list',{},'members'),cuCall(s.ct,'v2/team',T('üye eşleştirme','member matching')),publicChannels(key,s)]);
   const members=teams.teams?.find(t=>String(t.id)===s.workspace)?.members;
-  check(Array.isArray(members),'ClickUp hesap listesi alınamadı.');
+  check(Array.isArray(members),T('ClickUp hesap listesi alınamadı.','The list of ClickUp accounts could not be read.'));
   const clickBy=new Map(),mailBy=new Map(),nameBy=new Map();
   for(const m of members){
     const email=mail(m.user?.email),id=String(m.user?.id??'');

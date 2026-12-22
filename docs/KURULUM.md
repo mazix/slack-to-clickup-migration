@@ -59,7 +59,10 @@ Worker'da **Settings → Variables and Secrets** bölümünü açın. Aşağıda
 | `MIGRATION_OWNER` | Geçiş sorumlusunun e-postası. Yönetici listesinde de olmalıdır. |
 | `SLACK_CLIENT_ID`, `CLICKUP_CLIENT_ID` | İlgili uygulamanın Client ID değeri |
 | `ENABLE_GROUP_DMS` | Yukarıdaki tablodan seçtiğiniz değer |
+| `MESSAGE_LANGUAGE` | Taşınan her mesajın başındaki satırın dili, `tr` veya `en`. Boşsa Türkçe. Bu satırı bütün şirket okuduğu için ilk aktarımdan önce seçin. |
 | `COMPANY_NAME`, `COMPANY_LOGO_URL`, `BRAND_COLOR` | İsteğe bağlı ad, güvenilir bir HTTPS görseli ve renk kodu, örneğin `#5941ce` |
+
+Arayüz Türkçe ve İngilizcedir. Tarayıcısının dili Türkçe olan kişide Türkçe, diğerlerinde İngilizce açılır. Herkes üst çubuktan değiştirebilir, seçim o tarayıcıda kalır.
 
 Kişi listesini, kayıtları, izin verilmemiş kanalları ve taşınamayan mesajların listesini **yalnızca geçiş sorumlusu** görür. Tek yönetici varsa sorumlu odur. Birden fazla yönetici varken `MIGRATION_OWNER` boşsa bu görünümler herkese kapalıdır. Sorumlu dahil hiç kimse panelde mesaj metni görmez.
 
@@ -83,7 +86,7 @@ Worker'da **Edit code** ile [worker.js](../worker.js) içeriğini yerleştirip *
 
 ## 5. Geçişi yürütme
 
-1. **Duyurun.** Genel bakış ve Kişiler sekmelerindeki hatırlatma metinlerini kopyalayıp paylaşabilirsiniz. Taşınan her mesaj ClickUp'ta yeni mesaj sayılır. Çalışanlardan geçiş boyunca sohbet bildirimlerini sessize almalarını isteyin.
+1. **Duyurun.** Genel bakış ve Kişiler sekmelerindeki hatırlatma metinlerini kopyalayıp paylaşabilirsiniz. Metin, sayfanın açık olduğu dilde kopyalanır. Taşınan her mesaj ClickUp'ta yeni mesaj sayılır. Çalışanlardan geçiş boyunca sohbet bildirimlerini sessize almalarını isteyin.
 2. **Kapsamı tamamlayın.** Kanallar sekmesinin altındaki **Henüz izin verilmemiş kanallar** listesi, Slack'te kalacak kanalları gösterir. Üyesi olduğunuz kanallara kendiniz izin verebilirsiniz. Üyesi olmadığınız özel kanallar, bir üye kanal adlarını paylaşırsa görünür.
 3. **Başlatın.** Taraması biten kanallar **Hazır** görünür. Topluca başlatabilirsiniz. İzni eksik yazarı olan kanal bekler, izin gelince kendiliğinden sürer. Beklemek istemezseniz kanalın ayrıntılarında **İzin vermeyenleri bekleme** seçeneğini açın.
 4. **Karar bekleyenleri çözün.** Panel, kendi çözemediği durumları ayrı bir listede ve ne yapılacağıyla birlikte gösterir.
@@ -94,7 +97,7 @@ Worker'da **Edit code** ile [worker.js](../worker.js) içeriğini yerleştirip *
 ## Ne taşınır, ne taşınmaz
 
 - Mesaj metni süzülmez. Anahtarlar, şifreler, kart ve seri numaraları olduğu gibi gider. Anahtarlar için geçiş, yenileme fırsatıdır.
-- Herkesin mesajı kendi ClickUp hesabından gönderilir. Metnin başında Slack'teki yazar ve tarih yer alır. ClickUp'ın gösterdiği tarih aktarım anıdır, geçmiş tarihle mesaj gönderilemez.
+- Herkesin mesajı kendi ClickUp hesabından gönderilir. Metnin başında Slack'teki yazar ve tarih yer alır. Mesajlar çevrilmez. ClickUp'ın gösterdiği tarih aktarım anıdır, geçmiş tarihle mesaj gönderilemez.
 - Şirketten ayrılan, ClickUp hesabı olmayan veya kanalın üyesi olmayan yazarların mesajları, kanala izin veren bir üyenin hesabından **Slack arşivi** başlığıyla gönderilir.
 - Yanıtlar ClickUp'ta da yanıt olarak kalır. İletilen mesajlar alıntı, Drive gibi dış dosyalar bağlantı olarak gelir.
 - Dosya başına 500 MiB, mesaj başına 10 ek sınırı vardır. ClickUp planınızın dosya ve depolama sınırı daha düşükse o geçerlidir. Taşınamayan dosya aktarımı durdurmaz, kontrol listesine düşer.
