@@ -44,7 +44,14 @@ const roles={
     talks:[talk('dm','Baran Koç',820,820,'done'),talk('dm','Ada Yılmaz',1240,610,'move'),talk('self','',96,96,'done'),
       talk('dm','Mert Aydın',310,0,'perm',{code:'perm',next:t0+60,flag:T('İzin bekleniyor · Mert Aydın','Waiting for permission · Mert Aydın')}),talk('group','Ada Yılmaz, Selin Öztürk',455,120,'move')]}
 };
-let role='owner',step=2,shared=false;
+let role='owner',step=2,shared=false,over=false;
+const start=clone(moves);
+// Shows the last day: every channel and every conversation has arrived.
+function finish(on){
+  if(on===over)return;
+  over=on;moves.splice(0,moves.length,...clone(start));
+  if(on)for(const m of moves)if(m.stage!=='out'){const s=m.stats;Object.assign(s,{total:s.total||1510,ok:(s.total||1510)-s.skip,left:0,fix:0});Object.assign(m,{stage:'done',goal:'send',run:false,code:'',flag:'',next:0,finished:t0-3600,authors:[]})}
+}
 const me=()=>roles[role],grants={owner:[],staff:[]};
 const permit=(m,days,old=false)=>({id:id(),source:m.source,label:m.label,priv:m.priv,expiry:t0+days*DAY,active:true,old,flag:''});
 grants.owner=[moves[0],moves[18],moves[19],moves[26]].map((m,i)=>permit(m,3+i));
@@ -155,10 +162,10 @@ const act={
     return {rows:m.stats.fix?[row(1,'Defne Acar','fix','file',T('sunum.mov · boyut sınırını aşıyor','showreel.mov · over the size limit')),row(2,'Emre Tunç','fix','file',T('çizim.step · Slack’ten indirilemedi','drawing.step · could not be downloaded from Slack')),row(3,'Defne Acar','fix','unsure')].slice(3-m.stats.fix).concat(row(4,'Can Bulut','ok','refs')):[],why:m.stats.why};
   },
   resolve(x){const m=find(x.id),s=m.stats;s.fix=Math.max(0,s.fix-1);if(x.how==='seen')s.ok++;else if(x.how==='leave')s.skip++;else{s.left++;Object.assign(m,{stage:'send',run:true,code:''})}return {ok:true}},
-  people:()=>({people:crew.map((label,i)=>({label,email:mail(label),click:i!==16,login:i<13&&i!==9?t0+4*DAY:0,dm:i%3!==2&&i<13?t0+(2+i%5)*DAY:0,needs:i===9||i===16?[named('finans')]:i===17?[named('lojistik')]:i===7||i===14?[named('saha-ekibi')]:[],
+  people:()=>({people:over?crew.map((label,i)=>({label,email:mail(label),click:true,login:t0+4*DAY,dm:t0+(2+i%5)*DAY,needs:[],dms:{n:6+i*3%17,done:6+i*3%17,ok:900+i*317,left:0,fix:0}})):crew.map((label,i)=>({label,email:mail(label),click:i!==16,login:i<13&&i!==9?t0+4*DAY:0,dm:i%3!==2&&i<13?t0+(2+i%5)*DAY:0,needs:i===9||i===16?[named('finans')]:i===17?[named('lojistik')]:i===7||i===14?[named('saha-ekibi')]:[],
     dms:i<11&&i!==9?{n:6+i*3%17,done:i%4===1?3+i%3:6+i*3%17,ok:900+i*317,left:i%4===1?240:0,fix:0}:null}))}),
   events:x=>({events:log.filter(e=>!x.level||e.level===x.level),next:null}),
-  coverage:()=>({channels:[...free.map(x=>({label:x.entry.label,private:x.entry.private,archived:x.entry.archived,shared:x.entry.shared,contacts:[],source:x})),
+  coverage:()=>({channels:over?[]:[...free.map(x=>({label:x.entry.label,private:x.entry.private,archived:x.entry.archived,shared:x.entry.shared,contacts:[],source:x})),
     {label:T('#yatırım-komitesi','#investment-committee'),private:true,archived:false,shared:false,contacts:[mail('Baran Koç')],source:null}]})
 };
 const answer=(body,lang)=>inLanguage(clone(act[body.action](body)),lang);
@@ -168,5 +175,5 @@ globalThis.demo=async body=>{
   return {status:200,json:async()=>said};
 };
 globalThis.demo.answer=answer;
-globalThis.demo.show=(who,at)=>{role=who;step=at};
+globalThis.demo.show=(who,at,end=false)=>{role=who;step=at;finish(end)};
 })();

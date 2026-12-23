@@ -6,6 +6,32 @@ try{lang=['tr','en'].find(x=>x===localStorage.getItem('language'))||lang}catch{}
 document.documentElement.lang=lang;
 const T=(tr,en)=>lang==='tr'?tr:en;
 
+// ── Motion ─────────────────────────────────────────────────────────────────
+// The page moves only for those who like it: the system setting counts, and a button at the foot of the
+// page stops everything. The choice stays on this device.
+let still=false;
+try{still=localStorage.getItem('motion')==='off'}catch{}
+document.documentElement.toggleAttribute('data-still',still);
+const calm=()=>still||!globalThis.matchMedia||matchMedia('(prefers-reduced-motion:reduce)').matches;
+function settle(on){
+  still=on;document.documentElement.toggleAttribute('data-still',on);
+  try{localStorage.setItem('motion',on?'off':'on')}catch{}
+  draw();
+}
+// A number runs to its new value. The final text is on the page from the start, nothing waits for the motion.
+function roll(node,to){
+  const from=node.at??0,begin=Date.now();
+  node.goal=to;
+  if(calm()||document.hidden||from===to){node.at=to;return}
+  const tell=()=>{
+    if(node.goal!==to||!node.firstChild)return;
+    const x=Math.min(1,(Date.now()-begin)/900);
+    node.at=Math.round(from+(to-from)*(1-(1-x)**3));node.firstChild.data=num(node.at);
+    if(x<1)setTimeout(tell,45);
+  };
+  queueMicrotask(tell);
+}
+
 // ── Requests ───────────────────────────────────────────────────────────────
 // Every request goes through this one line. The offline preview replaces it with sample data.
 const send=body=>fetch('/api',{method:'POST',headers:{'Content-Type':'application/json','Accept-Language':lang},body:JSON.stringify(body)});
@@ -44,6 +70,7 @@ function dress(node,old,props){
   for(const k of new Set([...Object.keys(old),...Object.keys(props)])){
     const v=props[k];
     if(k==='key'||k==='born')continue;
+    if(k==='count'){if(v!==old[k])roll(node,v);continue}
     if(k.startsWith('on')){
       const acts=node.acts??={};
       if(!(k in acts))node.addEventListener(k.slice(2),e=>acts[k]?.(e));
@@ -135,14 +162,17 @@ const link=(text,act,more={})=>btn(text,act,{kind:'plain',...more});
 const mark=state=>h('i.mark',{'data-s':state,'aria-hidden':'true'});
 const search=(key,label)=>h('input.search',{type:'search',value:S.find[key]||'',placeholder:label,'aria-label':label,oninput:e=>{S.find[key]=e.target.value;draw()}});
 const tick=(label,on,change,{note='',disabled=false,key}={})=>h('label.tick',{key,'data-off':disabled||null},h('input',{type:'checkbox',checked:on,disabled,onchange:e=>change(e.target.checked)}),h('span',label,note&&h('small',note)));
-const segments=(name,value,choices,change)=>h('div.segments',{role:'group','aria-label':name},choices.map(([id,label,n])=>
-  h('button',{key:id,type:'button','aria-pressed':String(value===id),onclick:()=>{change(id);draw()}},label,n!==undefined&&h('span',num(n)))));
+// Filters that stand for a state wear its colour.
+const segments=(name,value,choices,change)=>h('div.segments',{role:'group','aria-label':name},choices.map(([id,label,n,state])=>
+  h('button',{key:id,type:'button','data-s':state,'aria-pressed':String(value===id),onclick:()=>{change(id);draw()}},label,n!==undefined&&h('span',num(n)))));
+// The initials are drawn by the stylesheet, so a name is read and found only once.
+const face=(name,done)=>h('i.face',{'aria-hidden':'true','data-done':done||null,'data-hue':String([...name].reduce((n,c)=>n+c.codePointAt(0),0)%4),'data-name':name.split(/[\s,]+/).slice(0,2).map(x=>[...x][0]||'').join('').toLocaleUpperCase('tr')});
 const facts=(...rows)=>h('dl.facts',rows.filter(Boolean).map(([k,v])=>h('div',{key:k},h('dt',k),h('dd',v))));
 const notice=(kind,...kids)=>h('div.notice',{'data-kind':kind,role:kind==='bad'?'alert':null},kids);
 function bar(m){
-  const s=m.stats||{},all=s.total||0,part=n=>all?n/all*100:0,moved=(s.ok||0)+(s.skip||0);
+  const s=m.stats||{},all=s.total||0,part=n=>all?n/all*100:0,fix=s.fix?Math.max(4,part(s.fix)):0,moved=Math.min(part((s.ok||0)+(s.skip||0)),100-fix);
   return h('div.bar',{role:'progressbar','aria-label':T(m.label+' ilerlemesi','Progress of '+m.label),'aria-valuemin':0,'aria-valuemax':100,'aria-valuenow':Math.floor(part(all-(s.left||0)))},
-    h('i',{css:{'--w':part(moved)+'%'}}),s.fix?h('i.fix',{css:{'--w':Math.max(1,part(s.fix))+'%'}}):null);
+    h('i',{css:{'--w':moved+'%'}}),fix?h('i.fix',{css:{'--w':moved+fix+'%'}}):null);
 }
 async function copy(text,done){
   try{await navigator.clipboard.writeText(text);toast(done)}

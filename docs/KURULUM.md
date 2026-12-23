@@ -2,7 +2,7 @@
 
 [English README](../README.md) · [Örnek yapılandırma](../wrangler.toml.example) · [Veri güvenliği](../SECURITY.md)
 
-**Önce arayüzü deneyin.** Depoyu ZIP olarak indirin, arşivi açın ve `preview.html` dosyasına çift tıklayın. Üst çubuktan giriş ekranı, çalışan ve geçiş sorumlusu görünümleri arasında geçebilirsiniz. **Marka ve kod** ile ad, renk ve logo seçip kendi `worker.js` dosyanızı indirebilirsiniz. Özelleştirdiğiniz dosyayı herkese açık depoya eklemeyin.
+**Önce arayüzü deneyin.** Depoyu ZIP olarak indirin, arşivi açın ve `preview.html` dosyasına çift tıklayın. Üst çubuktan giriş ekranı, çalışan, geçiş sorumlusu ve geçiş bitince görünümleri arasında geçebilirsiniz. **Marka ve kod** ile ad, renk ve logo seçip kendi `worker.js` dosyanızı indirebilirsiniz. Özelleştirdiğiniz dosyayı herkese açık depoya eklemeyin.
 
 Yönetici kurulumu bir kez yapar. Çalışanlar aynı adrese tarayıcıdan girer ve kendi hesaplarını bağlar, bilgisayarlarına bir şey kurmaları gerekmez.
 
@@ -60,7 +60,7 @@ Worker'da **Settings → Variables and Secrets** bölümünü açın. Aşağıda
 | `SLACK_CLIENT_ID`, `CLICKUP_CLIENT_ID` | İlgili uygulamanın Client ID değeri |
 | `ENABLE_GROUP_DMS` | Yukarıdaki tablodan seçtiğiniz değer |
 | `MESSAGE_LANGUAGE` | Taşınan her mesajın başındaki satırın dili, `tr` veya `en`. Boşsa Türkçe. Bu satırı bütün şirket okuduğu için ilk aktarımdan önce seçin. |
-| `COMPANY_NAME`, `COMPANY_LOGO_URL`, `BRAND_COLOR` | İsteğe bağlı ad, güvenilir bir HTTPS görseli ve renk kodu, örneğin `#5941ce`. Logo varsa başlıkta adın yerini alır, ad tarayıcı sekmesinde görünür. |
+| `COMPANY_NAME`, `COMPANY_LOGO_URL`, `BRAND_COLOR` | İsteğe bağlı ad, güvenilir bir HTTPS görseli ve renk kodu, örneğin `#5941ce`. Logo varsa başlıkta adın yerini alır, ad tarayıcı sekmesinde görünür. Renk düğmelerde ve bağlantılarda kullanılır. |
 
 Arayüz Türkçe ve İngilizcedir. Tarayıcısının dili Türkçe olan kişide Türkçe, diğerlerinde İngilizce açılır. Herkes üst çubuktan değiştirebilir, seçim o tarayıcıda kalır.
 
