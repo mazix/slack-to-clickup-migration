@@ -47,7 +47,7 @@ The interface opens in Turkish if the browser is set to Turkish and in English o
 
 ### Branding
 
-**COMPANY_NAME**, **COMPANY_LOGO_URL** (an HTTPS image) and **BRAND_COLOR** (six-digit hex) set the appearance. In the header a logo takes the place of the name. The colour fills the interface as messages arrive. **Brand and code** in the preview exports a worker.js with your name, colour, message language and an embedded logo of up to 140 KiB. Keep customised builds out of the public repository. None of these settings grant access.
+**COMPANY_NAME**, **COMPANY_LOGO_URL** (an HTTPS image) and **BRAND_COLOR** (six-digit hex) set the appearance. In the header a logo takes the place of the name. Your colour is used for buttons and links. What is still in Slack is shown in Slack’s colours, what has arrived in ClickUp’s, and the line between them stands where the migration stands. Motion follows the system setting and can be stopped at the foot of the page. **Brand and code** in the preview exports a worker.js with your name, colour, message language and an embedded logo of up to 140 KiB. Keep customised builds out of the public repository. None of these settings grant access.
 
 ### Limits
 

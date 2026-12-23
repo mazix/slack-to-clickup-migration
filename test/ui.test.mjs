@@ -104,6 +104,47 @@ test('an outage is shown and passes, an ended session leads back to the sign-in'
   clock.t+=604800;await ui.advance(30000);assert.equal(ui.reloaded,true);
 });
 
+test('the line between the two colours stands where the migration stands',async()=>{
+  const w=office(),a=await w.client('U1').login(),b=await w.client('U2').login(),e=await w.client('U3').login();
+  const ui=await visit(a),line=()=>Number(ui.el('head').styles['--f']),all=()=>ui.el('main').all();
+  assert.equal(line(),.95,'nothing has arrived, a strip of the other side is in sight');
+  await a.allow('#genel','#satış','#gizli');await b.allow('#genel','#satış');await e.allow('#genel');await w.cron(2);await ui.advance(20000);
+  await a.op('#genel','start');await w.cron(1);await ui.advance(20000);
+  const moved=w.shown().length,total=33;assert.ok(moved>=30&&moved<total);assert.ok(Math.abs(line()-(1-moved/total))<.01,line()+' for '+moved+' of '+total);
+  const stage=all().find(n=>n.attributes.class==='stage');assert.equal(Number(stage.styles['--f']),line(),'the page and its header agree');
+  assert.equal(all().filter(n=>n.attributes.class==='party').length,0);
+  for(const c of ['#satış','#gizli'])await a.op(c,'start');await w.cron(3);await ui.advance(20000);
+  assert.match(ui.text(),/Bütün kanallar ClickUp’ta/);assert.ok(line()<0,'no strip of the old colour is left');assert.equal(all().filter(n=>n.attributes.class==='party').length,1);
+  assert.equal(all().find(n=>n.attributes.class==='tile'&&n.attributes['data-s']==='done').textContent,'3Bitti');
+});
+
+test('whoever does not like motion stops it once and for all on this device',async()=>{
+  const w=office(),a=await w.client('U1').login();let ui=await visit(a);const still=()=>'data-still' in ui.page.attributes;
+  assert.equal(still(),false);await ui.click(/^Hareketi durdur$/,'motion');assert.equal(still(),true);
+  ui=await visit(a);assert.equal(still(),true);await ui.click(/^Hareketi başlat$/,'motion');assert.equal(still(),false);
+  ui=await visit(a);assert.equal(still(),false);
+});
+
+test('every state has its own colour, sign and words, and all of them can be read',()=>{
+  const css=read('src/ui/style.css'),js=read('src/ui/crossing.js'),named=Object.fromEntries([...css.matchAll(/--([a-z]+):(#[0-9a-f]{6})/g)].map(m=>[m[1],m[2]]));
+  const light=h=>{const [r,g,b]=h.slice(1).match(/../g).map(x=>parseInt(x,16)/255).map(v=>v<=.04045?v/12.92:((v+.055)/1.055)**2.4);return .2126*r+.7152*g+.0722*b};
+  const long=c=>c.length===4?'#'+[...c.slice(1)].map(x=>x+x).join(''):c,ratio=(a,b)=>{const [x,y]=[light(long(a)),light(long(b))].sort((p,q)=>q-p);return (x+.05)/(y+.05)};
+  const states=new Set([...js.matchAll(/say\('([a-z]+)'/g)].map(m=>m[1])),words=new Set([...js.match(/legendText=\(\)=>\(\{[\s\S]*?\}\)/)[0].matchAll(/([a-z]+):T\(/g)].map(m=>m[1]));
+  assert.deepEqual([...states].sort(),[...words].sort());assert.equal(states.size,9);
+  const signs=new Set();
+  for(const s of states){
+    if(s==='out')continue;   // hollow, the default
+    const rule=css.match(new RegExp('^\\[data-s='+s+'\\]\\{(.*)\\}$','m'))?.[1];assert.ok(rule,s+' has a rule');
+    const v=Object.fromEntries(rule.split(';').map(x=>x.split(/:(.*)/s).slice(0,2)));
+    assert.ok(ratio(v['--d'],v['--t'])>=4.5,s+' text on its light ground');
+    const flat=v['--c'].startsWith('#')?v['--c']:named[v['--c'].match(/^var\(--([a-z]+)\)$/)?.[1]];
+    if(flat)assert.ok(ratio(v['--o'],flat)>=4.5,s+' sign on its colour');
+    signs.add(v['--g']);assert.ok(css.includes(v['--g'].slice(4,-1)+':url('),s+' has a sign');
+  }
+  assert.equal(signs.size,8);
+  for(const ground of ['aubergine','berry','magenta','violet','azure'])assert.ok(ratio('#fff',named[ground])>=4.5,'white text on '+ground);
+});
+
 test('the page has no inline styles, no markup from strings and nothing left to fill in',async()=>{
   const w=office(),{html,script}=await visit(w.client('U1')),r=await w.client('U1').request('/');
   assert.doesNotMatch(html,/\{\{[a-z]+\}\}/);assert.doesNotMatch(script,/innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(/);

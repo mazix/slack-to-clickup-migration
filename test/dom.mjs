@@ -17,6 +17,7 @@ class Element extends Leaf{
   replaceChildren(){for(const n of [...this.nodes])n.remove()}
   setAttribute(k,v){this.attributes[k]=String(v)}
   removeAttribute(k){delete this.attributes[k]}
+  toggleAttribute(k,on){if(on)this.setAttribute(k,'');else this.removeAttribute(k)}
   addEventListener(type,f){(this.handlers[type]??=[]).push(f)}
   fire(type,extra={}){for(const f of this.handlers[type]||[])f({target:this,...extra})}
   all(){return this.nodes.flatMap(n=>n instanceof Element?[n,...n.all()]:[])}
@@ -33,7 +34,7 @@ export async function visit(client,language='tr-TR'){
   const html=await (await client.request('/')).text(),script=html.match(/<script type="module" nonce="[^"]+">([\s\S]+?)<\/script>/)[1];
   const nodes=new Map([...html.matchAll(/\bid="([^"]+)"/g)].map(m=>[m[1],new Element('div')])),timers=[],copied=[];
   let pending=0,hash='',changed=()=>{};
-  const ui={html,script,copied,redirect:'',reloaded:false,get lang(){return page.document.documentElement.lang},
+  const ui={html,script,copied,redirect:'',reloaded:false,get page(){return page.document.documentElement},get lang(){return page.document.documentElement.lang},
     el:id=>nodes.get(id),text:(id='main')=>nodes.get(id).textContent,
     async settle(){for(let quiet=0;quiet<4;){await new Promise(done=>setImmediate(done));quiet=pending?0:quiet+1}},
     async advance(ms){clock.t+=ms/1000;const due=timers.filter(t=>t.at<=clock.t*1000);for(const t of due){timers.splice(timers.indexOf(t),1);t.f()}await ui.settle()},
@@ -42,7 +43,7 @@ export async function visit(client,language='tr-TR'){
     async check(match,on=true,id='main'){const box=ui.find('label',match,id)[0]?.all().find(n=>n.tag==='input');if(!box)throw Error('no option '+match+' in: '+ui.text(id));box.checked=on;box.fire('change');await ui.settle()},
     async go(to){location.hash=to;await ui.settle()}};
   const location={origin:site,pathname:'/',get hash(){return hash&&'#'+hash},set hash(v){hash=String(v).replace(/^#/,'');changed()},assign(url){ui.redirect=url},reload(){ui.reloaded=true}};
-  const page={location,localStorage:{getItem:k=>kept.get(k)??null,setItem:(k,v)=>{kept.set(k,String(v))}},document:{title:'Migration Center',hidden:false,documentElement:{lang:''},getElementById:ui.el,createElement:t=>new Element(t),createElementNS:(ns,t)=>new Element(t),createTextNode:t=>new Text(t),addEventListener(){}},
+  const page={location,localStorage:{getItem:k=>kept.get(k)??null,setItem:(k,v)=>{kept.set(k,String(v))}},document:{title:'Migration Center',hidden:false,documentElement:Object.assign(new Element('html'),{lang:''}),getElementById:ui.el,createElement:t=>new Element(t),createElementNS:(ns,t)=>new Element(t),createTextNode:t=>new Text(t),addEventListener(){}},
     fetch:async(url,o)=>{pending++;try{return await client.request(url,JSON.parse(o.body),{'Accept-Language':o.headers['Accept-Language']})}finally{pending--}},
     navigator:{language,clipboard:{writeText:async t=>{copied.push(t)}}},addEventListener:(type,f)=>{if(type==='hashchange')changed=f},scrollTo(){},history:{replaceState(){}},
     ResizeObserver:class{constructor(f){this.f=f}observe(){this.f()}},setTimeout:(f,ms=0)=>{timers.push({f,at:clock.t*1000+ms})},setInterval(){}};

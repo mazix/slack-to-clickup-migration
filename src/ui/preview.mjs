@@ -12,7 +12,9 @@ export function preview(worker,read){
   let script=scripts.map(name=>ui(name+'.js')).join('\n\n');
   script=once(script,/^const send=.*$/m,'const send=globalThis.demo;');
   script+=`
-globalThis.demo.restart=()=>{beat++;Object.assign(S,{me:null,board:null,dms:null,channels:null,people:null,events:null,coverage:null,tab:'',find:{},box:null});S.open.clear();S.pick.clear();trail.length=0;history.replaceState(null,'',location.pathname);boot()};`;
+globalThis.demo.restart=()=>{beat++;Object.assign(S,{me:null,board:null,dms:null,channels:null,people:null,events:null,coverage:null,tab:'',find:{},box:null,cheered:false});S.open.clear();S.pick.clear();trail.length=0;try{history.replaceState(null,'',location.pathname)}catch{location.hash=''}boot()};
+// Inside a frame of another page a link to #… would leave the preview, setting the address does not.
+addEventListener('click',e=>{const a=e.target.closest?.('a[href^="#"]');if(a){e.preventDefault();location.hash=a.getAttribute('href')}});`;
   const values={lang:'tr',style:ui('style.css')+'\n'+ui('studio.css'),fonts:ui('fonts.css'),script,version,consent,name:brand.name,domain:'example.org',accent:brand.color,ink:'#fff',color:brand.color,
     logo:'hidden',alt:'',own:'data-own',icon:'data:,',slacklogo:picture('slack.svg'),clicklogo:picture('clickup.svg'),
     code:worker.replace(/&/g,'&amp;').replace(/</g,'&lt;')};

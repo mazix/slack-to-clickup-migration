@@ -21,13 +21,14 @@ function adminOverview(){
     moving.length>0&&speed>1&&T('Süren aktarımlar yaklaşık '+span(open/speed*60)+' içinde biter.','Running transfers finish in about '+span(open/speed*60)+'.'),
     scanning.length>0&&T(num(scanning.length)+' kanal hâlâ taranıyor, toplam artabilir.','The total may grow, '+some(scanning.length,'channel')+(scanning.length===1?' is':' are')+' still being scanned.'),
     closed&&inside.length>0&&T('Kanallar tamam. Slack’i kapatmadan önce aşağıdaki listeyi gözden geçir.','The channels are done. Go through the list below before you close Slack.')].filter(Boolean).join(' ');
-  return [h('div.top.wide',h('h1',!inside.length?T('Geçiş henüz başlamadı','The migration has not started yet'):closed?T('Bütün kanallar ClickUp’ta','All channels are in ClickUp'):total?T('Geçişin %'+pct+suffix(pct)+' tamam','The migration is '+pct+'% done'):T('Kanallar taranıyor','Channels are being scanned')),h('p.lead',lead),
-      h('div.actions',!inside.length&&h('a.btn.main',{href:'#izinler'},T('Kanal izni ver','Allow channels')),
+  return [stage(!inside.length?T('Geçiş henüz başlamadı','The migration has not started yet'):closed?T('Bütün kanallar ClickUp’ta','All channels are in ClickUp'):total?T('Geçişin %'+pct+suffix(pct)+' tamam','The migration is '+pct+'% done'):T('Kanallar taranıyor','Channels are being scanned'),lead,
+      {wide:true,acts:[!inside.length&&h('a.btn.main',{href:'#izinler'},T('Kanal izni ver','Allow channels')),
         ready.length>0&&btn(ready.length===1?T(ready[0].label+' kanalını başlat','Start '+ready[0].label):startAll(ready.length),()=>startMoves(ready),{kind:'main',key:'start-ready'}),
-        waiting.size>0&&btn(T('Bekleyen '+num(waiting.size)+' kişiye hatırlatma kopyala','Copy a reminder for '+people(waiting.size)),()=>askAuthors(inside.filter(m=>m.code==='perm')),{key:'ask-overview'}))),
+        waiting.size>0&&btn(T('Bekleyen '+num(waiting.size)+' kişiye hatırlatma kopyala','Copy a reminder for '+people(waiting.size)),()=>askAuthors(inside.filter(m=>m.code==='perm')),{key:'ask-overview'})],
+      more:[closed&&inside.length>0&&party(),inside.length>0&&crossing(asItems(inside),'channel',x=>{S.open.add(x.id);showChannels(x.phase.key);reveal('c-'+x.id)})]}),
     health(),
-    inside.length>0&&h('section.crossing',{key:'sea'},crossing(asItems(inside),'channel',x=>{S.open.add(x.id);showChannels(x.phase.key);reveal('c-'+x.id)}),legend(asItems(all),showChannels)),
-    act.length>0&&h('section',{key:'act'},h('h2',decide()),h('ul.rows.moves',act.slice(0,12).map(m=>h('li',{key:m.id},mark(m.phase.key),h('div',h('strong',m.label),h('span',stateText(m))),h('div.acts',nextStep(m))))),
+    all.length>0&&h('section',{key:'states'},legend(asItems(all),showChannels)),
+    act.length>0&&h('section',{key:'act'},h('h2',decide()),h('ul.rows.moves',act.slice(0,12).map((m,i)=>h('li',{key:m.id,'data-s':m.phase.key,css:{'--i':String(i)}},mark(m.phase.key),h('div',h('strong',m.label),h('span',stateText(m))),h('div.acts',nextStep(m))))),
       act.length>12&&link(T('Hepsini gör ('+num(act.length)+')','See all ('+num(act.length)+')'),()=>showChannels('act'),{key:'see-all'})),
     hourly(),
     S.me.owner&&inside.length>0&&exitList(inside),
@@ -38,18 +39,18 @@ const decide=()=>T('Senden karar bekleyenler','Waiting for your decision'),finis
 function exitList(inside){
   const c=S.coverage,p=S.people,openly=(c||[]).filter(x=>!x.archived),kept=(c||[]).length-openly.length;
   const finished=inside.filter(m=>['done','look'].includes(m.phase.key)).length,fix=sum(inside,'fix'),dm=(p||[]).reduce((n,x)=>({n:n.n+(x.dms?.n||0),done:n.done+(x.dms?.done||0)}),{n:0,done:0});
-  const away=(p||[]).filter(x=>!x.dms);
-  return h('section',{key:'exit'},h('h2',T('Slack’i kapatmaya hazır mıyız?','Are we ready to close Slack?')),
-    h('ul.rows.exit',
-      line('cover',c?!openly.length:null,T('Bütün kanallar kapsamda','Every channel is covered'),!c?T('Karşılaştırılıyor…','Comparing…'):openly.length?T(num(openly.length)+' kanala henüz kimse izin vermedi.',some(openly.length,'channel')+(openly.length===1?' has':' have')+' not been allowed by anyone yet.'):kept?T('Arşivdeki '+num(kept)+' kanal Slack’te kalacak.',some(kept,'archived channel')+' will stay in Slack.'):T('Açıkta kanal yok.','No channel is left behind.'),btn(T('Kanalları gör','See channels'),()=>{showChannels('');reveal('kapsam')},{key:'see-cover'})),
-      line('moves',finished===inside.length,T('Kanal aktarımları bitti','Channel transfers are finished'),T(num(finished)+' / '+num(inside.length)+' kanal bitti.',num(finished)+' of '+some(inside.length,'channel')+' done.'),btn(T('Kalanları gör','See the rest'),()=>showChannels(['act','wait','ready','move'].find(k=>inside.some(m=>groups[k](m)))||''),{key:'see-moves'})),
-      line('fix',!fix,T('Kontrol bekleyen mesaj yok','No messages left to check'),fix?T(num(fix)+' mesaj için karar ver.','Decide about '+some(fix,'message')+'.'):T('Hepsi yerine ulaştı.','Everything arrived.'),btn(said.review(),()=>showChannels('act'),{key:'see-fix'})),
-      line('dms',p?!away.length&&dm.done===dm.n:null,T('Özel sohbetler taşındı','Private conversations have been moved'),!p?T('Kişiler eşleştiriliyor…','Matching people…'):[dm.n>0&&finishedTalks(dm.done,dm.n),away.length>0&&T(num(away.length)+' kişi henüz sohbetlerini taşımadı.',people(away.length)+(away.length===1?' has':' have')+' not moved their conversations yet.')].filter(Boolean).join(' '),h('a.btn',{href:'#kisiler'},T('Kişileri gör','See people'))),
-      line('last',null,T('Son eşitleme','Final sync'),T('Slack’i yazmaya kapattıktan sonra bir kez daha çalıştır. Yalnızca eksik mesajlar taşınır.','Run it once more after Slack is closed for new messages. Only missing messages are moved.'),
+  const away=(p||[]).filter(x=>!x.dms),covered=c?!openly.length:null,arrived=finished===inside.length,talked=p?!away.length&&dm.done===dm.n:null;
+  return h('section',{key:'exit'},h('h2',T('Slack’i kapatmaya hazır mıyız?','Are we ready to close Slack?'),h('span.tally',{'aria-hidden':'true'},[covered,arrived,!fix,talked,false].map((on,i)=>h('i',{key:i,'data-on':on||null})))),
+    h('ul.rows',
+      step('cover',covered,T('Bütün kanallar kapsamda','Every channel is covered'),!c?T('Karşılaştırılıyor…','Comparing…'):openly.length?T(num(openly.length)+' kanala henüz kimse izin vermedi.',some(openly.length,'channel')+(openly.length===1?' has':' have')+' not been allowed by anyone yet.'):kept?T('Arşivdeki '+num(kept)+' kanal Slack’te kalacak.',some(kept,'archived channel')+' will stay in Slack.'):T('Açıkta kanal yok.','No channel is left behind.'),btn(T('Kanalları gör','See channels'),()=>{showChannels('');reveal('kapsam')},{key:'see-cover'}),c?'wait':'scan'),
+      step('moves',arrived,T('Kanal aktarımları bitti','Channel transfers are finished'),T(num(finished)+' / '+num(inside.length)+' kanal bitti.',num(finished)+' of '+some(inside.length,'channel')+' done.'),btn(T('Kalanları gör','See the rest'),()=>showChannels(['act','wait','ready','move'].find(k=>inside.some(m=>groups[k](m)))||''),{key:'see-moves'}),'move'),
+      step('fix',!fix,T('Kontrol bekleyen mesaj yok','No messages left to check'),fix?T(num(fix)+' mesaj için karar ver.','Decide about '+some(fix,'message')+'.'):T('Hepsi yerine ulaştı.','Everything arrived.'),btn(said.review(),()=>showChannels('act'),{key:'see-fix'}),'look'),
+      step('dms',talked,T('Özel sohbetler taşındı','Private conversations have been moved'),!p?T('Kişiler eşleştiriliyor…','Matching people…'):[dm.n>0&&finishedTalks(dm.done,dm.n),away.length>0&&T(num(away.length)+' kişi henüz sohbetlerini taşımadı.',people(away.length)+(away.length===1?' has':' have')+' not moved their conversations yet.')].filter(Boolean).join(' '),h('a.btn',{href:'#kisiler'},T('Kişileri gör','See people')),p?'wait':'scan'),
+      step('last',null,T('Son eşitleme','Final sync'),T('Slack’i yazmaya kapattıktan sonra bir kez daha çalıştır. Yalnızca eksik mesajlar taşınır.','Run it once more after Slack is closed for new messages. Only missing messages are moved.'),
         btn(said.fresh(),async()=>{
           const list=channels().filter(m=>m.phase.key==='done');
           if(await ask({title:T(num(list.length)+' kanalda yeni mesajları al','Get new messages in '+some(list.length,'channel')),ok:T('Başlat','Start'),body:()=>[h('p',T('Biten kanalların geçmişi yeniden taranır, eksik mesajlar taşınır. Daha önce gelenler ikinci kez gönderilmez.','The history of finished channels is scanned again and missing messages are moved. Messages that already arrived are not sent twice.'))]}))await syncMoves(list);
-        },{key:'last-sync',disabled:!inside.some(m=>m.phase.key==='done')}))));
+        },{key:'last-sync',disabled:!inside.some(m=>m.phase.key==='done')}),covered&&arrived&&!fix&&talked?'ready':'out')));
 }
 function health(){
   const x=S.board.health;
@@ -63,23 +64,29 @@ function health(){
 // What this person still has to do, for employees and administrators alike.
 function steps(){
   const b=S.board,me=S.me,dms=b.dms,finished=dms.filter(m=>m.stage==='done').length,ended=dms.filter(m=>m.code==='reader').length;
-  return {todo:[b.needs.length>0,!me.dmPermission&&!me.dmUnknown,!dms.length||ended>0].filter(Boolean).length,rows:h('ul.rows.exit',
-    line('needs',!b.needs.length,T('Kanallarına izin ver','Allow your channels'),b.needs.length?T(num(b.needs.length)+' kanal senin iznini bekliyor: ',some(b.needs.length,'channel')+(b.needs.length===1?' waits':' wait')+' for your permission: ')+list(b.needs.map(n=>n.entry.label)):T('Şu anda senden izin bekleyen kanal yok.','No channel is waiting for your permission.'),
-      btn(b.needs.length===1?T('İzin ver','Allow'):allowText(b.needs.length),()=>allowChannels(b.needs),{kind:'main',key:'need-overview'})),
-    line('dm',me.dmPermission,giveDM(),me.dmPermission?until(me.dmExpires):T('İsteğe bağlı. Sohbet arkadaşların, senin yazdıklarını senin hesabından taşıyabilir.','Optional. People you talk to can then move the messages you wrote, sent from your own account.'),btn(giveDM(),allowDM,{disabled:!me.vault,key:'dm-overview'})),
-    line('dms',dms.length>0&&!ended,T('Sohbetlerini taşı','Move your conversations'),ended?T(num(ended)+' sohbetin aktarımı durdu, iznini yenilemen gerekiyor.','The transfer of '+some(ended,'conversation')+' stopped. Your permission has to be renewed.'):dms.length?finishedTalks(finished,dms.length):T('Birebir ve grup sohbetlerini, kendine yazdığın notları seç.','Choose direct and group conversations and the notes you wrote to yourself.'),
-      h('a.btn',{href:'#sohbetler'},ended?T('İzni yenile','Renew permission'):T('Sohbetleri seç','Choose conversations'))))};
+  return {todo:[b.needs.length>0,!me.dmPermission&&!me.dmUnknown,!dms.length||ended>0].filter(Boolean).length,rows:h('ul.rows',
+    step('needs',!b.needs.length,T('Kanallarına izin ver','Allow your channels'),b.needs.length?T(num(b.needs.length)+' kanal senin iznini bekliyor: ',some(b.needs.length,'channel')+(b.needs.length===1?' waits':' wait')+' for your permission: ')+list(b.needs.map(n=>n.entry.label)):T('Şu anda senden izin bekleyen kanal yok.','No channel is waiting for your permission.'),
+      btn(b.needs.length===1?T('İzin ver','Allow'):allowText(b.needs.length),()=>allowChannels(b.needs),{kind:'main',key:'need-overview'}),'stop'),
+    step('dm',me.dmPermission,giveDM(),me.dmPermission?until(me.dmExpires):T('İsteğe bağlı. Sohbet arkadaşların, senin yazdıklarını senin hesabından taşıyabilir.','Optional. People you talk to can then move the messages you wrote, sent from your own account.'),btn(giveDM(),allowDM,{disabled:!me.vault,key:'dm-overview'}),'ready'),
+    step('dms',dms.length>0&&!ended,T('Sohbetlerini taşı','Move your conversations'),ended?T(num(ended)+' sohbetin aktarımı durdu, iznini yenilemen gerekiyor.','The transfer of '+some(ended,'conversation')+' stopped. Your permission has to be renewed.'):dms.length?finishedTalks(finished,dms.length):T('Birebir ve grup sohbetlerini, kendine yazdığın notları seç.','Choose direct and group conversations and the notes you wrote to yourself.'),
+      h('a.btn',{href:'#sohbetler'},ended?T('İzni yenile','Renew permission'):T('Sohbetleri seç','Choose conversations')),ended?'stop':'ready'))};
 }
-const line=(key,ok,title,note,act)=>h('li',{key,'data-ok':ok===null?null:String(!!ok)},h('i.box',{'aria-hidden':'true'},!!ok&&icon(icons.check)),h('div',h('strong',title),h('span',note)),h('div.acts',!ok&&act));
+const ticked=(ok,look)=>ok?h('i.box',{key:'ok','aria-hidden':'true'},icon(icons.check)):look?mark(look):h('i.box',{key:'open','aria-hidden':'true'});
+// When everything has arrived, bubbles in the colours of both worlds rain on the stage. Once per visit.
+const party=()=>!S.cheered&&h('div.party',{key:'party','aria-hidden':'true',born:()=>setTimeout(()=>{S.cheered=true;draw()},14000)},Array.from({length:46},(_,i)=>h('i',{key:i,css:{'--x':(i*61%100)+'%','--size':(12+i*7%17)+'px','--t':(3.4+i*13%24/10).toFixed(1)+'s','--at':(i*29%26/10).toFixed(1)+'s','--dx':(i*47%160-80)+'px','--turn':(i*83%720-360)+'deg'}})));
+// An open step wears the colour of the state it waits for.
+const step=(key,ok,title,note,act,look)=>h('li',{key,'data-ok':ok===null?null:String(!!ok),'data-s':ok?null:look},ticked(ok,look),h('div',h('strong',title),h('span',note)),h('div.acts',!ok&&act));
 function staffOverview(){
   const dms=S.board.dms.map(m=>({...m,phase:phase(m)})),allowed=S.board.grants.filter(g=>g.active&&g.move).map(g=>({id:g.id,label:g.label,goal:g.move.code==='ready'?'scan':'send',...g.move}));
   // Conversations come first. Someone who only allowed channels sees those instead.
   const shown=dms.length?asItems(dms):asItems(allowed.map(m=>({...m,phase:phase(m)}))),left=sum(dms,'left'),stuck=dms.filter(groups.act),{todo,rows}=steps(),details=()=>{location.hash=dms.length?'sohbetler':'izinler'};
-  return [h('div.top',h('h1',todo?T('Senden '+['','bir','iki','üç'][todo]+' adım bekleniyor',['','One step is','Two steps are','Three steps are'][todo]+' waiting for you'):left?T('Mesajların yolda','Your messages are on their way'):T('Senden beklenen bir şey kalmadı','There is nothing left for you to do')),
-      h('p.lead',todo?T('Tamamladıklarından sonrası arka planda ilerler, sayfayı kapatabilirsin.','Everything after that runs in the background, and you can close this page.'):left?T(num(left)+' mesajın sırada. Sayfayı kapatabilirsin, aktarım arka planda sürüyor.',some(left,'message')+' to go. You can close this page, the transfer runs in the background.'):T('Yeni bir izin gerekirse burada görürsün.','If another permission is needed, you will see it here.'))),
+  // Open steps come before the picture. Once there are none, the picture moves up onto the stage.
+  const sea=shown.length>0&&crossing(shown,dms.length?'conversation':'channel',details),states=shown.length>0&&legend(shown,details);
+  return [stage(todo?T('Senden '+['','bir','iki','üç'][todo]+' adım bekleniyor',['','One step is','Two steps are','Three steps are'][todo]+' waiting for you'):left?T('Mesajların yolda','Your messages are on their way'):T('Senden beklenen bir şey kalmadı','There is nothing left for you to do'),
+      todo?T('Tamamladıklarından sonrası arka planda ilerler, sayfayı kapatabilirsin.','Everything after that runs in the background, and you can close this page.'):left?T(num(left)+' mesajın sırada. Sayfayı kapatabilirsin, aktarım arka planda sürüyor.',some(left,'message')+' to go. You can close this page, the transfer runs in the background.'):T('Yeni bir izin gerekirse burada görürsün.','If another permission is needed, you will see it here.'),{more:!todo&&sea}),
     h('section',{key:'todo'},rows),
-    shown.length>0&&h('section.crossing',{key:'sea'},crossing(shown,dms.length?'conversation':'channel',details),legend(shown,details)),
-    stuck.length>0&&h('section',{key:'stuck'},h('h2',decide()),h('ul.rows.moves',stuck.map(m=>h('li',{key:m.id},mark(m.phase.key),h('div',h('strong',m.label),h('span',stateText(m))),h('div.acts',dmActs(m))))))];
+    sea&&h('section',{key:'sea'},todo>0&&h('div.bay',{css:lined()},tide(true),sea),states),
+    stuck.length>0&&h('section',{key:'stuck'},h('h2',decide()),h('ul.rows.moves',stuck.map((m,i)=>h('li',{key:m.id,'data-s':m.phase.key,css:{'--i':String(i)}},mark(m.phase.key),h('div',h('strong',m.label),h('span',stateText(m))),h('div.acts',dmActs(m))))))];
 }
 
 // ── Frame ──────────────────────────────────────────────────────────────────
@@ -122,19 +129,34 @@ function hourly(){
   return h('section',{key:'hours'},h('h2',T('Saat saat taşınan mesajlar','Messages moved per hour')),
     x?.cron>0&&h('p.hint',T('Aktarım sen yokken de sürer. Arka plan görevi en son '+span(now()-x.cron)+' önce çalıştı.','Transfers continue while you are away. The background task last ran '+span(now()-x.cron)+' ago.')),
     h('div.hours',{role:'img','aria-label':T('Son 48 saatte '+num(total)+' mesaj taşındı, en yoğun saat '+label(bars[peak]),some(total,'message')+' moved in the last 48 hours, most of them at '+label(bars[peak])),onpointerleave:pick(null)},
-      bars.map((b,i)=>h('div.hour',{key:b.t,'data-on':hourTip===i?true:null,css:{'--p':String(top?b.n/top:0)},onpointerenter:pick(i)},
+      bars.map((b,i)=>h('div.hour',{key:b.t,'data-on':hourTip===i?true:null,css:{'--p':String(top?b.n/top:0),'--i':String(i)},onpointerenter:pick(i)},
         (hourTip===null?i===peak:hourTip===i)&&h('span.value',{'data-side':i<4?'start':i>43?'end':null},hourTip===null?num(b.n):[h('b',T(num(b.n)+' mesaj',some(b.n,'message'))),' '+label(b)]),h('i'),
         clock(b)%12===0&&h('span.when',{'data-side':i>43?'end':null},clock(b)?'12:00':day(b.t*3600))))),
     h('details.numbers',h('summary',T('Sayıları göster','Show the numbers')),h('div.scroll',h('table',h('thead',h('tr',h('th',{scope:'col'},T('Saat','Hour')),h('th',{scope:'col'},T('Mesaj','Messages')))),h('tbody',bars.filter(b=>b.n).reverse().map(b=>h('tr',{key:b.t},h('td',label(b)),h('td',num(b.n)))))))));
+}
+// The share of messages that have arrived is the place where the two colours meet.
+function arrivedShare(){
+  if(!S.me?.ready)return S.me?.32:null;
+  if(!S.board)return null;
+  const moves=S.me.admin?channels().filter(m=>m.phase.key!=='out'):S.board.dms.map(m=>({...m,phase:phase(m)})),total=sum(moves,'total');
+  if(!total)return S.me.admin?0:(3-steps().todo)*.3;
+  return moves.every(m=>m.phase.key==='done')?1:Math.min(.97,1-sum(moves,'left')/total);
 }
 function render(){
   const ready=S.me?.ready&&S.board,other=T('en','tr'),again=()=>link(T('Yeniden dene','Try again'),boot,{key:'again'});
   el('nav').setAttribute('aria-label',T('Bölümler','Sections'));
   paint(el('nav'),ready?allowedTabs().map(t=>h('a',{key:t[0],href:'#'+t[0],'aria-current':S.tab===t[0]?'page':null},t[1](),t[0]==='ozet'&&S.board.needs.length>0&&h('b.dot',{title:T('İznin bekleniyor','Waiting for your permission')},num(S.board.needs.length)))):[]);
   paint(el('account'),[link(other==='en'?'English':'Türkçe',()=>speak(other),{key:'language',lang:other}),S.me?.slack&&h('span',S.me.email),S.me?.slack&&btn(T('Çıkış','Sign out'),leave,{key:'leave'})].filter(Boolean));
+  const here=el('nav').querySelector('[aria-current]');   // the white pill slides behind the open tab
+  if(here)for(const [name,to] of [['--at',here.offsetLeft],['--wide',here.offsetWidth]])el('nav').style.setProperty(name,to+'px');
   paint(el('note'),[T('İçerik yalnızca Slack, Cloudflare ve ClickUp arasında işlenir. Mesaj metni kaydedilmez.','Content is only processed by Slack, Cloudflare and ClickUp. Message text is not stored.')]);
-  paint(el('main'),!S.me?[S.fault?notice('bad',S.fault,' ',again()):h('p.quiet',T('Yükleniyor…','Loading…'))]:!S.me.ready?startView()
-    :!S.board?[S.fault?notice('bad',S.fault,' ',again()):h('p.quiet',T('Durum yükleniyor…','Loading your status…'))]:[S.fault&&notice('bad',S.fault+T(' Birazdan kendiliğinden yeniden denenecek.',' Trying again shortly.')),S.me.message&&notice('bad',S.me.message),!S.me.vault&&notice('bad',T('MIGRATION_KEY tanımlı değil. İzin ve aktarım çalışmaz.','MIGRATION_KEY is not set. Permissions and transfers do not work.')),...(tabs.find(t=>t[0]===S.tab)||tabs[0])[2]()].filter(Boolean));
+  paint(el('motion'),[link(still?T('Hareketi başlat','Start motion'):T('Hareketi durdur','Stop motion'),()=>settle(!still),{key:'motion'})]);
+  const arrived=arrivedShare(),blank=text=>[h('div.stage',{key:'stage'},tide(),h('div.top',{key:'wait'},h('p.lead',S.fault?'':text))),S.fault&&notice('bad',S.fault,' ',again())];
+  if(arrived!==null)setLine(arrived);
+  if(line!==null)el('head').style.setProperty('--f',line.toFixed(4));
+  // The stage always comes first, whatever has to be said stands right below it.
+  const [top,...rest]=!S.me?blank(T('Yükleniyor…','Loading…')):!S.me.ready?startView():!S.board?blank(T('Durum yükleniyor…','Loading your status…')):(tabs.find(t=>t[0]===S.tab)||tabs[0])[2]();
+  paint(el('main'),[top,...(ready?[S.fault&&notice('bad',S.fault+T(' Birazdan kendiliğinden yeniden denenecek.',' Trying again shortly.')),S.me.message&&notice('bad',S.me.message),!S.me.vault&&notice('bad',T('MIGRATION_KEY tanımlı değil. İzin ve aktarım çalışmaz.','MIGRATION_KEY is not set. Permissions and transfers do not work.'))]:[]),...rest].filter(Boolean));
   paint(el('toasts'),S.toasts.map(t=>h('div.toast',{key:t.id,'data-kind':t.kind},t.text)));
   document.title=(ready&&S.me.admin?headline()+' · ':'')+title;
   const box=el('box');
@@ -188,6 +210,8 @@ async function boot(){
     pulse();
   }catch(e){S.fault=e.message;draw()}
 }
+new ResizeObserver(()=>{document.documentElement.style.setProperty('--bar',el('head').offsetHeight+'px');draw()}).observe(el('head'));
+inStep(el('head'));
 const picture=el('companyLogo');
 picture.onerror=()=>{picture.hidden=true};
 if(picture.complete&&!picture.naturalWidth)picture.hidden=true;

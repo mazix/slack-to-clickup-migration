@@ -47,7 +47,7 @@
     a.href=URL.createObjectURL(new Blob([build()],{type:'text/javascript'}));a.download='worker.js';a.click();
     setTimeout(()=>URL.revokeObjectURL(a.href),60000);say(T('worker.js indirildi. Logolu dosyayı herkese açık depoya ekleme.','worker.js downloaded. Do not add the file with your logo to a public repository.'));
   };
-  const views={login:['staff',0],staff:['staff',2],owner:['owner',2]};
+  const views={login:['staff',0],staff:['staff',2],owner:['owner',2],over:['owner',2,true]};
   for(const b of document.querySelectorAll('[data-view]'))b.onclick=()=>{
     for(const x of document.querySelectorAll('[data-view]'))x.setAttribute('aria-pressed',String(x===b));
     globalThis.demo.show(...views[b.dataset.view]);globalThis.demo.restart();

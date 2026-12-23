@@ -79,9 +79,9 @@ function progress(m){
   const s=m.stats,read=['scan'].includes(m.phase.key);
   return h('div.progress',bar(m),h('span.count',read&&!s.ok?(s.total?T(num(s.total)+' kayıt okundu',some(s.total,'record')+' read'):T('Okunuyor','Reading')):s.total?num(s.total-s.left)+' / '+num(s.total):T('Kayıt yok','No records')));
 }
-function channelRow(m){
+function channelRow(m,i){
   const open=S.open.has(m.id),toggle=()=>{S.open[open?'delete':'add'](m.id);draw()};
-  return h('li.channel',{key:m.id,id:'c-'+m.id,'data-open':open||null},
+  return h('li.channel',{key:m.id,id:'c-'+m.id,'data-s':m.phase.key,css:{'--i':String(i)}},
     h('div.line',mark(m.phase.key),
       h('button.title',{type:'button','aria-expanded':String(open),onclick:toggle},h('strong',m.label,m.priv&&icon(icons.lock)),h('span',stateText(m))),
       progress(m),h('div.acts',nextStep(m)),
@@ -97,7 +97,7 @@ function channelMore(m){
       [T('ClickUp hedefi','Target in ClickUp'),m.target?'#'+m.target.replace(/^#/,''):T('Aynı adlı kanal, yoksa açılır','Channel of the same name, created if missing')],m.started&&[T('Başladı','Started'),when(m.started)],m.finished&&k==='done'&&[T('Bitti','Finished'),when(m.finished)]),
     why&&h('p.hint',T('Ayrıntı: ','Details: ')+why+'.'),
     forOwner(m)&&h('p.hint',T('Buna geçiş sorumlusu karar verir.','This is for the migration owner to decide.')),
-    m.authors.length>0&&h('div.authors',h('h3',T('Mesajı sırada olanlar','Authors with messages to go')),h('ul',m.authors.slice(0,60).map(a=>h('li',{key:a.name+a.state,'data-s':a.state},h('div',h('b',a.name),h('span',states[a.state])),h('span',messages(a.n))))),
+    m.authors.length>0&&h('div.authors',h('h3',T('Mesajı sırada olanlar','Authors with messages to go')),h('ul',m.authors.slice(0,60).map(a=>h('li',{key:a.name+a.state,'data-a':a.state},face(a.name,a.state==='ok'),h('div',h('b',a.name),h('span',states[a.state])),h('span',messages(a.n))))),
       m.authors.length>60&&h('p.quiet',T(num(m.authors.length-60)+' kişi daha var.','And '+num(m.authors.length-60)+' more.'))),
     k!=='out'&&h('div.options',
       tick(T('İzin vermeyenleri bekleme','Do not wait for missing permissions'),!!m.opts.archive,v=>run('opt-'+m.id,()=>setOption(m,'archive',v)),{note:T('Mesajları, başında adı ve tarihiyle izin veren bir üyenin hesabından gider.','Their messages are sent from the account of a member who gave permission, with name and date.')}),
@@ -116,9 +116,9 @@ function channelsView(){
   const ready=seen.filter(groups.ready),done=seen.filter(m=>m.phase.key==='done'),waiting=seen.filter(m=>m.code==='perm'),going=seen.filter(m=>m.run&&['move','scan'].includes(m.phase.key)),held=seen.filter(m=>m.phase.key==='paused');
   const forAll=(moves,op,extra,many)=>async()=>{await each(moves,m=>api('move',{id:m.id,op,...extra}),m=>m.label,many);await refresh()};
   const labels=[['',T('Tümü','All')],['act',T('Karar bekleyen','Needs a decision')],['wait',T('İzin bekleyen','Needs permission')],['ready',T('Hazır','Ready')],['move',T('Süren','Running')],['done',T('Biten','Done')],['out',T('Kapsam dışı','Left out')]];
-  return [h('div.top',h('h1',T('Kanallar','Channels')),h('p.lead',T('Bir üye izin verdiğinde kanal burada belirir ve geçmişi taranır. Tarama bitince aktarımı sen başlatırsın.','A channel appears here once a member allows it, and its history is scanned. When the scan is finished, you start the transfer.'))),
+  return [stage(T('Kanallar','Channels'),T('Bir üye izin verdiğinde kanal burada belirir ve geçmişi taranır. Tarama bitince aktarımı sen başlatırsın.','A channel appears here once a member allows it, and its history is scanned. When the scan is finished, you start the transfer.')),
     h('section',
-      h('div.tools',search('channel',T('Kanal ara','Search channels')),segments(T('Durum','State'),state,labels.filter(([k])=>!k||n(k)||k===state).map(([k,t])=>[k,t,n(k)]),v=>{S.find.state=v})),
+      h('div.tools',search('channel',T('Kanal ara','Search channels')),segments(T('Durum','State'),state,labels.filter(([k])=>!k||n(k)||k===state).map(([k,t])=>[k,t,n(k),k==='act'?'stop':k||null]),v=>{S.find.state=v})),
       (ready.length>1||waiting.length>1||state==='done'&&done.length>1||state==='move'&&going.length+held.length>1)&&h('div.bulk',
         state==='move'&&going.length>1&&btn(T('Süren '+num(going.length)+' aktarımı duraklat','Pause '+num(going.length)+' running transfers'),forAll(going,'pause',{},done=>T(num(done)+' aktarım duraklatıldı',some(done,'transfer')+' paused')),{key:'pause-all'}),
         state==='move'&&held.length>1&&btn(T('Duraklatılan '+num(held.length)+' aktarımı sürdür','Continue '+num(held.length)+' paused transfers'),forAll(held,'start',{confirmed:true},done=>T(num(done)+' aktarım sürüyor',some(done,'transfer')+' running')),{key:'resume-all'}),
@@ -138,7 +138,7 @@ function uncovered(){
     !c?h('p.quiet',T('Kanallar karşılaştırılıyor…','Comparing channels…')):[
       h('div.tools',search('cover',T('Kanal ara','Search channels')),old>0&&tick(T('Arşivdekileri göster ('+num(old)+')','Show archived ones ('+num(old)+')'),!!S.find.archived,v=>{S.find.archived=v;draw()}),link(T('Yenile','Reload'),loadCoverage,{key:'reload-coverage'})),
       mine.length>1&&h('div.bulk',btn(T(num(mine.length)+' kanala kendi hesabımla izin ver','Allow '+num(mine.length)+' channels with my account'),async()=>{await allowChannels(mine.map(x=>x.source));await loadCoverage()},{key:'cover-all'})),
-      h('ul.rows',seen.slice(0,300).map(x=>h('li',{key:x.label+(x.source?.entry.id||x.contacts[0]||'')},
+      h('ul.rows',seen.slice(0,300).map((x,i)=>h('li',{key:x.label+(x.source?.entry.id||x.contacts[0]||''),'data-s':'out',css:{'--i':String(i)}},mark('out'),
         h('div',h('strong',x.label,x.private&&icon(icons.lock)),h('span',[x.archived&&T('Arşivde','Archived'),x.shared&&T('Başka bir şirketle paylaşılıyor','Shared with another company'),x.contacts.length>0&&T('Üyesi: ','Member: ')+list(x.contacts)].filter(Boolean).join('. '))),
         h('div.acts',x.source?link(T('İzin ver','Allow'),async()=>{await allowChannels([x.source]);await loadCoverage()},{key:'cover-'+x.source.entry.id})
           :btn(T('İstek metnini kopyala','Copy a request'),()=>copy(reminder('',[T('İzinler sekmesinde '+x.label+' kanalına izin ver.','Allow the channel '+x.label+' under “Permissions”.')]),T('İstek metni kopyalandı','Request copied')),{key:'askfor-'+x.label}))))),
@@ -182,14 +182,14 @@ function peopleView(){
   const seen=(all||[]).filter(p=>matches(p.label+' '+p.email,q)&&(only==='all'||late(p))),n=f=>(all||[]).filter(f).length;
   const state=(on,yes,no)=>h('span.yes',{'data-on':on?true:null},!!on&&icon(icons.check),on?yes:no);
   const heads=[T('Kişi','Person'),T('Hesaplar','Accounts'),T('DM izni','DM permission'),T('Kanal izinleri','Channel permissions'),T('Sohbetleri','Conversations'),T('Hatırlatma','Reminder')];
-  return [h('div.top',h('h1',T('Kişiler','People')),h('p.lead',all?T('Bağlanan '+num(n(p=>p.login))+', DM izni veren '+num(n(p=>p.dm))+', sohbetlerini taşıyan '+num(n(p=>p.dms))+'. Toplam '+num(all.length)+' kişi.','Connected: '+num(n(p=>p.login))+', DM permission: '+num(n(p=>p.dm))+', moving conversations: '+num(n(p=>p.dms))+'. '+people(all.length)+' in total.')
-      :T('Slack ve ClickUp üyeleri eşleştiriliyor…','Matching the members of Slack and ClickUp…'))),
+  return [stage(T('Kişiler','People'),all?T('Bağlanan '+num(n(p=>p.login))+', DM izni veren '+num(n(p=>p.dm))+', sohbetlerini taşıyan '+num(n(p=>p.dms))+'. Toplam '+num(all.length)+' kişi.','Connected: '+num(n(p=>p.login))+', DM permission: '+num(n(p=>p.dm))+', moving conversations: '+num(n(p=>p.dms))+'. '+people(all.length)+' in total.')
+      :T('Slack ve ClickUp üyeleri eşleştiriliyor…','Matching the members of Slack and ClickUp…')),
     all&&h('section',
       h('div.tools',search('person',T('Kişi ara','Search people')),segments(T('Kişiler','People'),only,[['open',T('Eksiği olanlar','With open steps'),n(late)],['all',T('Tümü','All'),all.length]],v=>{S.find.people=v}),
         btn(T('Genel hatırlatma metnini kopyala','Copy a general reminder'),()=>copy(reminder('',[connectBoth(),T('“Genel bakış” sekmesinde senden istenen izinleri ver.','Give the permissions you are asked for under “Overview”.'),moveTalks()]),T('Hatırlatma metni kopyalandı','Reminder copied')),{key:'remind-all'}),link(T('Yenile','Reload'),loadPeople,{key:'reload-people'})),
       h('div.scroll',h('table.people',h('thead',h('tr',heads.map((t,i)=>h('th',{key:i,scope:'col'},t)))),
-        h('tbody',seen.map(p=>h('tr',{key:p.email},
-          h('th',{scope:'row'},h('strong',p.label),h('span',p.email)),
+        h('tbody',seen.map((p,i)=>h('tr',{key:p.email,css:{'--i':String(i)}},
+          h('th',{scope:'row'},h('div.who1',face(p.label,!late(p)),h('div',h('strong',p.label),h('span',p.email)))),
           h('td',{'data-label':heads[1]},p.click?state(p.login,T('Bağlı','Connected'),T('Bağlanmadı','Not connected')):h('span.yes',T('ClickUp hesabı yok','No ClickUp account'))),
           h('td',{'data-label':heads[2]},state(p.dm,T('Bitiş ','Ends ')+when(p.dm),T('Yok','None'))),
           h('td',{'data-label':heads[3]},p.needs.length?h('span.yes',T(num(p.needs.length)+' kanal bekliyor',some(p.needs.length,'channel')+' waiting')):state(true,T('Eksik yok','Complete'),'')),
@@ -227,10 +227,10 @@ async function saveEvents(){
 }
 function recordsView(){
   const L=S.events,q=S.find.event,seen=(L?.rows||[]).filter(e=>matches(e.text+' '+e.who,q));
-  return [h('div.top',h('h1',T('Kayıtlar','Activity')),h('p.lead',T('Kim neye izin verdi, ne başladı, ne takıldı. Mesaj metni ve özel sohbet adları burada yer almaz.','Who allowed what, what started and what got stuck. Message text and the names of private conversations do not appear here.'))),
-    h('section',h('div.tools',search('event',T('Kayıtlarda ara','Search activity')),segments(T('Kayıt türü','Type of entry'),S.find.level||'',[['',T('Tümü','All')],...Object.entries(levelText())],v=>{S.find.level=v;run('events-'+v,()=>loadEvents())}),
+  return [stage(T('Kayıtlar','Activity'),T('Kim neye izin verdi, ne başladı, ne takıldı. Mesaj metni ve özel sohbet adları burada yer almaz.','Who allowed what, what started and what got stuck. Message text and the names of private conversations do not appear here.')),
+    h('section',h('div.tools',search('event',T('Kayıtlarda ara','Search activity')),segments(T('Kayıt türü','Type of entry'),S.find.level||'',[['',T('Tümü','All')],...Object.entries(levelText()).map(([k,t])=>[k,t,undefined,{audit:'ready',info:'done',warn:'wait',error:'stop'}[k]])],v=>{S.find.level=v;run('events-'+v,()=>loadEvents())}),
         btn(T('CSV indir','Download CSV'),saveEvents,{key:'save-events'}),link(T('Yenile','Reload'),()=>loadEvents(),{key:'reload-events'})),
-      h('ol.events',seen.map(e=>h('li',{key:e.id,'data-level':e.level},h('time',when(e.at)),sentence(e.text),h('span.who',e.who)))),
+      h('ol.events',seen.map((e,i)=>h('li',{key:e.id,'data-level':e.level,css:{'--i':String(i)}},h('time',when(e.at)),sentence(e.text),h('span.who',e.who)))),
       L?.next===undefined?h('p.quiet',T('Kayıtlar yükleniyor…','Loading activity…')):!seen.length&&h('p.quiet',T('Kayıt yok.','There are no entries.')),
       L?.next&&btn(T('Daha eski kayıtlar','Older entries'),()=>loadEvents(true),{key:'older'}))];
 }
