@@ -73,6 +73,10 @@ test('an English reader meets no Turkish on any page, in any dialog, or in anyth
   await w.cron(3);await ui.advance(20000);clean(ui);assert.match(ui.text(),/The target channel has accounts from outside the company: Guest\. It continues once/);
   await ui.click(/^Approve$/);clean(ui,'box');await ui.click(/^Approve$/,'box');await w.cron(1);await ui.advance(20000);
   await ui.click(/^Review$/);clean(ui,'box');assert.match(ui.text('box'),/A file could not be moved.*a\.step, could not be downloaded from Slack/);ui.el('box').close();await ui.settle();
+  // Someone deletes one of the channels in ClickUp, the other is still there
+  await ui.click(/^#general/);await ui.click(/^#sales/);await ui.click(/^Start over$/);assert.match(ui.text('box'),/still there and has messages in it/);clean(ui,'box');await ui.click(/^Cancel$/,'box');
+  delete w.channels[Object.values(w.channels).find(c=>c.name==='general').id];await ui.advance(301000);await ui.advance(7000);clean(ui);assert.match(ui.text(),/#generalIts ClickUp channel was deleted\. Start over or leave it out/);
+  await ui.click(/^#general/);clean(ui);await ui.click(/^Start over$/);assert.match(ui.text('box'),/Move #general again from the beginning\?/);clean(ui,'box');await ui.click(/^Start over$/,'box');clean(ui);await w.cron(2);await ui.advance(20000);clean(ui);
   await ui.go('kisiler');clean(ui);await ui.click(/^Remind$/);assert.deepEqual(leftovers(ui.copied.at(-1)),[]);
   await ui.go('kayitlar');clean(ui);assert.match(ui.text(),/#general Transfer started/);assert.match(ui.text(),/Done, \d+ messages moved/);
   // Private conversations and single messages
@@ -101,6 +105,16 @@ test('an answer still on its way while the reader switches is not shown in the o
   const slow=ui.advance(3000);await until(()=>held);assert.equal(held,1,'the page is moving messages and has no answer yet');
   const click=ui.click(/^English$/,'account');await until(()=>/Waiting for permission: Sam/.test(ui.text()));assert.match(ui.text(),/Waiting for permission: Sam/);
   release();await Promise.all([slow,click]);assert.match(ui.text(),/Waiting for permission: Sam/);assert.doesNotMatch(ui.text(),/İzin bekleniyor/);
+});
+
+test('neither is what the page found out about deleted channels',async()=>{
+  const w=office(),a=await w.client('U1').login();await a.allow('#secret');await w.cron(1);await a.op('#secret','start');await w.cron(1);for(const id of Object.keys(w.channels))if(w.channels[id].name==='secret')delete w.channels[id];
+  const ui=await visit(a);assert.match(ui.text(),/Bütün kanallar ClickUp’ta/);
+  let release;const gate=new Promise(done=>{release=done}),until=async ok=>{for(let i=0;i<20000&&!ok();i++)await new Promise(done=>setImmediate(done))};
+  let held=0;w.fault=r=>r.method==='GET'&&r.path.endsWith('/chat/channels')?(held++,gate.then(()=>null)):null;
+  const slow=ui.advance(3000);await until(()=>held);assert.equal(held,1);const click=ui.click(/^English$/,'account');await until(()=>/All channels are in ClickUp/.test(ui.text()));
+  release();let old=0;for(let i=0;i<600;i++){if(/silinmiş/.test(ui.text()))old++;await new Promise(done=>setImmediate(done))}
+  await Promise.all([slow,click]);assert.equal(old,0,'not even for a moment');await ui.advance(301000);assert.match(ui.text(),/Its ClickUp channel was deleted/);
 });
 
 test('one stored reason, two readers; without a preference the answer is Turkish',async()=>{

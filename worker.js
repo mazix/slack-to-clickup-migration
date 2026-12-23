@@ -1,4 +1,4 @@
-// Slack → ClickUp Migration Center • Cloudflare Worker (ES module) • 3.1.0
+// Slack → ClickUp Migration Center • Cloudflare Worker (ES module) • 3.2.0
 // Built from src/ by build.mjs. Change the sources, not this file.
 
 // ── core ──────────────────────────────────────────────────────────────────
@@ -190,7 +190,7 @@ async function clickPages(token,path,key,params=''){
 
 // Appearance is independent of the list of identities allowed into the workspace.
 const defaults={"name": "Migration Center", "domain": "", "team": "", "workspace": "", "admins": "", "logo": "", "color": "#5941ce", "language": "tr"};
-const version='3.1.0';
+const version='3.2.0';
 const companyDomain=env=>mail(env.ALLOWED_EMAIL_DOMAIN??defaults.domain);
 const matchesDomain=(email,domain)=>/^[^@\s]+@[^@\s]+$/.test(mail(email))&&mail(email).split('@')[1]===domain;
 const allowed=(env,email)=>matchesDomain(email,companyDomain(env));
@@ -1669,11 +1669,17 @@ function placePrivate(s,entry,dir){
   return {mode:entry.group?'group':'dm',ids,recipients:here.map(u=>dir.people.get(u).email).sort(),
     owner:{shared:1,team:s.team,dm:entry.group?entry.id:uids,workspace:s.workspace,participants:ids}};
 }
+// Receipts and the target of a conversation are kept under one identity. For a channel it is fixed until someone
+// starts over: that adds a round, and what was noted in earlier rounds no longer counts. A private conversation
+// keeps the roster it started with.
+const ownerOf=(mv,s)=>mv.roster?JSON.parse(mv.roster):{center:2,team:s.team,dm:mv.source,workspace:s.workspace};
 const routeKey=owner=>hash(JSON.stringify(['route',owner]));
-async function pinnedTarget(db,owner){
-  const state=(await db.prepare('SELECT state FROM sent WHERE k=?').bind(await routeKey(owner)).first())?.state;
-  return state?.match(/^channel:([A-Za-z0-9_-]+)$/)?.[1]||'';
+async function pinnedTargets(db,owners){
+  const keys=await Promise.all(owners.map(routeKey));
+  const known=new Map((await db.prepare('SELECT k,state FROM sent WHERE k IN (SELECT value FROM json_each(?))').bind(JSON.stringify(keys)).all()).results.map(r=>[r.k,r.state]));
+  return keys.map(k=>known.get(k)?.match(/^channel:([A-Za-z0-9_-]+)$/)?.[1]||'');
 }
+const pinnedTarget=async(db,owner)=>(await pinnedTargets(db,[owner]))[0];
 const pinTarget=async(db,owner,id)=>db.prepare('INSERT OR REPLACE INTO sent(k,state) VALUES(?,?)').bind(await routeKey(owner),'channel:'+id).run();
 
 // Opens the private ClickUp conversation with exactly these participants, or a channel only this person can see.
@@ -1685,10 +1691,11 @@ async function openPrivate(db,s,place,entry,lang){
   if(id)try{info=data(await cuCall(s.ct,root+'/'+id,T('önceki hedef','earlier target')))}
   catch(e){if(!e.rejected||e.status===401)throw e;id=''}   // deleted in ClickUp: the rest gets a new one
   if(!id&&mode==='vault'){
-    const name='Slack DM · '+place.partner.slice(0,50)+' · '+(entry.people[s.uid]||s.email).slice(0,30);
-    const open=n=>cuCall(s.ct,root,T('kişisel arşiv','personal archive'),{name:n,visibility:'PRIVATE',description:wordsOf({lang}).vault});
-    // Channel names are unique in ClickUp, also against channels this person cannot see.
-    try{info=data(await open(name))}catch(e){if(!e.rejected||e.status===401)throw e;info=data(await open(name+' · '+entry.id.slice(-4)))}
+    // Channel names are unique in ClickUp, also against channels this person cannot see or that wait in the trash.
+    const name='Slack DM · '+place.partner.slice(0,50)+' · '+(entry.people[s.uid]||s.email).slice(0,30),names=[name,name+' · '+entry.id.slice(-4)];
+    if(owner.round)names.push(names[1]+' · '+owner.round);
+    while(!info)try{info=data(await cuCall(s.ct,root,T('kişisel arşiv','personal archive'),{name:names.shift(),visibility:'PRIVATE',description:wordsOf({lang}).vault}))}
+    catch(e){if(!e.rejected||e.status===401||!names.length)throw e}
   }else if(!id)info=data(await cuCall(s.ct,root+'/direct_message',T('hedef DM','target DM'),{user_ids:ids.filter(x=>x!==s.click)}));
   const types=id?['DM','SELF_DM','GROUP_DM','CHANNEL']:mode==='self'?['DM','SELF_DM']:mode==='vault'?['CHANNEL']:ids.length>2?['GROUP_DM']:['DM'];
   check(clickID(info?.id)&&types.includes(info.type)&&(!info.visibility||info.visibility==='PRIVATE'),T('Hedef özel sohbet doğrulanamadı. Gönderim durdu.','The private target could not be verified. Nothing was sent.'));
@@ -1836,7 +1843,7 @@ async function openReader(run){
         if(Number(c.priv)!==g.row.priv){trouble=T('Kanalın gizliliği değişti. Yeni izin gerekli.','The channel’s visibility has changed. A new permission is needed.');continue}
         mv.label='#'+c.name;mv.priv=Number(c.priv);
         run.members=c.priv?new Set(await channelRoster(g.x.st,mv.source)):null;
-        run.owner={center:2,team:g.x.team,dm:mv.source,workspace:g.x.workspace};
+        run.owner=ownerOf(mv,g.x);
         run.source={people:dir.names,bots:dir.bots,lang};
       }else{
         const entry=await privateEntry(g.x,mv,dir),place=placePrivate(g.x,entry,dir);
@@ -2124,7 +2131,8 @@ async function channelTarget(run){
   let info;
   if(id){
     try{const j=await cuCall(s.ct,root+'/'+id,T('hedef kanal','target channel'));info=j.data??j}catch(e){if(!e.rejected||e.status===401)throw e}
-    if(!isChannel(info))hold('target',T('Seçili ClickUp kanalı açılamıyor. Silinmiş, arşivlenmiş veya '+s.email+' üye değil. Hedefi seç.','The chosen ClickUp channel cannot be opened. It was deleted or archived, or '+s.email+' is not a member. Choose the target.'));
+    if(!isChannel(info))hold('target',run.stats.ok?T('ClickUp’taki kanalı açılamıyor. Silindiyse baştan taşı. Arşivlenmişse veya '+s.email+' üye değilse orada düzelt ya da hedefi seç.','Its ClickUp channel cannot be opened. If it was deleted, start over. If it was archived or '+s.email+' is not a member, change that in ClickUp or choose the target.')
+      :T('Seçili ClickUp kanalı açılamıyor. Silinmiş, arşivlenmiş veya '+s.email+' üye değil. Hedefi seç.','The chosen ClickUp channel cannot be opened. It was deleted or archived, or '+s.email+' is not a member. Choose the target.'));
   }else{
     const hits=(await clickPages(s.ct,root,'channels','&channel_types=CHANNEL')).filter(c=>sameName(c.name,mv.label));
     if(hits.length>1)hold('target',T('ClickUp’ta '+mv.label+' adında birden fazla kanal var. Hedefi seç.','ClickUp has more than one channel named '+mv.label+'. Choose the target.'));
@@ -2173,7 +2181,7 @@ async function createChannel(run,visibility){
   try{const j=await cuCall(s.ct,root,T('kanal oluşturma','channel creation'),{name:mv.label.slice(1),visibility,user_ids:ids});c=j.data??j}
   catch(e){
     if(!e.rejected||e.status===401)throw e;
-    hold('target',T('ClickUp '+mv.label+' kanalını açmadı (HTTP '+e.status+'). Aynı adda göremediğin bir kanal olabilir. Hedefi seç.','ClickUp did not create '+mv.label+' (HTTP '+e.status+'). There may be a channel with this name that you cannot see. Choose the target.'));
+    hold('target',T('ClickUp '+mv.label+' kanalını açmadı (HTTP '+e.status+'). Aynı adda göremediğin veya çöp kutusunda duran bir kanal olabilir. Onu kalıcı olarak sil ya da hedefi seç.','ClickUp did not create '+mv.label+' (HTTP '+e.status+'). There may be a channel with this name that you cannot see or that is still in the trash. Delete it for good or choose the target.'));
   }
   check(clickID(c?.id),T('Yeni kanal kimliği alınamadı.','ClickUp returned no ID for the new channel.'));
   say(run,'audit','created',J`${mv.label} · ${T('ClickUp kanalı açıldı','ClickUp channel created')} · ${visibility==='PRIVATE'?T('özel','private'):T('herkese açık','public')} · ${T(ids.length+1+' üye',plural(ids.length+1,'member'))}`);
@@ -2247,7 +2255,7 @@ async function control(env,s,input,isAdmin){
       await set("opts=?,next=0,code=CASE WHEN code IN ('perm','guests','archive') THEN '' ELSE code END",JSON.stringify(next));
       if(next.bots!==opts.bots)await db.batch([
         next.bots?db.prepare("UPDATE mc_items SET state='new' WHERE move=? AND state='skip' AND note='bot'").bind(mv.id):db.prepare("UPDATE mc_items SET state='skip' WHERE move=? AND state='new' AND note='bot'").bind(mv.id),
-        db.prepare("UPDATE mc_moves SET stage='send',run=CASE WHEN goal='send' THEN 1 ELSE run END WHERE id=? AND stage='done' AND EXISTS(SELECT 1 FROM mc_items WHERE move=? AND state='new')").bind(mv.id,mv.id)
+        db.prepare("UPDATE mc_moves SET stage='send',run=CASE WHEN goal='send' THEN 1 ELSE run END WHERE id=? AND stage='done' AND code!='lost' AND EXISTS(SELECT 1 FROM mc_items WHERE move=? AND state='new')").bind(mv.id,mv.id)
       ]);
       const on=k=>next[k]?T('açık','on'):T('kapalı','off');
       return note(J`${T('Seçenekler · izin vermeyenleri arşivden gönder','Options · post for people without permission')} ${on('archive')} · ${T('uygulama mesajları','app messages')} ${on('bots')} · ${T('harici üye onayı','approval of outside members')} ${on('guests')}`);
@@ -2258,7 +2266,7 @@ async function control(env,s,input,isAdmin){
       await set("target=?,target_name=?,next=0,code=CASE WHEN code='target' THEN '' ELSE code END",input.target,cleanName(input.name));
       return note(J`${T('Hedef seçildi','Target chosen')} · ${cleanName(input.name)}`);
     case 'out':
-      check(!isDM(mv)&&!done,T('Aktarımı başlamış kanal kapsam dışına alınamaz.','A channel whose transfer has started cannot be left out.'));
+      check(!isDM(mv)&&(!done||mv.code==='lost'),T('Aktarımı başlamış kanal kapsam dışına alınamaz.','A channel whose transfer has started cannot be left out.'));
       await set("stage='out',run=0,code='',flag=''");
       return note(T('Kapsam dışına alındı','Left out'));
     case 'in':
@@ -2279,6 +2287,106 @@ async function listTargets(env,s,id){
   // The reader's private channels are not every administrator's business.
   if(run.mv.priv&&!owner(s,env)){const own=new Set((await all(s.ct)).map(c=>c.id));list=list.filter(c=>own.has(c.id)||sameName(c.name,run.mv.label))}
   return {targets:list.map(c=>({id:c.id,label:cleanName(c.name)||c.id})).sort((a,b)=>a.label.localeCompare(b.label,'tr')),private:want==='PRIVATE'};
+}
+
+// ── again ─────────────────────────────────────────────────────────────────
+// Starting over. When the ClickUp channel of an earlier transfer was deleted, its receipts still say that every
+// message arrived. They are not removed: the conversation gets a new round, and only receipts of that round count.
+
+const asked=T('hedef kanal','target channel');
+const listing=s=>clickPages(s.ct,chatRoot(s),'channels','&channel_types=CHANNEL');
+// Does ClickUp still have the channel? It is there when this person's list has it, and gone when ClickUp says so.
+// A private channel only answers its members, so those who allowed it are asked as well. Everything else is
+// "hidden": no member could be asked, or the channel answers without being on the list, as one in the trash might.
+async function look(env,s,mv,id,list){
+  if(list.some(c=>c.id===id))return {state:'there',ct:s.ct};
+  const open=async ct=>{
+    try{await cuCall(ct,chatRoot(s)+'/'+id,asked);return 'there'}
+    catch(e){if(e.wait)throw e;return !e.rejected?'hidden':e.status===401?'login':'gone'}
+  };
+  // The list was read with this login a moment ago, so a refused login is about the channel here.
+  if(!['gone','login'].includes(await open(s.ct)))return {state:'hidden'};
+  if(!mv.priv||mv.kind!=='channel')return {state:'gone'};
+  const rows=(await env.DB.prepare('SELECT * FROM mc_jobs WHERE space=? AND source=? AND secret IS NOT NULL AND expiry>? ORDER BY expiry DESC LIMIT 6').bind(mv.space,mv.source,now()).all()).results;
+  let member=rows.some(r=>r.actor===s.uid);
+  for(const row of rows.filter(r=>r.actor!==s.uid)){
+    let x;
+    try{x=await openGrant(env,row)}catch{continue}
+    const answer=await open(x.ct);
+    if(answer==='there')return {state:answer,ct:x.ct};
+    member||=answer==='gone';
+  }
+  return {state:member?'gone':'hidden'};
+}
+// Channels that were moved and then deleted in ClickUp look finished here until someone notices. This is how the
+// panel notices. A stopped transfer stays stopped when its channel returns from the trash.
+const perLook=30;
+async function findLost(env,s){
+  const db=env.DB,space=scopeOf(s),t=now();
+  const rows=(await db.prepare("SELECT * FROM mc_moves WHERE space=? AND kind='channel' AND stage!='out' AND until<=? AND json_extract(stats,'$.ok')>0").bind(space,t).all()).results;
+  if(!rows.length)return;
+  const pins=await pinnedTargets(db,rows.map(mv=>ownerOf(mv,s))),list=await listing(s),lost=[],back=[];
+  let calls=0;
+  for(const [i,mv] of rows.entries()){
+    const id=mv.target||pins[i];
+    if(!id)continue;
+    if(list.some(c=>c.id===id)){if(mv.code==='lost')back.push(mv)}
+    else if(mv.code!=='lost'&&calls++<perLook){
+      let at;
+      try{at=await look(env,s,mv,id,list)}catch(e){if(!e.wait)throw e;break}   // out of quota, the others follow next time
+      if(at.state==='gone')lost.push(mv);
+    }
+  }
+  if(!lost.length&&!back.length)return;
+  // Nothing is written over a run or a decision that came in between.
+  const put=(mv,set,...a)=>db.prepare('UPDATE mc_moves SET '+set+' WHERE id=? AND until<=? AND updated IS ? AND code=?').bind(...a,mv.id,now(),mv.updated,mv.code);
+  await db.batch([...lost.map(mv=>put(mv,"code='lost',flag=?,run=0,next=0",packed(T('ClickUp’taki kanalı silinmiş. Baştan taşı veya kapsam dışına al.','Its ClickUp channel was deleted. Start over or leave it out.')))),
+    ...back.map(mv=>put(mv,"code='',flag=''"))]);
+  await record(db,space,[...lost.map(mv=>({level:'warn',code:'lost',move:mv.id,text:J`${mv.label} · ${T('ClickUp’taki kanalı silinmiş','Its ClickUp channel was deleted')}`})),
+    ...back.map(mv=>({level:'info',code:'back',move:mv.id,text:J`${mv.label} · ${T('ClickUp’taki kanalı yeniden açık','Its ClickUp channel is back')}`}))]);
+}
+
+// What an earlier transfer left in ClickUp: nothing on record (unknown), gone, hidden, or a place that is empty or full.
+async function leftBehind(env,s,mv){
+  const id=mv.target||(await pinnedTargets(env.DB,[ownerOf(mv,s)]))[0];
+  if(!id)return {state:'unknown'};
+  const at=await look(env,s,mv,id,await listing(s));
+  if(at.state!=='there')return at;
+  // Without a clear answer it counts as full, so that a person decides.
+  try{if(!rowsOf(await cuCall(at.ct,chatRoot(s)+'/'+id+'/messages?limit=1',asked),'messages').length)return {state:'empty',keep:id}}
+  catch(e){if(e.wait)throw e}
+  return {state:'full',keep:id};
+}
+// Channels can start over, and so can the archive of a conversation with someone who left, which is a channel too.
+// The same people always meet in the same conversation in ClickUp, so there a new round would only repeat the old one.
+async function movable(db,s,id,isAdmin){
+  const mv=await moveFor(db,s,id,isAdmin);
+  check(mv.kind==='channel'||mv.roster&&JSON.parse(mv.roster).vault,T('Birebir ve grup sohbetleri baştan taşınamaz. Mesajlar aynı sohbette iki kez görünürdü.','Direct and group conversations cannot start over. Their messages would appear twice in the same conversation.'));
+  check(mv.stage!=='out',T('Önce kanalı kapsama al.','Include the channel first.'));
+  return mv;
+}
+async function placeOf(env,s,id,isAdmin){
+  const mv=await movable(env.DB,s,id,isAdmin),{state}=await leftBehind(env,s,mv);
+  return {state,name:mv.target_name||''};
+}
+async function startOver(env,s,input,isAdmin){
+  const db=env.DB,mv=await movable(db,s,input.id,isAdmin),left=await leftBehind(env,s,mv),talk=mv.kind!=='channel';
+  check(left.state!=='full'||input.force===true,T('ClickUp’taki kanalı duruyor ve içinde mesaj var. Önce orada sil, yoksa mesajlar iki kez görünür.','Its ClickUp channel still exists and has messages in it. Delete it there first, or messages will appear twice.'));
+  const owner=ownerOf(mv,s),t=now(),before=JSON.parse(mv.stats).ok||0,rewind="lease=NULL,until=0,stage='scan',marker='',flag='',updated=?";
+  // The row stops first, so a slice that is still running ends before its next message. The new round begins once the
+  // old progress is cleared. If something interrupts this, the transfer is paused in its old round and complete:
+  // threads are cleared before messages, because a thread that is still on record would not be read again.
+  await db.prepare("UPDATE mc_moves SET run=0,code='paused',"+rewind+' WHERE id=?').bind(t,mv.id).run();
+  for(const name of ['mc_replies','mc_items','mc_authors'])await clear(db,name,mv.id);
+  // Approving outside members was a decision about the old channel, so it is not carried over.
+  await db.prepare("UPDATE mc_moves SET run=1,code='',"+rewind+",roster=?,target=?,target_name=?,opts=?,goal='send',next=0,stats='{}',fails=0,started=?,started_by=?,finished=NULL WHERE id=?")
+    .bind(t,JSON.stringify({...owner,round:(owner.round||1)+1}),left.keep||null,left.keep?mv.target_name:'',JSON.stringify({...JSON.parse(mv.opts),guests:false}),t,s.uid,mv.id).run();
+  await audit(db,mv.space,s.uid,J`${talk?'DM':mv.label} · ${T('Baştan taşınıyor · önceki turda '+before+' mesaj taşınmıştı','Started over · '+plural(before,'message')+' had been moved before')}`,mv.id);
+}
+// D1 dislikes statements that touch very many rows, so a long history is cleared in portions.
+async function clear(db,table,id){
+  const portion=20000;
+  while((await db.prepare(`DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} WHERE move=? LIMIT ${portion})`).bind(id).run()).meta.changes>=portion);
 }
 
 // ── dm ────────────────────────────────────────────────────────────────────
@@ -2413,7 +2521,7 @@ async function board(env,s,full=true){
     grants:mine.map(j=>({id:j.id,source:j.source,label:j.label,priv:!!j.priv,expiry:j.expiry,active:!!j.active,old:j.terms<2,flag:j.flag,move:j.active&&progress.has(j.source)?brief(progress.get(j.source)):null})),
     needs:asked.map((x,i)=>({...x,n:needs[i].pending})),
     dm:jobs.find(j=>j.source===dmSource&&j.active)||null,
-    dms:moves.filter(m=>m.kind!=='channel').map(view),
+    dms:moves.filter(m=>m.kind!=='channel').map(m=>({...view(m),vault:!!JSON.parse(m.roster||'{}').vault})),
     channels:isAdmin?moves.filter(m=>m.kind==='channel').map(m=>({...view(m),authors:by.get(m.id)||[]})):[],
     index:index[0]?{count:JSON.parse(index[0].items).length,until:index[0].seen+WEEK}:null,
     hours:hours.map(r=>[r.hour,r.sent]),
@@ -2481,7 +2589,7 @@ async function issues(env,s,id){
 async function resolve(env,s,input){
   const db=env.DB,mv=await moveFor(db,s,input.id,owner(s,env));
   check(stamp(input.ts),T('Geçersiz mesaj.','Not a valid message.'));
-  const keep=mv.kind==='channel'?{center:2,team:s.team,dm:mv.source,workspace:s.workspace}:JSON.parse(mv.roster);
+  const keep=ownerOf(mv,s);
   const put=(state,note='')=>db.prepare('UPDATE mc_items SET state=?,note=?,tries=0 WHERE move=? AND ts=?').bind(state,note,mv.id,input.ts).run();
   if(input.how==='seen'){await decide(db,keep,input.ts,'seen');await put('ok')}
   else if(input.how==='leave')await put('skip','left-out');
@@ -3251,12 +3359,12 @@ function dialog(){
       h('button.btn.main',{type:'button',disabled:box.ready&&!box.ready(box.form),onclick:()=>closeBox(box.form)},box.ok))];
 }`,`// ── One vocabulary for the state of a conversation ─────────────────────────
 // The crossing, the lists, the filters and the counters all read it from here.
-const decisions=new Set(['target','members','guests','breaker','identity','error','scope']);
+const decisions=new Set(['lost','target','members','guests','breaker','identity','error','scope']);
 const waits=new Set(['perm','archive','reader','noclick']);
 function phase(m){
   const s=m.stats||{},say=(key,text)=>({key,text});
   if(m.stage==='out')return say('out',T('Kapsam dışı','Left out'));
-  if(m.stage==='done')return s.fix?say('look',T('Bitti, '+num(s.fix)+' mesaj kontrol bekliyor','Done, '+some(s.fix,'message')+' to check')):say('done',T('Bitti','Done'));
+  if(m.stage==='done'&&m.code!=='lost')return s.fix?say('look',T('Bitti, '+num(s.fix)+' mesaj kontrol bekliyor','Done, '+some(s.fix,'message')+' to check')):say('done',T('Bitti','Done'));
   if(decisions.has(m.code))return say('stop',T('Senden karar bekliyor','Needs your decision'));
   if(waits.has(m.code))return say('wait',T('İzin bekliyor','Waiting for permission'));
   if(m.code==='paused'||!m.run&&m.goal==='send')return say('paused',T('Duraklatıldı','Paused'));
@@ -3562,7 +3670,9 @@ function dmActs(m,source){
     ['look','stop'].includes(k)&&(m.stats.fix>0||m.code==='breaker')&&btn(said.review(),()=>showIssues(m),{key:'issues-'+m.id}),
     ['move','scan','wait'].includes(k)&&!again&&link(pauseText,op(m,'pause',paused),{key:'pause-'+m.id}),
     ['paused','stop','ready'].includes(k)&&btn(k==='ready'?T('Başlat','Start'):goText,op(m,'start',running),{key:'go-'+m.id}),
-    ['done','look'].includes(k)&&link(said.fresh(),op(m,'sync',said.looking()),{key:'sync-'+m.id})];
+    ['done','look'].includes(k)&&link(said.fresh(),op(m,'sync',said.looking()),{key:'sync-'+m.id}),
+    // The archive of a conversation is a channel. It can be deleted in ClickUp and filled again.
+    m.vault&&['done','look','paused'].includes(k)&&m.stats.ok>0&&link(overText(),()=>startOver([m]),{key:'over-'+m.id})];
 }
 function dmsView(){
   const d=S.dms||{rows:[],loading:true},q=S.find.dm,kind=S.find.dmKind||'',by=new Map(d.rows.map(x=>[x.entry.id,x]));
@@ -3659,7 +3769,9 @@ const whyText=()=>({'skip:system':T('Slack sistem kaydı','Slack system notices'
   'skip:deleted':T('Slack’te silinmiş mesaj','messages deleted in Slack'),'skip:other':T('desteklenmeyen kayıt','unsupported records'),'skip:left-out':T('taşınmaması seçilen','left in Slack on purpose'),
   'fix:file':T('dosyası eksik','missing file'),'fix:rejected':T('ClickUp’ın reddettiği','refused by ClickUp'),'fix:denied':T('yazma yetkisi olmayan','no right to post'),'fix:net':T('bağlantı nedeniyle gitmeyen','connection problem'),
   'fix:unsure':T('sonucu belirsiz','unclear result'),'ok:refs':T('eki kontrol edilebilir','files worth a look'),'ok:differs':T('görünümü kontrol edilebilir','text may look different')});
-const channels=()=>S.board.channels.map(m=>({...m,phase:phase(m)})).sort((a,b)=>a.label.localeCompare(b.label,'tr'));
+// What went into a channel that was deleted is not in ClickUp any more, so all of it counts as still to go.
+const present=m=>m.code==='lost'?{...m,stats:{...m.stats,left:m.stats.total-m.stats.skip,ok:0,fix:0,look:0,why:{}}}:m;
+const channels=()=>S.board.channels.map(present).map(m=>({...m,phase:phase(m)})).sort((a,b)=>a.label.localeCompare(b.label,'tr'));
 const asItems=moves=>moves.map(m=>({id:m.id,m,phase:m.phase}));
 const waitingAuthors=moves=>{
   const by=new Map();
@@ -3689,6 +3801,28 @@ async function startMoves(moves){
 }
 async function syncMoves(moves){
   await each(moves,m=>api('move',{id:m.id,op:'sync'}),m=>m.label,done=>T(num(done)+' kanalda yeni mesajlar aranıyor','Looking for new messages in '+some(done,'channel')),said.looking());
+  await refresh();
+}
+// Sends a whole history once more. Where the ClickUp channel is still there, the dialog says so before anything appears twice.
+const overText=()=>T('Baştan taşı','Start over'),overAll=n=>T('Silinen '+num(n)+' kanalı baştan taşı','Start over with '+some(n,'deleted channel'));
+async function startOver(moves){
+  const n=moves.length,m=moves[0],talk=m.kind!=='channel',{state,name}=n===1?await patient('place',{id:m.id}):{state:'gone',name:''};
+  const target=!name?m.label:talk?name:'#'+name.replace(/^#/,''),full=state==='full',stays=full||state==='empty',warning={
+    full:T('ClickUp’taki '+target+' kanalı duruyor ve içinde mesaj var. Önce onu ClickUp’ta sil, yoksa mesajlar iki kez görünür.','The ClickUp channel '+target+' is still there and has messages in it. Delete it in ClickUp first, or messages will appear twice.'),
+    hidden:T('ClickUp’taki kanalı senin hesabından görünmüyor. Silindiğinden emin değilsen önce ClickUp’ta kontrol et, yoksa mesajlar iki kez taşınabilir.','Your account cannot see its ClickUp channel. If you are not sure that it was deleted, check in ClickUp first, or messages may be moved twice.'),
+    unknown:T('Önceki aktarımın hangi ClickUp kanalına gittiği kayıtlı değil. O kanal duruyorsa önce sil, yoksa mesajlar iki kez görünür.','It is not on record which ClickUp channel the earlier transfer went to. If that channel is still there, delete it first, or messages will appear twice.')}[state];
+  const form=await ask({title:talk?T(m.label+' sohbeti baştan taşınsın mı?','Move the conversation “'+m.label+'” again from the beginning?'):n===1?T(m.label+' baştan taşınsın mı?','Move '+m.label+' again from the beginning?'):T(num(n)+' kanal baştan taşınsın mı?','Move '+some(n,'channel')+' again from the beginning?'),ok:overText(),form:{force:false},ready:f=>!full||f.force,body:f=>[
+    n>1&&h('p.names',list(moves.map(x=>x.label),14)),
+    warning&&notice('warn',warning),
+    full&&tick(T('Yine de her şeyi '+target+' kanalına yeniden gönder','Send everything to '+target+' once more anyway'),f.force,v=>{f.force=v;draw()}),
+    h('ul.terms',
+      h('li',stays?T('Slack’teki bütün geçmiş yeniden okunur ve '+target+' kanalına gönderilir.','The whole Slack history is read again and sent to '+target+'.')
+        :talk?T('Slack’teki bütün geçmiş yeniden okunur ve yalnızca senin göreceğin yeni bir arşiv kanalına gönderilir.','The whole Slack history is read again and sent to a new archive channel that only you can see.')
+        :T('Slack’teki bütün geçmiş yeniden okunur ve ClickUp’ta aynı adlı kanala gönderilir. Kanal yoksa açılır.','The whole Slack history is read again and sent to the ClickUp channel of the same name. If there is none, it is created.')),
+      h('li',T('Süren izinler geçerli kalır. Süresi dolanlar yeniden istenir.','Permissions that are still valid keep working. Expired ones are asked for again.')),
+      !talk&&h('li',T('Kanal üyelerine yeniden ClickUp bildirimi gidebilir.','Channel members may get ClickUp notifications again.')))]});
+  if(!form)return;
+  await each(moves,x=>patient('move',{id:x.id,op:'again',confirmed:true,force:form.force}),x=>x.label,done=>T(num(done)+' kanal baştan taşınıyor',some(done,'channel')+' started over'),T('Baştan taşınıyor','Started over'));
   await refresh();
 }
 async function setOption(m,name,on){
@@ -3723,6 +3857,7 @@ function nextStep(m){
   if(k==='out')return link(T('Kapsama al','Include'),op(m,'in',T('Kapsama alındı','Included again')),key('in'));
   if(k==='move'||k==='scan')return m.run?link(said.pause()[0],op(m,'pause',said.pause()[1]),key('pause')):null;
   if(m.code==='perm')return btn(T('Hatırlatmayı kopyala','Copy reminder'),()=>askAuthors([m]),key('ask'));
+  if(m.code==='lost')return btn(overText(),()=>startOver([m]),key('over'));
   if(m.code==='target')return btn(pickText(),()=>pickTarget(m),key('target'));
   if(m.code==='guests')return btn(T('Onayla','Approve'),()=>setOption(m,'guests',true),key('guests'));
   if(m.code==='breaker'&&S.me.owner)return btn(T('Nedenleri gör','See the reasons'),()=>showIssues(m),key('issues'));
@@ -3745,12 +3880,12 @@ function channelRow(m,i){
     open&&channelMore(m));
 }
 function channelMore(m){
-  const s=m.stats,k=m.phase.key,started=s.ok>0,texts=whyText(),messages=n=>T(num(n)+' mesaj',some(n,'message'));
+  const s=m.stats,k=m.phase.key,started=s.ok>0,lost=m.code==='lost',texts=whyText(),messages=n=>T(num(n)+' mesaj',some(n,'message'));
   const states={ok:T('İzin verdi','Gave permission'),wait:T('İzni bekleniyor','Permission is missing'),archive:T('Giriş yapamıyor, arşivden gider','Cannot sign in, sent through the archive'),bot:T('Uygulama','App')};
   const why=Object.entries(s.why||{}).map(([id,n])=>T(num(n)+' '+(texts[id]||id),(texts[id]||id)+' ('+num(n)+')')).join(', ');
   return h('div.more',
     facts([T('Taşınan','Moved'),messages(s.ok)],[T('Sırada','To go'),messages(s.left)],[T('Atlanan','Skipped'),T(num(s.skip)+' kayıt',some(s.skip,'record'))],[T('Kontrol bekleyen','To check'),messages(s.fix)],
-      [T('ClickUp hedefi','Target in ClickUp'),m.target?'#'+m.target.replace(/^#/,''):T('Aynı adlı kanal, yoksa açılır','Channel of the same name, created if missing')],m.started&&[T('Başladı','Started'),when(m.started)],m.finished&&k==='done'&&[T('Bitti','Finished'),when(m.finished)]),
+      [T('ClickUp hedefi','Target in ClickUp'),lost?T('Silinmiş','Deleted'):m.target?'#'+m.target.replace(/^#/,''):T('Aynı adlı kanal, yoksa açılır','Channel of the same name, created if missing')],m.started&&[T('Başladı','Started'),when(m.started)],m.finished&&k==='done'&&[T('Bitti','Finished'),when(m.finished)]),
     why&&h('p.hint',T('Ayrıntı: ','Details: ')+why+'.'),
     forOwner(m)&&h('p.hint',T('Buna geçiş sorumlusu karar verir.','This is for the migration owner to decide.')),
     m.authors.length>0&&h('div.authors',h('h3',T('Mesajı sırada olanlar','Authors with messages to go')),h('ul',m.authors.slice(0,60).map(a=>h('li',{key:a.name+a.state,'data-a':a.state},face(a.name,a.state==='ok'),h('div',h('b',a.name),h('span',states[a.state])),h('span',messages(a.n))))),
@@ -3761,23 +3896,25 @@ function channelMore(m){
       (m.code==='guests'||m.opts.guests)&&tick(T('Hedefteki harici üyeleri onayla','Approve outside members in the target'),!!m.opts.guests,v=>run('opt-'+m.id,()=>setOption(m,'guests',v)),{disabled:!S.me.owner&&!m.opts.guests})),
     h('div.acts',
       (s.fix>0||s.look>0)&&S.me.owner&&link(T('Kontrol listesini aç','Open the review list'),()=>showIssues(m),{key:'open-issues-'+m.id}),
-      (!started||m.code==='target')&&k!=='out'&&link(pickText(),()=>pickTarget(m),{key:'open-target-'+m.id}),
+      (!started||m.code==='target')&&k!=='out'&&!lost&&link(pickText(),()=>pickTarget(m),{key:'open-target-'+m.id}),
       ['done','look'].includes(k)&&link(said.fresh(),()=>syncMoves([m]),{key:'open-new-'+m.id}),
-      ['ready','paused','wait','stop'].includes(k)&&link(T('Geçmişi yeniden tara','Scan the history again'),()=>syncMoves([m]),{key:'open-sync-'+m.id}),
+      ['ready','paused','wait','stop'].includes(k)&&!lost&&link(T('Geçmişi yeniden tara','Scan the history again'),()=>syncMoves([m]),{key:'open-sync-'+m.id}),
       m.run&&['wait','stop'].includes(k)&&link(said.pause()[0],op(m,'pause',said.pause()[1]),{key:'open-pause-'+m.id}),
+      started&&!['move','scan','out'].includes(k)&&link(overText(),()=>startOver([m]),{key:'open-over-'+m.id}),
       !started&&k!=='out'&&link(T('Kapsam dışına al','Leave out'),op(m,'out',T('Kapsam dışına alındı','Left out')),{key:'open-out-'+m.id})));
 }
 function channelsView(){
   const all=channels(),state=S.find.state||'',seen=all.filter(m=>groups[state](m)&&matches(m.label,S.find.channel)),n=k=>all.filter(groups[k]).length;
-  const ready=seen.filter(groups.ready),done=seen.filter(m=>m.phase.key==='done'),waiting=seen.filter(m=>m.code==='perm'),going=seen.filter(m=>m.run&&['move','scan'].includes(m.phase.key)),held=seen.filter(m=>m.phase.key==='paused');
+  const ready=seen.filter(groups.ready),done=seen.filter(m=>m.phase.key==='done'),waiting=seen.filter(m=>m.code==='perm'),going=seen.filter(m=>m.run&&['move','scan'].includes(m.phase.key)),held=seen.filter(m=>m.phase.key==='paused'),lost=seen.filter(m=>m.code==='lost');
   const forAll=(moves,op,extra,many)=>async()=>{await each(moves,m=>api('move',{id:m.id,op,...extra}),m=>m.label,many);await refresh()};
   const labels=[['',T('Tümü','All')],['act',T('Karar bekleyen','Needs a decision')],['wait',T('İzin bekleyen','Needs permission')],['ready',T('Hazır','Ready')],['move',T('Süren','Running')],['done',T('Biten','Done')],['out',T('Kapsam dışı','Left out')]];
   return [stage(T('Kanallar','Channels'),T('Bir üye izin verdiğinde kanal burada belirir ve geçmişi taranır. Tarama bitince aktarımı sen başlatırsın.','A channel appears here once a member allows it, and its history is scanned. When the scan is finished, you start the transfer.')),
     h('section',
       h('div.tools',search('channel',T('Kanal ara','Search channels')),segments(T('Durum','State'),state,labels.filter(([k])=>!k||n(k)||k===state).map(([k,t])=>[k,t,n(k),k==='act'?'stop':k||null]),v=>{S.find.state=v})),
-      (ready.length>1||waiting.length>1||state==='done'&&done.length>1||state==='move'&&going.length+held.length>1)&&h('div.bulk',
+      (lost.length>1||ready.length>1||waiting.length>1||state==='done'&&done.length>1||state==='move'&&going.length+held.length>1)&&h('div.bulk',
         state==='move'&&going.length>1&&btn(T('Süren '+num(going.length)+' aktarımı duraklat','Pause '+num(going.length)+' running transfers'),forAll(going,'pause',{},done=>T(num(done)+' aktarım duraklatıldı',some(done,'transfer')+' paused')),{key:'pause-all'}),
         state==='move'&&held.length>1&&btn(T('Duraklatılan '+num(held.length)+' aktarımı sürdür','Continue '+num(held.length)+' paused transfers'),forAll(held,'start',{confirmed:true},done=>T(num(done)+' aktarım sürüyor',some(done,'transfer')+' running')),{key:'resume-all'}),
+        lost.length>1&&btn(overAll(lost.length),()=>startOver(lost),{kind:'main',key:'over-all'}),
         ready.length>1&&btn(startAll(ready.length),()=>startMoves(ready),{kind:'main',key:'start-all'}),
         waiting.length>1&&btn(T('İzin bekleyenlere hatırlatma kopyala','Copy a reminder for missing permissions'),()=>askAuthors(waiting),{key:'ask-all'}),
         state==='done'&&done.length>1&&btn(T('Bitenlerde yeni mesajları al','Get new messages in finished channels'),()=>syncMoves(done),{key:'sync-all'})),
@@ -3905,7 +4042,7 @@ function overview(){return S.me.admin?adminOverview():staffOverview()}
 function adminOverview(){
   const all=channels(),inside=all.filter(m=>m.phase.key!=='out'),on=k=>inside.filter(m=>m.phase.key===k),moving=on('move'),done=[...on('done'),...on('look')];
   const total=sum(inside,'total'),left=sum(inside,'left'),pct=total?Math.floor((total-left)/total*100):0,speed=pace(inside),open=sum(moving,'left');
-  const ready=on('ready'),scanning=on('scan'),act=inside.filter(m=>groups.act(m)&&!forOwner(m)),waiting=waitingAuthors(inside.filter(m=>m.code==='perm')),closed=done.length===inside.length&&!on('look').length,own=steps();
+  const ready=on('ready'),scanning=on('scan'),act=inside.filter(m=>groups.act(m)&&!forOwner(m)),waiting=waitingAuthors(inside.filter(m=>m.code==='perm')),closed=done.length===inside.length&&!on('look').length,lost=inside.filter(m=>m.code==='lost'),own=steps();
   const lead=[
     !inside.length&&T('Bir kanala izin verildiğinde geçmişi taranır, aktarımı sen başlatırsın.','Once a channel is allowed, its history is scanned and you start the transfer.'),
     left>0&&T(num(left)+' mesaj kaldı.',some(left,'message')+' left.'),
@@ -3919,7 +4056,7 @@ function adminOverview(){
       more:[closed&&inside.length>0&&party(),inside.length>0&&crossing(asItems(inside),'channel',x=>{S.open.add(x.id);showChannels(x.phase.key);reveal('c-'+x.id)})]}),
     health(),
     all.length>0&&h('section',{key:'states'},legend(asItems(all),showChannels)),
-    act.length>0&&h('section',{key:'act'},h('h2',decide()),h('ul.rows.moves',act.slice(0,12).map((m,i)=>h('li',{key:m.id,'data-s':m.phase.key,css:{'--i':String(i)}},mark(m.phase.key),h('div',h('strong',m.label),h('span',stateText(m))),h('div.acts',nextStep(m))))),
+    act.length>0&&h('section',{key:'act'},h('h2',decide()),lost.length>1&&h('div.bulk',btn(overAll(lost.length),()=>startOver(lost),{kind:'main',key:'over-overview'})),h('ul.rows.moves',act.slice(0,12).map((m,i)=>h('li',{key:m.id,'data-s':m.phase.key,css:{'--i':String(i)}},mark(m.phase.key),h('div',h('strong',m.label),h('span',stateText(m))),h('div.acts',nextStep(m))))),
       act.length>12&&link(T('Hepsini gör ('+num(act.length)+')','See all ('+num(act.length)+')'),()=>showChannels('act'),{key:'see-all'})),
     hourly(),
     S.me.owner&&inside.length>0&&exitList(inside),
@@ -3982,7 +4119,7 @@ function staffOverview(){
 
 // ── Frame ──────────────────────────────────────────────────────────────────
 // address, name, page, who may open it, what to load when it opens
-const tabs=[['ozet',()=>T('Genel bakış','Overview'),overview,null,()=>S.me.owner&&S.people&&now()-S.peopleAt>60&&loadPeople().catch(()=>{})],['kanallar',()=>T('Kanallar','Channels'),channelsView,me=>me.admin],['kisiler',()=>T('Kişiler','People'),peopleView,me=>me.owner,()=>now()-(S.peopleAt||0)<60||run('people',loadPeople)],
+const tabs=[['ozet',()=>T('Genel bakış','Overview'),overview,null,()=>S.me.owner&&S.people&&now()-S.peopleAt>60&&loadPeople().catch(()=>{})],['kanallar',()=>T('Kanallar','Channels'),channelsView,me=>me.admin,()=>findLost(60)],['kisiler',()=>T('Kişiler','People'),peopleView,me=>me.owner,()=>now()-(S.peopleAt||0)<60||run('people',loadPeople)],
   ['kayitlar',()=>T('Kayıtlar','Activity'),recordsView,me=>me.owner,()=>run('events',loadEvents)],['sohbetler',()=>T('Sohbetler','Direct messages'),dmsView,null,()=>S.dms||loadDMs()],['izinler',()=>T('İzinler','Permissions'),permitsView,null,()=>S.channels||run('catalog',catalog)]];
 const allowedTabs=()=>tabs.filter(t=>!t[3]||t[3](S.me));
 function route(){
@@ -4033,6 +4170,7 @@ function arrivedShare(){
   if(!total)return S.me.admin?0:(3-steps().todo)*.3;
   return moves.every(m=>m.phase.key==='done')?1:Math.min(.97,1-sum(moves,'left')/total);
 }
+let opened=null;
 function render(){
   const ready=S.me?.ready&&S.board,other=T('en','tr'),again=()=>link(T('Yeniden dene','Try again'),boot,{key:'again'});
   el('nav').setAttribute('aria-label',T('Bölümler','Sections'));
@@ -4053,7 +4191,9 @@ function render(){
   const box=el('box');
   box.dataset.wide=S.box?.wide?'yes':'';
   paint(box,dialog());
-  if(S.box&&!box.open)box.showModal();else if(!S.box&&box.open)box.close();
+  // Each dialog is opened once. The browser reports a closed one a moment later, and it must not come back until then.
+  if(!S.box){if(box.open)box.close()}else if(S.box!==opened&&!box.open)box.showModal();
+  opened=S.box;
 }
 // Once a minute, and after every action of this person, the answer includes the authors of each channel.
 let fullAt=0;
@@ -4069,6 +4209,16 @@ function take(b){
   S.board=b;S.drift=b.now-Math.floor(Date.now()/1000);S.fault='';draw();
 }
 
+// Someone may delete a channel in ClickUp after it was moved. An administrator's open page looks for that every
+// few minutes, and as soon as it comes back into view.
+let lookedAt=0;
+async function findLost(seconds){
+  if(!S.me?.admin||!S.board?.channels.some(m=>m.stats.ok>0)||Date.now()-lookedAt<seconds*1000)return;
+  const said=lang;
+  lookedAt=Date.now();
+  try{const {board}=await api('lost');if(said===lang)take(board)}catch{}   // it looks again later, nothing waits for the answer
+}
+
 // ── Heartbeat ──────────────────────────────────────────────────────────────
 // Cloudflare moves messages every minute on its own. An open page lends a hand and shows it live.
 let beat=0;
@@ -4082,7 +4232,7 @@ async function pulse(){
       const moves=[...S.board.dms,...S.board.channels],going=moves.filter(m=>m.run&&m.stage!=='done'),due=going.some(m=>!m.busy&&m.next<=now());
       const full=Date.now()-fullAt>60000,j=due?await api('tick',{full}):{board:await api('board',{full})};
       if(id!==beat)return;
-      take(j.board);
+      take(j.board);findLost(300);
       rest=j.worked?600:going.length?6000:20000;
       if(document.hidden)rest=Math.max(rest,60000);
     }catch(e){
@@ -4109,7 +4259,8 @@ if(picture.complete&&!picture.naturalWidth)picture.hidden=true;
 addEventListener('hashchange',()=>{if(S.me?.ready)route()});
 el('box').addEventListener('close',()=>{if(S.box&&!el('box').open)closeBox()});
 el('box').addEventListener('click',e=>{if(e.target===el('box'))closeBox()});
-document.addEventListener('visibilitychange',()=>{if(!document.hidden&&S.board)pulse()});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&S.board){pulse();findLost(20)}});
+addEventListener('focus',()=>findLost(20));
 // Times left and "minutes ago" move on without a request.
 setInterval(()=>{if(S.board&&!document.hidden)draw()},30000);
 boot();`].join('\n\n'),
@@ -4186,7 +4337,7 @@ async function status(env,s,auth,ready){
 }
 const needsSlack=new Set(['listDMs','shareIndex','channels','grant','preview','send','settle','moveDMs','coverage','people','issues','events']);
 const shareFirst=T('Önce paylaşım seçimini onayla.','Confirm sharing first.');
-const adminActions=new Set(['targets','people','events','coverage']);
+const adminActions=new Set(['targets','people','events','coverage','lost','place']);
 
 async function act(env,s,input,ctx){
   const db=env.DB,isAdmin=admin(s,env),isOwner=owner(s,env),space=scopeOf(s),action=input.action;
@@ -4236,10 +4387,15 @@ async function act(env,s,input,ctx){
     }
     case 'move':
       check(recordID(input.id),T('Geçersiz kayıt.','Not a valid record.'));
-      if(['start','out','in','target','options'].includes(input.op))check(input.confirmed===true,T('Önce onayla.','Confirm first.'));
-      await control(env,s,input,isAdmin);
+      if(['start','out','in','target','options','again'].includes(input.op))check(input.confirmed===true,T('Önce onayla.','Confirm first.'));
+      await (input.op==='again'?startOver:control)(env,s,input,isAdmin);
       return {ok:true};
-    case 'targets':check(isAdmin,T('Yönetici yetkisi gerekli.','Administrator rights are needed.'));return listTargets(env,s,input.id);
+    case 'place':return placeOf(env,s,input.id,isAdmin);
+    case 'lost':case 'targets':
+      check(isAdmin,T('Yönetici yetkisi gerekli.','Administrator rights are needed.'));
+      if(action==='targets')return listTargets(env,s,input.id);
+      await findLost(env,s);
+      return {board:await board(env,s)};
     case 'issues':return issues(env,s,input.id);
     case 'resolve':return resolve(env,s,input);
     case 'people':case 'events':case 'coverage':

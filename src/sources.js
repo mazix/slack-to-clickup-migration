@@ -140,11 +140,17 @@ export function placePrivate(s,entry,dir){
   return {mode:entry.group?'group':'dm',ids,recipients:here.map(u=>dir.people.get(u).email).sort(),
     owner:{shared:1,team:s.team,dm:entry.group?entry.id:uids,workspace:s.workspace,participants:ids}};
 }
-export const routeKey=owner=>hash(JSON.stringify(['route',owner]));
-export async function pinnedTarget(db,owner){
-  const state=(await db.prepare('SELECT state FROM sent WHERE k=?').bind(await routeKey(owner)).first())?.state;
-  return state?.match(/^channel:([A-Za-z0-9_-]+)$/)?.[1]||'';
+// Receipts and the target of a conversation are kept under one identity. For a channel it is fixed until someone
+// starts over: that adds a round, and what was noted in earlier rounds no longer counts. A private conversation
+// keeps the roster it started with.
+export const ownerOf=(mv,s)=>mv.roster?JSON.parse(mv.roster):{center:2,team:s.team,dm:mv.source,workspace:s.workspace};
+const routeKey=owner=>hash(JSON.stringify(['route',owner]));
+export async function pinnedTargets(db,owners){
+  const keys=await Promise.all(owners.map(routeKey));
+  const known=new Map((await db.prepare('SELECT k,state FROM sent WHERE k IN (SELECT value FROM json_each(?))').bind(JSON.stringify(keys)).all()).results.map(r=>[r.k,r.state]));
+  return keys.map(k=>known.get(k)?.match(/^channel:([A-Za-z0-9_-]+)$/)?.[1]||'');
 }
+export const pinnedTarget=async(db,owner)=>(await pinnedTargets(db,[owner]))[0];
 export const pinTarget=async(db,owner,id)=>db.prepare('INSERT OR REPLACE INTO sent(k,state) VALUES(?,?)').bind(await routeKey(owner),'channel:'+id).run();
 
 // Opens the private ClickUp conversation with exactly these participants, or a channel only this person can see.
@@ -156,10 +162,11 @@ export async function openPrivate(db,s,place,entry,lang){
   if(id)try{info=data(await cuCall(s.ct,root+'/'+id,T('önceki hedef','earlier target')))}
   catch(e){if(!e.rejected||e.status===401)throw e;id=''}   // deleted in ClickUp: the rest gets a new one
   if(!id&&mode==='vault'){
-    const name='Slack DM · '+place.partner.slice(0,50)+' · '+(entry.people[s.uid]||s.email).slice(0,30);
-    const open=n=>cuCall(s.ct,root,T('kişisel arşiv','personal archive'),{name:n,visibility:'PRIVATE',description:wordsOf({lang}).vault});
-    // Channel names are unique in ClickUp, also against channels this person cannot see.
-    try{info=data(await open(name))}catch(e){if(!e.rejected||e.status===401)throw e;info=data(await open(name+' · '+entry.id.slice(-4)))}
+    // Channel names are unique in ClickUp, also against channels this person cannot see or that wait in the trash.
+    const name='Slack DM · '+place.partner.slice(0,50)+' · '+(entry.people[s.uid]||s.email).slice(0,30),names=[name,name+' · '+entry.id.slice(-4)];
+    if(owner.round)names.push(names[1]+' · '+owner.round);
+    while(!info)try{info=data(await cuCall(s.ct,root,T('kişisel arşiv','personal archive'),{name:names.shift(),visibility:'PRIVATE',description:wordsOf({lang}).vault}))}
+    catch(e){if(!e.rejected||e.status===401||!names.length)throw e}
   }else if(!id)info=data(await cuCall(s.ct,root+'/direct_message',T('hedef DM','target DM'),{user_ids:ids.filter(x=>x!==s.click)}));
   const types=id?['DM','SELF_DM','GROUP_DM','CHANNEL']:mode==='self'?['DM','SELF_DM']:mode==='vault'?['CHANNEL']:ids.length>2?['GROUP_DM']:['DM'];
   check(clickID(info?.id)&&types.includes(info.type)&&(!info.visibility||info.visibility==='PRIVATE'),T('Hedef özel sohbet doğrulanamadı. Gönderim durdu.','The private target could not be verified. Nothing was sent.'));

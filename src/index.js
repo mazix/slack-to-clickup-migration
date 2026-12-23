@@ -9,6 +9,7 @@ import {consentVersion,checkConsent,addGrant,dropGrant,grantDM,revokeDM,verifyOw
 import {listDMs,listChannels,signEntries,verifiedEntry,slackChannel} from './sources.js';
 import {ensureMove,wake,wakeDMs,arrived,runAll,runOne,control,listTargets,moveFor} from './moves.js';
 import {moveDMs,preview,sendPicked,settlePicked} from './dm.js';
+import {findLost,placeOf,startOver} from './again.js';
 import {board,people,events,coverage,shareIndex,issues,resolve} from './board.js';
 import {page} from './page.js';
 
@@ -53,7 +54,7 @@ async function status(env,s,auth,ready){
 }
 const needsSlack=new Set(['listDMs','shareIndex','channels','grant','preview','send','settle','moveDMs','coverage','people','issues','events']);
 const shareFirst=T('Önce paylaşım seçimini onayla.','Confirm sharing first.');
-const adminActions=new Set(['targets','people','events','coverage']);
+const adminActions=new Set(['targets','people','events','coverage','lost','place']);
 
 async function act(env,s,input,ctx){
   const db=env.DB,isAdmin=admin(s,env),isOwner=owner(s,env),space=scopeOf(s),action=input.action;
@@ -103,10 +104,15 @@ async function act(env,s,input,ctx){
     }
     case 'move':
       check(recordID(input.id),T('Geçersiz kayıt.','Not a valid record.'));
-      if(['start','out','in','target','options'].includes(input.op))check(input.confirmed===true,T('Önce onayla.','Confirm first.'));
-      await control(env,s,input,isAdmin);
+      if(['start','out','in','target','options','again'].includes(input.op))check(input.confirmed===true,T('Önce onayla.','Confirm first.'));
+      await (input.op==='again'?startOver:control)(env,s,input,isAdmin);
       return {ok:true};
-    case 'targets':check(isAdmin,T('Yönetici yetkisi gerekli.','Administrator rights are needed.'));return listTargets(env,s,input.id);
+    case 'place':return placeOf(env,s,input.id,isAdmin);
+    case 'lost':case 'targets':
+      check(isAdmin,T('Yönetici yetkisi gerekli.','Administrator rights are needed.'));
+      if(action==='targets')return listTargets(env,s,input.id);
+      await findLost(env,s);
+      return {board:await board(env,s)};
     case 'issues':return issues(env,s,input.id);
     case 'resolve':return resolve(env,s,input);
     case 'people':case 'events':case 'coverage':

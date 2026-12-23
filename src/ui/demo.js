@@ -20,7 +20,8 @@ const rows=[
   ['yazılım','engineering',12640,9310,'move'],['satış','sales',9870,6120,'move'],['destek','support',11250,4390,'move'],['pazarlama','marketing',4310,1240,'move'],['üretim','production',6120,690,'move'],
   ['finans','finance',2380,0,'perm',{priv:true,who:[['Onur Kılıç',412],['Lale Sezer',96]]}],['lojistik','logistics',1870,0,'perm',{who:[['Umut Eren',233]]}],['saha-ekibi','field-team',2640,0,'perm',{who:[['Kerem Doğan',540],['Pınar Güneş',75]]}],
   ['yönetim','management',980,0,'ready',{priv:true}],['insan-kaynakları','human-resources',1240,0,'ready',{priv:true}],['sunucu-anahtarları','server-keys',360,0,'ready',{priv:true}],['mobil-uygulama','mobile-app',3050,0,'ready'],
-  ['bayi-destek','dealer-support',1420,310,'guests'],['proje-anka','project-phoenix',2190,0,'target'],['web-sitesi','website',1680,1677,'look'],['yemekhane','canteen',1510,0,'scan'],['test','test',44,0,'out']
+  ['bayi-destek','dealer-support',1420,310,'guests'],['proje-anka','project-phoenix',2190,0,'target'],['web-sitesi','website',1680,1677,'look'],['yemekhane','canteen',1510,0,'scan'],['test','test',44,0,'out'],
+  ['fuar','trade-fair',830,512,'lost'],['staj','internship',640,640,'lost']
 ];
 const moves=rows.map(([tr,en,total,ok,state='done',more={}],i)=>{
   const s={id:id(),kind:'channel',source:'C'+(1000+i),label:T('#'+tr,'#'+en),priv:!!more.priv,target:ok?T(tr,en):'',stage:'done',goal:'send',run:false,busy:false,code:'',flag:'',next:0,stats:stats(total,ok,{skip:0}),opts:{},
@@ -31,18 +32,19 @@ const moves=rows.map(([tr,en,total,ok,state='done',more={}],i)=>{
   if(state==='ready')Object.assign(s,{stage:'send',goal:'scan',code:'ready',started:null,authors:[{name:'Ada Yılmaz',n:Math.round(total*.5),why:'',state:'ok'},{name:'Baran Koç',n:Math.round(total*.3),why:'',state:'ok'},{name:'Cem Polat',n:Math.round(total*.2),why:'left',state:'archive'}]});
   if(state==='guests')Object.assign(s,{stage:'send',run:true,code:'guests',next:t0+200,flag:T('Hedef kanalda şirket dışından hesap var · bayi@example.com. Çıkarılınca veya geçiş sorumlusu onaylayınca sürer.','The target channel has accounts from outside the company · dealer@example.com. It continues once they are removed or the migration owner approves.')});
   if(state==='target')Object.assign(s,{stage:'send',run:true,code:'target',next:t0+200,flag:T('ClickUp’ta #'+tr+' adında birden fazla kanal var. Hedefi seç.','ClickUp has more than one channel named #'+en+'. Choose the target.')});
+  if(state==='lost')Object.assign(s,{stage:ok<total?'send':'done',code:'lost',flag:T('ClickUp’taki kanalı silinmiş. Baştan taşı veya kapsam dışına al.','Its ClickUp channel was deleted. Start over or leave it out.')});
   if(state==='look')s.stats=stats(total,ok,{fix:3,why:{'fix:file':2,'fix:unsure':1}});
   if(state==='scan')Object.assign(s,{stage:'scan',goal:'scan',run:true,started:null,stats:stats(total,0)});
   if(state==='out')Object.assign(s,{stage:'out',started:null});
   return s;
 });
 const named=tr=>moves.find(m=>m.label.tr==='#'+tr).label;
-const talk=(kind,label,total,ok,state,more={})=>({id:id(),kind,source:'D'+(2000+seq),label,priv:true,target:'',stage:state==='done'?'done':'send',goal:'send',run:state!=='done',busy:false,code:'',flag:'',next:0,stats:stats(total,ok,{rate:60}),opts:{archive:false},started:t0-7200,updated:t0-30,finished:null,...more});
+const talk=(kind,label,total,ok,state,more={})=>({id:id(),kind,source:'D'+(2000+seq),label,priv:true,target:'',stage:state==='done'?'done':'send',goal:'send',run:state!=='done',busy:false,code:'',flag:'',next:0,stats:stats(total,ok,{rate:60}),opts:{archive:false},started:t0-7200,updated:t0-30,finished:null,vault:false,...more});
 const roles={
   owner:{name:'Ada Yılmaz',dm:t0+5*DAY,needs:[],talks:[]},
   staff:{name:'Ece Kaplan',dm:0,needs:[['C1023',named('finans'),412,true],['C1024',named('lojistik'),233,false],['C1025',named('saha-ekibi'),540,false]],
     talks:[talk('dm','Baran Koç',820,820,'done'),talk('dm','Ada Yılmaz',1240,610,'move'),talk('self','',96,96,'done'),
-      talk('dm','Mert Aydın',310,0,'perm',{code:'perm',next:t0+60,flag:T('İzin bekleniyor · Mert Aydın','Waiting for permission · Mert Aydın')}),talk('group','Ada Yılmaz, Selin Öztürk',455,120,'move')]}
+      talk('dm','Cem Polat',148,148,'done',{vault:true}),talk('dm','Mert Aydın',310,0,'perm',{code:'perm',next:t0+60,flag:T('İzin bekleniyor · Mert Aydın','Waiting for permission · Mert Aydın')}),talk('group','Ada Yılmaz, Selin Öztürk',455,120,'move')]}
 };
 let role='owner',step=2,shared=false,over=false;
 const start=clone(moves);
@@ -101,10 +103,11 @@ const ops={
   retry(m){const s=m.stats;s.left+=s.fix;s.fix=0;s.why={};Object.assign(m,{run:true,code:'',stage:'send',flag:''})},
   options(m,x){for(const k of ['archive','bots','guests'])if(typeof x[k]==='boolean')m.opts[k]=x[k];if(x.guests&&m.code==='guests'||x.archive&&m.code==='perm')Object.assign(m,{code:'',flag:''})},
   target(m,x){Object.assign(m,{target:x.name,code:'',flag:''})},
+  again(m){Object.assign(m,{stage:'scan',goal:'send',run:true,code:'',flag:'',target:'',started:now(),finished:null,authors:[],stats:stats(0,0)})},
   out(m){Object.assign(m,{stage:'out',run:false,code:'',flag:''})},
   in(m){Object.assign(m,{stage:'scan',goal:'scan',run:true,code:'',flag:''})}
 };
-const opText=x=>({start:T('Aktarım başlatıldı','Transfer started'),pause:T('Duraklatıldı','Paused'),sync:T('Yeniden tarama istendi','New scan requested'),retry:T('Taşınamayanlar yeniden deneniyor','Trying again what could not be moved'),options:T('Seçenekler değişti','Options changed'),
+const opText=x=>({start:T('Aktarım başlatıldı','Transfer started'),pause:T('Duraklatıldı','Paused'),sync:T('Yeniden tarama istendi','New scan requested'),retry:T('Taşınamayanlar yeniden deneniyor','Trying again what could not be moved'),again:T('Baştan taşınıyor','Started over'),options:T('Seçenekler değişti','Options changed'),
   target:J`${T('Hedef seçildi','Target chosen')} · ${x.name||''}`,out:T('Kapsam dışına alındı','Left out'),in:T('Kapsama alındı','Included again')})[x.op];
 const act={
   status:()=>({slack:step>0,ready:step===2,vault:true,admin:step===2&&role==='owner',owner:step===2&&role==='owner',email:step?mail(me().name):'',workspace:step===2?'Example':'',sessionExpires:step===2?t0+6*DAY:null,
@@ -156,6 +159,7 @@ const act={
   },
   send:()=>({state:'ok',old:false,status:T('Gönderildi ve doğrulandı','Sent and verified'),open:false}),settle:()=>({ok:true}),
   move(x){const m=find(x.id);ops[x.op](m,x);note(J`${m.kind==='channel'?m.label:'DM'} · ${opText(x)}`);return {ok:true}},
+  lost:()=>({board:board()}),place(x){const m=find(x.id);return {state:m.code==='lost'?'gone':'full',name:m.target||''}},
   targets:()=>({targets:[T('proje-anka','project-phoenix'),T('proje-anka-2025','project-phoenix-2025'),T('anka-arşiv','phoenix-archive')].map((label,i)=>({id:'t'+i,label})),private:false}),
   issues(x){
     const m=find(x.id),row=(i,name,state,code,detail='')=>({ts:t0-DAY*(20+i)+'.000100',name,state,code,detail,link:'https://example.slack.com/archives/'+m.source});
