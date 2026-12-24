@@ -5,7 +5,7 @@ import {stCall} from './http.js';
 import {admin,owner,ownerEmail,allowed} from './config.js';
 import {noteDetail} from './content.js';
 import {directory} from './directory.js';
-import {signEntries,listChannels,privateIndex} from './sources.js';
+import {signEntries,listChannels,privateIndex,ownerOf} from './sources.js';
 import {dmSource} from './grants.js';
 import {getMeta,audit} from './store.js';
 import {moveFor,requeue,tally} from './moves.js';
@@ -37,7 +37,7 @@ export async function board(env,s,full=true){
     grants:mine.map(j=>({id:j.id,source:j.source,label:j.label,priv:!!j.priv,expiry:j.expiry,active:!!j.active,old:j.terms<2,flag:j.flag,move:j.active&&progress.has(j.source)?brief(progress.get(j.source)):null})),
     needs:asked.map((x,i)=>({...x,n:needs[i].pending})),
     dm:jobs.find(j=>j.source===dmSource&&j.active)||null,
-    dms:moves.filter(m=>m.kind!=='channel').map(view),
+    dms:moves.filter(m=>m.kind!=='channel').map(m=>({...view(m),vault:!!JSON.parse(m.roster||'{}').vault})),
     channels:isAdmin?moves.filter(m=>m.kind==='channel').map(m=>({...view(m),authors:by.get(m.id)||[]})):[],
     index:index[0]?{count:JSON.parse(index[0].items).length,until:index[0].seen+WEEK}:null,
     hours:hours.map(r=>[r.hour,r.sent]),
@@ -105,7 +105,7 @@ export async function issues(env,s,id){
 export async function resolve(env,s,input){
   const db=env.DB,mv=await moveFor(db,s,input.id,owner(s,env));
   check(stamp(input.ts),T('Geçersiz mesaj.','Not a valid message.'));
-  const keep=mv.kind==='channel'?{center:2,team:s.team,dm:mv.source,workspace:s.workspace}:JSON.parse(mv.roster);
+  const keep=ownerOf(mv,s);
   const put=(state,note='')=>db.prepare('UPDATE mc_items SET state=?,note=?,tries=0 WHERE move=? AND ts=?').bind(state,note,mv.id,input.ts).run();
   if(input.how==='seen'){await decide(db,keep,input.ts,'seen');await put('ok')}
   else if(input.how==='leave')await put('skip','left-out');

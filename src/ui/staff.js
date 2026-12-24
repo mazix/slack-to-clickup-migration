@@ -202,7 +202,9 @@ function dmActs(m,source){
     ['look','stop'].includes(k)&&(m.stats.fix>0||m.code==='breaker')&&btn(said.review(),()=>showIssues(m),{key:'issues-'+m.id}),
     ['move','scan','wait'].includes(k)&&!again&&link(pauseText,op(m,'pause',paused),{key:'pause-'+m.id}),
     ['paused','stop','ready'].includes(k)&&btn(k==='ready'?T('Başlat','Start'):goText,op(m,'start',running),{key:'go-'+m.id}),
-    ['done','look'].includes(k)&&link(said.fresh(),op(m,'sync',said.looking()),{key:'sync-'+m.id})];
+    ['done','look'].includes(k)&&link(said.fresh(),op(m,'sync',said.looking()),{key:'sync-'+m.id}),
+    // The archive of a conversation is a channel. It can be deleted in ClickUp and filled again.
+    m.vault&&['done','look','paused'].includes(k)&&m.stats.ok>0&&link(overText(),()=>startOver([m]),{key:'over-'+m.id})];
 }
 function dmsView(){
   const d=S.dms||{rows:[],loading:true},q=S.find.dm,kind=S.find.dmKind||'',by=new Map(d.rows.map(x=>[x.entry.id,x]));

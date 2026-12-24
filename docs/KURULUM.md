@@ -94,6 +94,19 @@ Worker'da **Edit code** ile [worker.js](../worker.js) içeriğini yerleştirip *
 6. **Slack'i kapatmaya hazır mıyız?** listesindeki satırlar tamamlanınca Slack'ten yönetici olarak bir dışa aktarım da alıp saklayın, sonra planı kapatın. Slack planını geçiş bitmeden düşürmeyin, eski mesaj ve dosyalar gizlenir.
 7. **Temizleyin.** Slack uygulamasını ve ClickUp OAuth uygulamasını silin, Worker'ın secret değerlerini kaldırın. D1 veritabanını yeniden aktarım ihtimali bitene kadar saklayın, içindeki teslim kayıtları kopya oluşmasını önler. Sonra onu da silin.
 
+## Bir kanalı baştan taşıma
+
+Eksik veya yanlış taşınan bir kanalı baştan taşıyabilirsiniz.
+
+1. Kanalı ClickUp'ta silin.
+2. Paneli açın. Silinen kanallar birkaç saniye içinde **Karar bekleyen** listesine düşer. **Baştan taşı** deyin, birden fazlaysa üstteki düğmeyle hepsini birlikte başlatın.
+3. Slack geçmişi yeniden okunur ve bütün mesajlar yeni kanala gönderilir. İzinleri süren yazarların bir şey yapması gerekmez, süresi dolan izinler yeniden istenir.
+
+- ClickUp silinen kanalı 30 gün çöp kutusunda tutar. Aynı adla yeni kanal açılamazsa panel bunu yazar. Eski kanalı çöp kutusundan kalıcı olarak silin, aktarım birkaç dakika içinde kendiliğinden sürer.
+- Kanal ClickUp'ta duruyorsa **Baştan taşı** düğmesi kanalın ayrıntılarındadır. İçinde mesaj varsa panel uyarır, çünkü mesajlar orada iki kez görünür.
+- Sildiğiniz kanalı ClickUp'ta hiç istemiyorsanız ayrıntılardan **Kapsam dışına al** deyin.
+- Şirketten ayrılmış biriyle olan sohbetin arşiv kanalı da baştan taşınabilir. Bunu sohbetin sahibi **Sohbetler** sekmesinden yapar. Birebir ve grup sohbetlerinde bu seçenek yoktur.
+
 ## Ne taşınır, ne taşınmaz
 
 - Mesaj metni süzülmez. Anahtarlar, şifreler, kart ve seri numaraları olduğu gibi gider. Anahtarlar için geçiş, yenileme fırsatıdır.
@@ -125,6 +138,7 @@ Worker'da **Edit code** ile [worker.js](../worker.js) içeriğini yerleştirip *
 - **redirect_uri hatası:** İki uygulamanın adreslerini `APP_ORIGIN` ve doğru `/callback/...` yoluyla birebir karşılaştırın.
 - **İzin bekleniyor:** Kanalın ayrıntılarında kimin beklendiği yazar. Giriş yapmak tek başına izin vermez.
 - **Hedefi seç:** ClickUp'ta aynı adda birden fazla kanal, farklı gizlilikte bir kanal veya göremediğiniz bir kanal vardır. Doğru hedefi ayrıntılardan seçin.
+- **ClickUp'taki kanalı silinmiş:** Daha önce taşınan mesajlar kanalla birlikte silinmiştir. [Baştan taşıyın](#bir-kanalı-baştan-taşıma) veya kapsam dışına alın. **Yeni mesajları al** ve **Geçmişi yeniden tara** daha önce gönderilenleri yeniden göndermez.
 - **Art arda 8 mesaj taşınamadı:** Aktarım güvenlik için durur. Kontrol listesinde nedeni görün, düzeltince sürdürün.
 - **Gönderildi mi belli değil:** ClickUp yanıtı kaybolmuş ve mesaj aranınca bulunamamıştır. ClickUp'a bakıp **ClickUp'ta var** veya **Yok, yeniden gönder** deyin.
 - **Teknik ayrıntı:** Kayıtlar sekmesini süzün veya CSV indirin. Cloudflare'de **Observability → Logs** yalnızca hata kodlarını tutar, ad ve kanal yazmaz.

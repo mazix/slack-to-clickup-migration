@@ -3,7 +3,7 @@ import {check,mail,cleanName,htmlSafe,T} from './core.js';
 
 // Appearance is independent of the list of identities allowed into the workspace.
 export const defaults={"name": "Migration Center", "domain": "", "team": "", "workspace": "", "admins": "", "logo": "", "color": "#5941ce", "language": "tr"};
-export const version='3.1.0';
+export const version='3.2.0';
 export const companyDomain=env=>mail(env.ALLOWED_EMAIL_DOMAIN??defaults.domain);
 const matchesDomain=(email,domain)=>/^[^@\s]+@[^@\s]+$/.test(mail(email))&&mail(email).split('@')[1]===domain;
 export const allowed=(env,email)=>matchesDomain(email,companyDomain(env));

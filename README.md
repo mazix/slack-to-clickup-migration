@@ -18,6 +18,7 @@ Move Slack channels, direct messages, group DMs and notes to yourself into Click
 - **Limits are waited out.** The Worker reads ClickUp's quota headers, pauses in time and continues by itself. ClickUp allows 100 requests per minute and token on Free, Unlimited and Business, 1,000 on Business Plus and 10,000 on Enterprise.
 - **One bad message never blocks the rest.** A refused file or message is set aside with its reason, and the migration owner decides later. Eight failures in a row stop the run.
 - **Nothing is sent twice.** Every message is claimed in D1 before it is sent. If an answer gets lost, the Worker looks the message up in ClickUp before trying again.
+- **A transfer can start over.** When a channel was deleted in ClickUp, the panel notices and offers to move its whole history once more, one channel or all of them at a time. If the channel is still there, it warns first, because messages would appear twice.
 - **Everything is visible.** The owner sees progress per channel, who still has to act, what needs a decision, messages per hour, an exportable event log and a checklist for closing Slack. No view contains message text.
 - **Conversations stay as separate as in Slack.** A private channel moves only if everyone in the ClickUp channel is in the Slack channel. A direct message goes only to the same people. An account from outside the company in a public target stops the transfer until the owner approves it.
 

@@ -2,7 +2,7 @@
 // (opens offline with sample data). No packages needed. "node build.mjs --check" verifies both.
 import {readFileSync,writeFileSync} from 'node:fs';
 const read=name=>readFileSync(new URL('src/'+name,import.meta.url),'utf8');
-const order=['core','http','config','store','session','emoji','content','files','deliver','directory','grants','sources','moves','dm','board','page','index'];
+const order=['core','http','config','store','session','emoji','content','files','deliver','directory','grants','sources','moves','again','dm','board','page','index'];
 const literal=text=>'`'+text.replace(/\\/g,'\\\\').replace(/`/g,'\\`').replace(/\$\{/g,'\\${')+'`';
 
 function bundle(){

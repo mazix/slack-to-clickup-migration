@@ -1,11 +1,11 @@
 // ── One vocabulary for the state of a conversation ─────────────────────────
 // The crossing, the lists, the filters and the counters all read it from here.
-const decisions=new Set(['target','members','guests','breaker','identity','error','scope']);
+const decisions=new Set(['lost','target','members','guests','breaker','identity','error','scope']);
 const waits=new Set(['perm','archive','reader','noclick']);
 function phase(m){
   const s=m.stats||{},say=(key,text)=>({key,text});
   if(m.stage==='out')return say('out',T('Kapsam dışı','Left out'));
-  if(m.stage==='done')return s.fix?say('look',T('Bitti, '+num(s.fix)+' mesaj kontrol bekliyor','Done, '+some(s.fix,'message')+' to check')):say('done',T('Bitti','Done'));
+  if(m.stage==='done'&&m.code!=='lost')return s.fix?say('look',T('Bitti, '+num(s.fix)+' mesaj kontrol bekliyor','Done, '+some(s.fix,'message')+' to check')):say('done',T('Bitti','Done'));
   if(decisions.has(m.code))return say('stop',T('Senden karar bekliyor','Needs your decision'));
   if(waits.has(m.code))return say('wait',T('İzin bekliyor','Waiting for permission'));
   if(m.code==='paused'||!m.run&&m.goal==='send')return say('paused',T('Duraklatıldı','Paused'));

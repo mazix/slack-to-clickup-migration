@@ -3,7 +3,9 @@ const whyText=()=>({'skip:system':T('Slack sistem kaydı','Slack system notices'
   'skip:deleted':T('Slack’te silinmiş mesaj','messages deleted in Slack'),'skip:other':T('desteklenmeyen kayıt','unsupported records'),'skip:left-out':T('taşınmaması seçilen','left in Slack on purpose'),
   'fix:file':T('dosyası eksik','missing file'),'fix:rejected':T('ClickUp’ın reddettiği','refused by ClickUp'),'fix:denied':T('yazma yetkisi olmayan','no right to post'),'fix:net':T('bağlantı nedeniyle gitmeyen','connection problem'),
   'fix:unsure':T('sonucu belirsiz','unclear result'),'ok:refs':T('eki kontrol edilebilir','files worth a look'),'ok:differs':T('görünümü kontrol edilebilir','text may look different')});
-const channels=()=>S.board.channels.map(m=>({...m,phase:phase(m)})).sort((a,b)=>a.label.localeCompare(b.label,'tr'));
+// What went into a channel that was deleted is not in ClickUp any more, so all of it counts as still to go.
+const present=m=>m.code==='lost'?{...m,stats:{...m.stats,left:m.stats.total-m.stats.skip,ok:0,fix:0,look:0,why:{}}}:m;
+const channels=()=>S.board.channels.map(present).map(m=>({...m,phase:phase(m)})).sort((a,b)=>a.label.localeCompare(b.label,'tr'));
 const asItems=moves=>moves.map(m=>({id:m.id,m,phase:m.phase}));
 const waitingAuthors=moves=>{
   const by=new Map();
@@ -33,6 +35,28 @@ async function startMoves(moves){
 }
 async function syncMoves(moves){
   await each(moves,m=>api('move',{id:m.id,op:'sync'}),m=>m.label,done=>T(num(done)+' kanalda yeni mesajlar aranıyor','Looking for new messages in '+some(done,'channel')),said.looking());
+  await refresh();
+}
+// Sends a whole history once more. Where the ClickUp channel is still there, the dialog says so before anything appears twice.
+const overText=()=>T('Baştan taşı','Start over'),overAll=n=>T('Silinen '+num(n)+' kanalı baştan taşı','Start over with '+some(n,'deleted channel'));
+async function startOver(moves){
+  const n=moves.length,m=moves[0],talk=m.kind!=='channel',{state,name}=n===1?await patient('place',{id:m.id}):{state:'gone',name:''};
+  const target=!name?m.label:talk?name:'#'+name.replace(/^#/,''),full=state==='full',stays=full||state==='empty',warning={
+    full:T('ClickUp’taki '+target+' kanalı duruyor ve içinde mesaj var. Önce onu ClickUp’ta sil, yoksa mesajlar iki kez görünür.','The ClickUp channel '+target+' is still there and has messages in it. Delete it in ClickUp first, or messages will appear twice.'),
+    hidden:T('ClickUp’taki kanalı senin hesabından görünmüyor. Silindiğinden emin değilsen önce ClickUp’ta kontrol et, yoksa mesajlar iki kez taşınabilir.','Your account cannot see its ClickUp channel. If you are not sure that it was deleted, check in ClickUp first, or messages may be moved twice.'),
+    unknown:T('Önceki aktarımın hangi ClickUp kanalına gittiği kayıtlı değil. O kanal duruyorsa önce sil, yoksa mesajlar iki kez görünür.','It is not on record which ClickUp channel the earlier transfer went to. If that channel is still there, delete it first, or messages will appear twice.')}[state];
+  const form=await ask({title:talk?T(m.label+' sohbeti baştan taşınsın mı?','Move the conversation “'+m.label+'” again from the beginning?'):n===1?T(m.label+' baştan taşınsın mı?','Move '+m.label+' again from the beginning?'):T(num(n)+' kanal baştan taşınsın mı?','Move '+some(n,'channel')+' again from the beginning?'),ok:overText(),form:{force:false},ready:f=>!full||f.force,body:f=>[
+    n>1&&h('p.names',list(moves.map(x=>x.label),14)),
+    warning&&notice('warn',warning),
+    full&&tick(T('Yine de her şeyi '+target+' kanalına yeniden gönder','Send everything to '+target+' once more anyway'),f.force,v=>{f.force=v;draw()}),
+    h('ul.terms',
+      h('li',stays?T('Slack’teki bütün geçmiş yeniden okunur ve '+target+' kanalına gönderilir.','The whole Slack history is read again and sent to '+target+'.')
+        :talk?T('Slack’teki bütün geçmiş yeniden okunur ve yalnızca senin göreceğin yeni bir arşiv kanalına gönderilir.','The whole Slack history is read again and sent to a new archive channel that only you can see.')
+        :T('Slack’teki bütün geçmiş yeniden okunur ve ClickUp’ta aynı adlı kanala gönderilir. Kanal yoksa açılır.','The whole Slack history is read again and sent to the ClickUp channel of the same name. If there is none, it is created.')),
+      h('li',T('Süren izinler geçerli kalır. Süresi dolanlar yeniden istenir.','Permissions that are still valid keep working. Expired ones are asked for again.')),
+      !talk&&h('li',T('Kanal üyelerine yeniden ClickUp bildirimi gidebilir.','Channel members may get ClickUp notifications again.')))]});
+  if(!form)return;
+  await each(moves,x=>patient('move',{id:x.id,op:'again',confirmed:true,force:form.force}),x=>x.label,done=>T(num(done)+' kanal baştan taşınıyor',some(done,'channel')+' started over'),T('Baştan taşınıyor','Started over'));
   await refresh();
 }
 async function setOption(m,name,on){
@@ -67,6 +91,7 @@ function nextStep(m){
   if(k==='out')return link(T('Kapsama al','Include'),op(m,'in',T('Kapsama alındı','Included again')),key('in'));
   if(k==='move'||k==='scan')return m.run?link(said.pause()[0],op(m,'pause',said.pause()[1]),key('pause')):null;
   if(m.code==='perm')return btn(T('Hatırlatmayı kopyala','Copy reminder'),()=>askAuthors([m]),key('ask'));
+  if(m.code==='lost')return btn(overText(),()=>startOver([m]),key('over'));
   if(m.code==='target')return btn(pickText(),()=>pickTarget(m),key('target'));
   if(m.code==='guests')return btn(T('Onayla','Approve'),()=>setOption(m,'guests',true),key('guests'));
   if(m.code==='breaker'&&S.me.owner)return btn(T('Nedenleri gör','See the reasons'),()=>showIssues(m),key('issues'));
@@ -89,12 +114,12 @@ function channelRow(m,i){
     open&&channelMore(m));
 }
 function channelMore(m){
-  const s=m.stats,k=m.phase.key,started=s.ok>0,texts=whyText(),messages=n=>T(num(n)+' mesaj',some(n,'message'));
+  const s=m.stats,k=m.phase.key,started=s.ok>0,lost=m.code==='lost',texts=whyText(),messages=n=>T(num(n)+' mesaj',some(n,'message'));
   const states={ok:T('İzin verdi','Gave permission'),wait:T('İzni bekleniyor','Permission is missing'),archive:T('Giriş yapamıyor, arşivden gider','Cannot sign in, sent through the archive'),bot:T('Uygulama','App')};
   const why=Object.entries(s.why||{}).map(([id,n])=>T(num(n)+' '+(texts[id]||id),(texts[id]||id)+' ('+num(n)+')')).join(', ');
   return h('div.more',
     facts([T('Taşınan','Moved'),messages(s.ok)],[T('Sırada','To go'),messages(s.left)],[T('Atlanan','Skipped'),T(num(s.skip)+' kayıt',some(s.skip,'record'))],[T('Kontrol bekleyen','To check'),messages(s.fix)],
-      [T('ClickUp hedefi','Target in ClickUp'),m.target?'#'+m.target.replace(/^#/,''):T('Aynı adlı kanal, yoksa açılır','Channel of the same name, created if missing')],m.started&&[T('Başladı','Started'),when(m.started)],m.finished&&k==='done'&&[T('Bitti','Finished'),when(m.finished)]),
+      [T('ClickUp hedefi','Target in ClickUp'),lost?T('Silinmiş','Deleted'):m.target?'#'+m.target.replace(/^#/,''):T('Aynı adlı kanal, yoksa açılır','Channel of the same name, created if missing')],m.started&&[T('Başladı','Started'),when(m.started)],m.finished&&k==='done'&&[T('Bitti','Finished'),when(m.finished)]),
     why&&h('p.hint',T('Ayrıntı: ','Details: ')+why+'.'),
     forOwner(m)&&h('p.hint',T('Buna geçiş sorumlusu karar verir.','This is for the migration owner to decide.')),
     m.authors.length>0&&h('div.authors',h('h3',T('Mesajı sırada olanlar','Authors with messages to go')),h('ul',m.authors.slice(0,60).map(a=>h('li',{key:a.name+a.state,'data-a':a.state},face(a.name,a.state==='ok'),h('div',h('b',a.name),h('span',states[a.state])),h('span',messages(a.n))))),
@@ -105,23 +130,25 @@ function channelMore(m){
       (m.code==='guests'||m.opts.guests)&&tick(T('Hedefteki harici üyeleri onayla','Approve outside members in the target'),!!m.opts.guests,v=>run('opt-'+m.id,()=>setOption(m,'guests',v)),{disabled:!S.me.owner&&!m.opts.guests})),
     h('div.acts',
       (s.fix>0||s.look>0)&&S.me.owner&&link(T('Kontrol listesini aç','Open the review list'),()=>showIssues(m),{key:'open-issues-'+m.id}),
-      (!started||m.code==='target')&&k!=='out'&&link(pickText(),()=>pickTarget(m),{key:'open-target-'+m.id}),
+      (!started||m.code==='target')&&k!=='out'&&!lost&&link(pickText(),()=>pickTarget(m),{key:'open-target-'+m.id}),
       ['done','look'].includes(k)&&link(said.fresh(),()=>syncMoves([m]),{key:'open-new-'+m.id}),
-      ['ready','paused','wait','stop'].includes(k)&&link(T('Geçmişi yeniden tara','Scan the history again'),()=>syncMoves([m]),{key:'open-sync-'+m.id}),
+      ['ready','paused','wait','stop'].includes(k)&&!lost&&link(T('Geçmişi yeniden tara','Scan the history again'),()=>syncMoves([m]),{key:'open-sync-'+m.id}),
       m.run&&['wait','stop'].includes(k)&&link(said.pause()[0],op(m,'pause',said.pause()[1]),{key:'open-pause-'+m.id}),
+      started&&!['move','scan','out'].includes(k)&&link(overText(),()=>startOver([m]),{key:'open-over-'+m.id}),
       !started&&k!=='out'&&link(T('Kapsam dışına al','Leave out'),op(m,'out',T('Kapsam dışına alındı','Left out')),{key:'open-out-'+m.id})));
 }
 function channelsView(){
   const all=channels(),state=S.find.state||'',seen=all.filter(m=>groups[state](m)&&matches(m.label,S.find.channel)),n=k=>all.filter(groups[k]).length;
-  const ready=seen.filter(groups.ready),done=seen.filter(m=>m.phase.key==='done'),waiting=seen.filter(m=>m.code==='perm'),going=seen.filter(m=>m.run&&['move','scan'].includes(m.phase.key)),held=seen.filter(m=>m.phase.key==='paused');
+  const ready=seen.filter(groups.ready),done=seen.filter(m=>m.phase.key==='done'),waiting=seen.filter(m=>m.code==='perm'),going=seen.filter(m=>m.run&&['move','scan'].includes(m.phase.key)),held=seen.filter(m=>m.phase.key==='paused'),lost=seen.filter(m=>m.code==='lost');
   const forAll=(moves,op,extra,many)=>async()=>{await each(moves,m=>api('move',{id:m.id,op,...extra}),m=>m.label,many);await refresh()};
   const labels=[['',T('Tümü','All')],['act',T('Karar bekleyen','Needs a decision')],['wait',T('İzin bekleyen','Needs permission')],['ready',T('Hazır','Ready')],['move',T('Süren','Running')],['done',T('Biten','Done')],['out',T('Kapsam dışı','Left out')]];
   return [stage(T('Kanallar','Channels'),T('Bir üye izin verdiğinde kanal burada belirir ve geçmişi taranır. Tarama bitince aktarımı sen başlatırsın.','A channel appears here once a member allows it, and its history is scanned. When the scan is finished, you start the transfer.')),
     h('section',
       h('div.tools',search('channel',T('Kanal ara','Search channels')),segments(T('Durum','State'),state,labels.filter(([k])=>!k||n(k)||k===state).map(([k,t])=>[k,t,n(k),k==='act'?'stop':k||null]),v=>{S.find.state=v})),
-      (ready.length>1||waiting.length>1||state==='done'&&done.length>1||state==='move'&&going.length+held.length>1)&&h('div.bulk',
+      (lost.length>1||ready.length>1||waiting.length>1||state==='done'&&done.length>1||state==='move'&&going.length+held.length>1)&&h('div.bulk',
         state==='move'&&going.length>1&&btn(T('Süren '+num(going.length)+' aktarımı duraklat','Pause '+num(going.length)+' running transfers'),forAll(going,'pause',{},done=>T(num(done)+' aktarım duraklatıldı',some(done,'transfer')+' paused')),{key:'pause-all'}),
         state==='move'&&held.length>1&&btn(T('Duraklatılan '+num(held.length)+' aktarımı sürdür','Continue '+num(held.length)+' paused transfers'),forAll(held,'start',{confirmed:true},done=>T(num(done)+' aktarım sürüyor',some(done,'transfer')+' running')),{key:'resume-all'}),
+        lost.length>1&&btn(overAll(lost.length),()=>startOver(lost),{kind:'main',key:'over-all'}),
         ready.length>1&&btn(startAll(ready.length),()=>startMoves(ready),{kind:'main',key:'start-all'}),
         waiting.length>1&&btn(T('İzin bekleyenlere hatırlatma kopyala','Copy a reminder for missing permissions'),()=>askAuthors(waiting),{key:'ask-all'}),
         state==='done'&&done.length>1&&btn(T('Bitenlerde yeni mesajları al','Get new messages in finished channels'),()=>syncMoves(done),{key:'sync-all'})),

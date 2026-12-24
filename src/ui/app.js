@@ -14,7 +14,7 @@ function overview(){return S.me.admin?adminOverview():staffOverview()}
 function adminOverview(){
   const all=channels(),inside=all.filter(m=>m.phase.key!=='out'),on=k=>inside.filter(m=>m.phase.key===k),moving=on('move'),done=[...on('done'),...on('look')];
   const total=sum(inside,'total'),left=sum(inside,'left'),pct=total?Math.floor((total-left)/total*100):0,speed=pace(inside),open=sum(moving,'left');
-  const ready=on('ready'),scanning=on('scan'),act=inside.filter(m=>groups.act(m)&&!forOwner(m)),waiting=waitingAuthors(inside.filter(m=>m.code==='perm')),closed=done.length===inside.length&&!on('look').length,own=steps();
+  const ready=on('ready'),scanning=on('scan'),act=inside.filter(m=>groups.act(m)&&!forOwner(m)),waiting=waitingAuthors(inside.filter(m=>m.code==='perm')),closed=done.length===inside.length&&!on('look').length,lost=inside.filter(m=>m.code==='lost'),own=steps();
   const lead=[
     !inside.length&&T('Bir kanala izin verildiğinde geçmişi taranır, aktarımı sen başlatırsın.','Once a channel is allowed, its history is scanned and you start the transfer.'),
     left>0&&T(num(left)+' mesaj kaldı.',some(left,'message')+' left.'),
@@ -28,7 +28,7 @@ function adminOverview(){
       more:[closed&&inside.length>0&&party(),inside.length>0&&crossing(asItems(inside),'channel',x=>{S.open.add(x.id);showChannels(x.phase.key);reveal('c-'+x.id)})]}),
     health(),
     all.length>0&&h('section',{key:'states'},legend(asItems(all),showChannels)),
-    act.length>0&&h('section',{key:'act'},h('h2',decide()),h('ul.rows.moves',act.slice(0,12).map((m,i)=>h('li',{key:m.id,'data-s':m.phase.key,css:{'--i':String(i)}},mark(m.phase.key),h('div',h('strong',m.label),h('span',stateText(m))),h('div.acts',nextStep(m))))),
+    act.length>0&&h('section',{key:'act'},h('h2',decide()),lost.length>1&&h('div.bulk',btn(overAll(lost.length),()=>startOver(lost),{kind:'main',key:'over-overview'})),h('ul.rows.moves',act.slice(0,12).map((m,i)=>h('li',{key:m.id,'data-s':m.phase.key,css:{'--i':String(i)}},mark(m.phase.key),h('div',h('strong',m.label),h('span',stateText(m))),h('div.acts',nextStep(m))))),
       act.length>12&&link(T('Hepsini gör ('+num(act.length)+')','See all ('+num(act.length)+')'),()=>showChannels('act'),{key:'see-all'})),
     hourly(),
     S.me.owner&&inside.length>0&&exitList(inside),
@@ -91,7 +91,7 @@ function staffOverview(){
 
 // ── Frame ──────────────────────────────────────────────────────────────────
 // address, name, page, who may open it, what to load when it opens
-const tabs=[['ozet',()=>T('Genel bakış','Overview'),overview,null,()=>S.me.owner&&S.people&&now()-S.peopleAt>60&&loadPeople().catch(()=>{})],['kanallar',()=>T('Kanallar','Channels'),channelsView,me=>me.admin],['kisiler',()=>T('Kişiler','People'),peopleView,me=>me.owner,()=>now()-(S.peopleAt||0)<60||run('people',loadPeople)],
+const tabs=[['ozet',()=>T('Genel bakış','Overview'),overview,null,()=>S.me.owner&&S.people&&now()-S.peopleAt>60&&loadPeople().catch(()=>{})],['kanallar',()=>T('Kanallar','Channels'),channelsView,me=>me.admin,()=>findLost(60)],['kisiler',()=>T('Kişiler','People'),peopleView,me=>me.owner,()=>now()-(S.peopleAt||0)<60||run('people',loadPeople)],
   ['kayitlar',()=>T('Kayıtlar','Activity'),recordsView,me=>me.owner,()=>run('events',loadEvents)],['sohbetler',()=>T('Sohbetler','Direct messages'),dmsView,null,()=>S.dms||loadDMs()],['izinler',()=>T('İzinler','Permissions'),permitsView,null,()=>S.channels||run('catalog',catalog)]];
 const allowedTabs=()=>tabs.filter(t=>!t[3]||t[3](S.me));
 function route(){
@@ -142,6 +142,7 @@ function arrivedShare(){
   if(!total)return S.me.admin?0:(3-steps().todo)*.3;
   return moves.every(m=>m.phase.key==='done')?1:Math.min(.97,1-sum(moves,'left')/total);
 }
+let opened=null;
 function render(){
   const ready=S.me?.ready&&S.board,other=T('en','tr'),again=()=>link(T('Yeniden dene','Try again'),boot,{key:'again'});
   el('nav').setAttribute('aria-label',T('Bölümler','Sections'));
@@ -162,7 +163,9 @@ function render(){
   const box=el('box');
   box.dataset.wide=S.box?.wide?'yes':'';
   paint(box,dialog());
-  if(S.box&&!box.open)box.showModal();else if(!S.box&&box.open)box.close();
+  // Each dialog is opened once. The browser reports a closed one a moment later, and it must not come back until then.
+  if(!S.box){if(box.open)box.close()}else if(S.box!==opened&&!box.open)box.showModal();
+  opened=S.box;
 }
 // Once a minute, and after every action of this person, the answer includes the authors of each channel.
 let fullAt=0;
@@ -178,6 +181,16 @@ function take(b){
   S.board=b;S.drift=b.now-Math.floor(Date.now()/1000);S.fault='';draw();
 }
 
+// Someone may delete a channel in ClickUp after it was moved. An administrator's open page looks for that every
+// few minutes, and as soon as it comes back into view.
+let lookedAt=0;
+async function findLost(seconds){
+  if(!S.me?.admin||!S.board?.channels.some(m=>m.stats.ok>0)||Date.now()-lookedAt<seconds*1000)return;
+  const said=lang;
+  lookedAt=Date.now();
+  try{const {board}=await api('lost');if(said===lang)take(board)}catch{}   // it looks again later, nothing waits for the answer
+}
+
 // ── Heartbeat ──────────────────────────────────────────────────────────────
 // Cloudflare moves messages every minute on its own. An open page lends a hand and shows it live.
 let beat=0;
@@ -191,7 +204,7 @@ async function pulse(){
       const moves=[...S.board.dms,...S.board.channels],going=moves.filter(m=>m.run&&m.stage!=='done'),due=going.some(m=>!m.busy&&m.next<=now());
       const full=Date.now()-fullAt>60000,j=due?await api('tick',{full}):{board:await api('board',{full})};
       if(id!==beat)return;
-      take(j.board);
+      take(j.board);findLost(300);
       rest=j.worked?600:going.length?6000:20000;
       if(document.hidden)rest=Math.max(rest,60000);
     }catch(e){
@@ -218,7 +231,8 @@ if(picture.complete&&!picture.naturalWidth)picture.hidden=true;
 addEventListener('hashchange',()=>{if(S.me?.ready)route()});
 el('box').addEventListener('close',()=>{if(S.box&&!el('box').open)closeBox()});
 el('box').addEventListener('click',e=>{if(e.target===el('box'))closeBox()});
-document.addEventListener('visibilitychange',()=>{if(!document.hidden&&S.board)pulse()});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&S.board){pulse();findLost(20)}});
+addEventListener('focus',()=>findLost(20));
 // Times left and "minutes ago" move on without a request.
 setInterval(()=>{if(S.board&&!document.hidden)draw()},30000);
 boot();

@@ -8,7 +8,7 @@ import {metered,record,audit} from './store.js';
 import {item,kindOf,actorOf,appName,personName} from './content.js';
 import {directory,whyArchive} from './directory.js';
 import {openGrant,dmWriter,dmSource} from './grants.js';
-import {chatRoot,isChannel,memberID,sameName,slackChannel,groupMembers,placePrivate,openPrivate,pinnedTarget,pinTarget} from './sources.js';
+import {chatRoot,isChannel,memberID,sameName,slackChannel,groupMembers,placePrivate,openPrivate,ownerOf,pinnedTarget,pinTarget} from './sources.js';
 import {deliver,loadMany,receiptKey,finished} from './deliver.js';
 
 // "hold" stops a run with a reason the panel understands: a code for its state and a text for the person. It is checked again by itself after "again"
@@ -143,7 +143,7 @@ async function openReader(run){
         if(Number(c.priv)!==g.row.priv){trouble=T('Kanalın gizliliği değişti. Yeni izin gerekli.','The channel’s visibility has changed. A new permission is needed.');continue}
         mv.label='#'+c.name;mv.priv=Number(c.priv);
         run.members=c.priv?new Set(await channelRoster(g.x.st,mv.source)):null;
-        run.owner={center:2,team:g.x.team,dm:mv.source,workspace:g.x.workspace};
+        run.owner=ownerOf(mv,g.x);
         run.source={people:dir.names,bots:dir.bots,lang};
       }else{
         const entry=await privateEntry(g.x,mv,dir),place=placePrivate(g.x,entry,dir);
@@ -431,7 +431,8 @@ async function channelTarget(run){
   let info;
   if(id){
     try{const j=await cuCall(s.ct,root+'/'+id,T('hedef kanal','target channel'));info=j.data??j}catch(e){if(!e.rejected||e.status===401)throw e}
-    if(!isChannel(info))hold('target',T('Seçili ClickUp kanalı açılamıyor. Silinmiş, arşivlenmiş veya '+s.email+' üye değil. Hedefi seç.','The chosen ClickUp channel cannot be opened. It was deleted or archived, or '+s.email+' is not a member. Choose the target.'));
+    if(!isChannel(info))hold('target',run.stats.ok?T('ClickUp’taki kanalı açılamıyor. Silindiyse baştan taşı. Arşivlenmişse veya '+s.email+' üye değilse orada düzelt ya da hedefi seç.','Its ClickUp channel cannot be opened. If it was deleted, start over. If it was archived or '+s.email+' is not a member, change that in ClickUp or choose the target.')
+      :T('Seçili ClickUp kanalı açılamıyor. Silinmiş, arşivlenmiş veya '+s.email+' üye değil. Hedefi seç.','The chosen ClickUp channel cannot be opened. It was deleted or archived, or '+s.email+' is not a member. Choose the target.'));
   }else{
     const hits=(await clickPages(s.ct,root,'channels','&channel_types=CHANNEL')).filter(c=>sameName(c.name,mv.label));
     if(hits.length>1)hold('target',T('ClickUp’ta '+mv.label+' adında birden fazla kanal var. Hedefi seç.','ClickUp has more than one channel named '+mv.label+'. Choose the target.'));
@@ -480,7 +481,7 @@ async function createChannel(run,visibility){
   try{const j=await cuCall(s.ct,root,T('kanal oluşturma','channel creation'),{name:mv.label.slice(1),visibility,user_ids:ids});c=j.data??j}
   catch(e){
     if(!e.rejected||e.status===401)throw e;
-    hold('target',T('ClickUp '+mv.label+' kanalını açmadı (HTTP '+e.status+'). Aynı adda göremediğin bir kanal olabilir. Hedefi seç.','ClickUp did not create '+mv.label+' (HTTP '+e.status+'). There may be a channel with this name that you cannot see. Choose the target.'));
+    hold('target',T('ClickUp '+mv.label+' kanalını açmadı (HTTP '+e.status+'). Aynı adda göremediğin veya çöp kutusunda duran bir kanal olabilir. Onu kalıcı olarak sil ya da hedefi seç.','ClickUp did not create '+mv.label+' (HTTP '+e.status+'). There may be a channel with this name that you cannot see or that is still in the trash. Delete it for good or choose the target.'));
   }
   check(clickID(c?.id),T('Yeni kanal kimliği alınamadı.','ClickUp returned no ID for the new channel.'));
   say(run,'audit','created',J`${mv.label} · ${T('ClickUp kanalı açıldı','ClickUp channel created')} · ${visibility==='PRIVATE'?T('özel','private'):T('herkese açık','public')} · ${T(ids.length+1+' üye',plural(ids.length+1,'member'))}`);
@@ -554,7 +555,7 @@ export async function control(env,s,input,isAdmin){
       await set("opts=?,next=0,code=CASE WHEN code IN ('perm','guests','archive') THEN '' ELSE code END",JSON.stringify(next));
       if(next.bots!==opts.bots)await db.batch([
         next.bots?db.prepare("UPDATE mc_items SET state='new' WHERE move=? AND state='skip' AND note='bot'").bind(mv.id):db.prepare("UPDATE mc_items SET state='skip' WHERE move=? AND state='new' AND note='bot'").bind(mv.id),
-        db.prepare("UPDATE mc_moves SET stage='send',run=CASE WHEN goal='send' THEN 1 ELSE run END WHERE id=? AND stage='done' AND EXISTS(SELECT 1 FROM mc_items WHERE move=? AND state='new')").bind(mv.id,mv.id)
+        db.prepare("UPDATE mc_moves SET stage='send',run=CASE WHEN goal='send' THEN 1 ELSE run END WHERE id=? AND stage='done' AND code!='lost' AND EXISTS(SELECT 1 FROM mc_items WHERE move=? AND state='new')").bind(mv.id,mv.id)
       ]);
       const on=k=>next[k]?T('açık','on'):T('kapalı','off');
       return note(J`${T('Seçenekler · izin vermeyenleri arşivden gönder','Options · post for people without permission')} ${on('archive')} · ${T('uygulama mesajları','app messages')} ${on('bots')} · ${T('harici üye onayı','approval of outside members')} ${on('guests')}`);
@@ -565,7 +566,7 @@ export async function control(env,s,input,isAdmin){
       await set("target=?,target_name=?,next=0,code=CASE WHEN code='target' THEN '' ELSE code END",input.target,cleanName(input.name));
       return note(J`${T('Hedef seçildi','Target chosen')} · ${cleanName(input.name)}`);
     case 'out':
-      check(!isDM(mv)&&!done,T('Aktarımı başlamış kanal kapsam dışına alınamaz.','A channel whose transfer has started cannot be left out.'));
+      check(!isDM(mv)&&(!done||mv.code==='lost'),T('Aktarımı başlamış kanal kapsam dışına alınamaz.','A channel whose transfer has started cannot be left out.'));
       await set("stage='out',run=0,code='',flag=''");
       return note(T('Kapsam dışına alındı','Left out'));
     case 'in':

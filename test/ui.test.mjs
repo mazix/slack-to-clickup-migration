@@ -104,6 +104,14 @@ test('an outage is shown and passes, an ended session leads back to the sign-in'
   clock.t+=604800;await ui.advance(30000);assert.equal(ui.reloaded,true);
 });
 
+test('a dialog that is being closed is not opened again by an update that arrives in between',async()=>{
+  const w=office(),a=await w.client('U1').login();await a.allow('#satış');await w.cron(1);const ui=await visit(a);await ui.go('kanallar');
+  await ui.click(/^Başlat$/);assert.equal(ui.el('box').open,true);
+  // The browser closes the dialog first and says so a moment later. The page is drawn once in between.
+  ui.el('box').close();const search=ui.el('main').all().find(n=>n.tag==='input');search.value='sat';search.fire('input');await ui.settle();
+  assert.equal(ui.el('box').open,false);await ui.click(/^Başlat$/);assert.equal(ui.el('box').open,true,'the next one opens as usual');
+});
+
 test('the line between the two colours stands where the migration stands',async()=>{
   const w=office(),a=await w.client('U1').login(),b=await w.client('U2').login(),e=await w.client('U3').login();
   const ui=await visit(a),line=()=>Number(ui.el('head').styles['--f']),all=()=>ui.el('main').all();
@@ -116,6 +124,33 @@ test('the line between the two colours stands where the migration stands',async(
   for(const c of ['#satış','#gizli'])await a.op(c,'start');await w.cron(3);await ui.advance(20000);
   assert.match(ui.text(),/Bütün kanallar ClickUp’ta/);assert.ok(line()<0,'no strip of the old colour is left');assert.equal(all().filter(n=>n.attributes.class==='party').length,1);
   assert.equal(all().find(n=>n.attributes.class==='tile'&&n.attributes['data-s']==='done').textContent,'3Bitti');
+});
+
+test('channels deleted in ClickUp are pointed out, and one button moves them again',async()=>{
+  const w=office(),a=await w.client('U1').login(),b=await w.client('U2').login(),e=await w.client('U3').login();
+  await a.allow('#genel','#satış','#gizli');await b.allow('#genel','#satış');await e.allow('#genel');await w.cron(2);for(const c of ['#genel','#satış','#gizli'])await a.op(c,'start');await w.cron(3);assert.equal(w.shown().length,33);
+  const ui=await visit(a);assert.match(ui.text(),/Bütün kanallar ClickUp’ta/);
+  for(const name of ['genel','satış']){const c=Object.values(w.channels).find(c=>c.name===name);delete w.channels[c.id];for(const m of w.shown())if(m.channel===c.id)delete w.messages[m.id]}
+  await ui.advance(2000);assert.match(ui.text(),/Senden karar bekleyenler.*#genelClickUp’taki kanalı silinmiş\. Baştan taşı veya kapsam dışına al\./,'the open page notices by itself');
+  assert.doesNotMatch(ui.text(),/Bütün kanallar ClickUp’ta/);assert.match(ui.text(),/ClickUp’ta1mesaj/,'what was in the deleted channels no longer counts as arrived');
+  await ui.click(/^Silinen 2 kanalı baştan taşı$/);assert.match(ui.text('box'),/#genel, #satış.*Kanal yoksa açılır.*Süresi dolanlar yeniden istenir/);await ui.click(/Vazgeç/,'box');await w.cron(1);assert.equal(w.shown().length,1);
+  await ui.go('kanallar');await ui.click(/^#genel/);assert.match(ui.text(),/ClickUp hedefiSilinmiş/);assert.equal(ui.find('button',/Hedefi seç|Geçmişi yeniden tara/).length,0,'only two ways to go');assert.equal(ui.find('button',/^Kapsam dışına al$/).length,1);
+  await ui.click(/^Silinen 2 kanalı baştan taşı$/);await ui.click(/^Baştan taşı$/,'box');assert.match(ui.text('toasts'),/2 kanal baştan taşınıyor/);
+  for(let i=0;i<40&&w.all("SELECT 1 FROM mc_moves WHERE stage!='done'").length;i++)await ui.advance(7000);
+  assert.equal(w.shown().length,33);await ui.advance(7000);await ui.go('ozet');assert.match(ui.text(),/Bütün kanallar ClickUp’ta/);
+  // A channel that is still there gets a warning, and the button waits for a deliberate answer.
+  await ui.go('kanallar');await ui.click(/^#genel/);await ui.click(/^#gizli/);await ui.click(/^Baştan taşı$/);
+  assert.match(ui.text('box'),/#gizli baştan taşınsın mı\?.*duruyor ve içinde mesaj var\. Önce onu ClickUp’ta sil/);const go=()=>ui.find('button',/^Baştan taşı$/,'box')[0];assert.equal(go().disabled,true);
+  await ui.check(/Yine de her şeyi/,true,'box');assert.equal(go().disabled,false);await ui.click(/^Baştan taşı$/,'box');assert.match(ui.text('toasts'),/Baştan taşınıyor/);await w.cron(2);assert.equal(w.shown().length,34);
+});
+
+test('an employee can start over with the archive of a former colleague, not with a shared conversation',async()=>{
+  const w=office();w.slack.D9={id:'D9',members:['U2','UX']};w.history.D9=[say(1,'UX','eski'),say(2,'U2','not')];
+  const b=await w.client('U2').login(true),ui=await visit(b);await ui.go('sohbetler');await ui.click(/Görünenleri seç/);await ui.click(/2 sohbeti taşı/);await ui.check(/İzin vermeyenlerin mesajlarını/,true,'box');await ui.click(/Aktarımı başlat/,'box');
+  await w.cron(2);await ui.advance(20000);assert.equal(w.shown().length,4);assert.equal(ui.find('button',/^Yeni mesajları al$/).length,2);assert.equal(ui.find('button',/^Baştan taşı$/).length,1);
+  const c=Object.values(w.channels).find(c=>c.type==='CHANNEL');delete w.channels[c.id];
+  await ui.click(/^Baştan taşı$/);assert.match(ui.text('box'),/Cem sohbeti baştan taşınsın mı\?.*yalnızca senin göreceğin yeni bir arşiv kanalına/);assert.doesNotMatch(ui.text('box'),/bildirimi/);await ui.click(/^Baştan taşı$/,'box');await w.cron(2);
+  assert.equal(w.shown().length,6);assert.equal(w.log.filter(r=>r.path.endsWith('/channels')&&r.method==='POST').length,2);
 });
 
 test('whoever does not like motion stops it once and for all on this device',async()=>{
@@ -182,6 +217,6 @@ test('the sample company answers like the Worker',async()=>{
   same('status',await a.api('status'),demo('status'));same('board',await a.api('board'),{...demo('board'),needs:[{entry:{id:'',label:'',channel:true,private:true,archived:true,shared:true},proof:'',n:1}],dms:(page.demo.show('staff',2),demo('board').dms),dm:demo('board').dm,index:null});
   page.demo.show('owner',2);
   for(const action of ['people','events','coverage','channels','listDMs'])same(action,await a.api(action),demo(action));
-  same('issues',await a.api('issues',{id:genel}),demo('issues',{id:sample}));same('targets',await a.api('targets',{id:genel}),demo('targets'));
+  same('issues',await a.api('issues',{id:genel}),demo('issues',{id:sample}));same('targets',await a.api('targets',{id:genel}),demo('targets'));same('place',await a.api('place',{id:genel}),demo('place',{id:sample}));assert.deepEqual(Object.keys(demo('lost')),['board']);
   same('preview',await a.api('preview',{source:D1,remaining:'all'}),demo('preview',{source:demo('listDMs').sources[1],remaining:'all'}));
 });
