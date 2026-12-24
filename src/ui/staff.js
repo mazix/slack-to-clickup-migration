@@ -96,16 +96,17 @@ async function catalog(){
   draw();
   return S.channels;
 }
-async function renew(sourceID,label){
-  const hit=(await catalog()).find(x=>x.entry.id===sourceID);
-  if(!hit)throw Error(T(label+' kanalına erişimin yok. Bir üyesinin izin vermesi gerekiyor.','You have no access to '+label+'. One of its members has to allow it.'));
-  await allowChannels([hit]);
+// Channels whose permission ended or was given under earlier terms. The ones this person cannot see stay with their members.
+async function renew(...wanted){
+  const known=await catalog(),hits=wanted.map(w=>known.find(x=>x.entry.id===w.source)).filter(Boolean),names=list(wanted.map(w=>w.label));
+  if(!hits.length)throw Error(T(names+' kanalına erişimin yok. Bir üyesinin izin vermesi gerekiyor.','You have no access to '+names+'. One of its members has to allow it.'));
+  await allowChannels(hits);
 }
 // Progress of a channel this person allowed: only its state and how far it is.
 const progressOf=m=>phase({goal:m.code==='ready'?'scan':'send',next:0,...m});
 const stateOf=m=>{
   const p=progressOf(m);
-  return p.key==='wait'?T('Diğer yazarların izni bekleniyor','Waiting for the permission of other authors'):p.key==='stop'?T('Yöneticinin kararı bekleniyor','Waiting for an administrator’s decision')
+  return p.key==='wait'?m.code==='reader'?T('Bir üyenin iznini yenilemesi bekleniyor','Waiting for a member to renew the permission'):T('Diğer yazarların izni bekleniyor','Waiting for the permission of other authors'):p.key==='stop'?T('Yöneticinin kararı bekleniyor','Waiting for an administrator’s decision')
     :p.key==='ready'?T('Yönetici başlatacak','An administrator will start it'):p.key==='move'?T('Taşınıyor, ','Moving, ')+percent(share(m)):p.text;
 };
 const until=t=>T('Bitiş '+when(t)+', '+span(t-now())+' kaldı','Ends '+when(t)+', '+span(t-now())+' left');
@@ -124,9 +125,9 @@ function permitsView(){
       b.dm&&row('job',true,T('Sohbet aktarımı','Moving your conversations'),until(b.dm.expiry),verify(b.dm.id,talks),
         link(drop,()=>dropPermit(b.dm.id,talks,T('Süren sohbet aktarımların durur.','Transfers of your conversations that are still running will stop.')),{key:'drop-job'})),
       active.map(g=>row(g.id,g.old?'wait':g.move?progressOf(g.move).key:'ready',g.label,(g.old?T('Eski koşullarla verildi. Yeni mesajları kapsaması için yenile. ','Given under earlier terms. Renew it to cover new messages. '):'')+(g.move?stateOf(g.move)+'. ':'')+until(g.expiry),
-        g.old?btn(T('Yenile','Renew'),()=>renew(g.source,g.label),{key:'renew-'+g.id}):verify(g.id,g.label),
+        g.old?btn(T('Yenile','Renew'),()=>renew(g),{key:'renew-'+g.id}):verify(g.id,g.label),
         link(drop,()=>dropPermit(g.id,g.label,T('Kanal artık senin erişiminle okunamaz ve yeni mesajların taşınamaz.','The channel can no longer be read with your access, and your new messages cannot be moved.')),{key:'drop-'+g.id}))),
-      ended.map(g=>row(g.id,'out',g.label,endings()[g.flag]||T('İzin kapandı','The permission has ended'),btn(T('Yeniden izin ver','Allow again'),()=>renew(g.source,g.label),{key:'again-'+g.id}))))),
+      ended.map(g=>row(g.id,'out',g.label,endings()[g.flag]||T('İzin kapandı','The permission has ended'),btn(T('Yeniden izin ver','Allow again'),()=>renew(g),{key:'again-'+g.id}))))),
     h('section',{id:'katalog'},h('h2',T('Kanal izni ver','Allow channels')),
       h('p.hint',T('Bir kanalın taşınabilmesi için en az bir üyesinin izin vermesi yeterli. Aktarımı yöneticiler başlatır.','A channel can move once one of its members allows it. Administrators start the transfer.')),
       !S.channels?h('p.quiet',T('Kanallar yükleniyor…','Loading channels…')):[
@@ -148,7 +149,7 @@ function needsBlock(){
   const needs=S.board.needs;
   if(!needs.length)return null;
   return h('section.asked',{key:'needs'},h('h2',T('Senden izin bekleyen kanallar','Channels waiting for your permission')),
-    h('ul.rows',needs.map(n=>h('li',{key:n.entry.id,'data-s':'wait'},mark('wait'),h('div',h('strong',n.entry.label),h('span',T(num(n.n)+' mesajın bu izni bekliyor',num(n.n)+' of your messages '+(n.n===1?'needs':'need')+' this permission'))),
+    h('ul.rows',needs.map(n=>h('li',{key:n.entry.id,'data-s':'wait'},mark('wait'),h('div',h('strong',n.entry.label),h('span',n.n?T(num(n.n)+' mesajın bu izni bekliyor',num(n.n)+' of your messages '+(n.n===1?'needs':'need')+' this permission'):T('Kanalın okunması için senin veya başka bir üyesinin izni gerekiyor','The channel can be read once you or another member allow it again'))),
       h('div.acts',btn(T('İzin ver','Allow'),()=>allowChannels([n]),{key:'need-'+n.entry.id}))))),
     needs.length>1&&btn(T(num(needs.length)+' kanalın hepsine izin ver','Allow all '+num(needs.length)+' channels'),()=>allowChannels(needs),{kind:'main',key:'need-all'}));
 }

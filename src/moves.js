@@ -34,6 +34,8 @@ export const wakeDMs=(db,space,actor)=>db.batch([
 // Private channels wait for the next run, which also knows who is still a member.
 export const arrived=(db,s)=>db.prepare("UPDATE mc_authors SET why='' WHERE actor=? AND why='noclick' AND move IN (SELECT id FROM mc_moves WHERE space=? AND kind='channel' AND priv=0)").bind(s.uid,scopeOf(s)).run();
 const seldom=1800;
+// "Done" is only said of a history that was read within this many seconds. An older one is read once more first.
+const fresh=60;
 
 // --- Slices ---------------------------------------------------------------
 const more=run=>Date.now()<run.end&&run.db.used<850&&meter.http-run.http<8000;
@@ -99,18 +101,24 @@ export async function tally(db,mv){
   await db.prepare('UPDATE mc_moves SET stats=? WHERE id=?').bind(JSON.stringify(sum),mv.id).run();
 }
 async function close(run){
-  const {db,mv,stats}=run,t=now(),sum=await count(db,mv.id);
+  const {db,mv,stats}=run,t=now(),sum=await count(db,mv.id),sending=mv.stage==='send';
   const minutes=(Date.now()-run.began)/60000;
   sum.rate=run.sent?Math.round(((stats.rate||run.sent/Math.max(minutes,.05))*2+run.sent/Math.max(minutes,.05))/3):stats.rate||0;
   sum.streak=run.streak||0;
-  if(mv.stage==='send'&&!sum.left&&!mv.code){mv.stage='done';mv.run=0;mv.finished=t}
+  sum.read=run.read||stats.read||0;
+  if(sending&&!sum.left&&!mv.code){
+    // The list of messages is as old as its scan, and people go on writing while it waits or moves.
+    if(t-sum.read>fresh){mv.stage='scan';mv.marker=''}
+    else{mv.stage='done';mv.run=0;mv.finished=t}
+  }
   if(mv.stage==='done'){
     mv.code='';
     say(run,'info','done',J`${label(mv)} · ${T('Bitti · '+sum.ok+' mesaj taşındı','Done · '+plural(sum.ok,'message')+' moved')}${sum.fix?T(' · '+sum.fix+' kontrol bekliyor',' · '+sum.fix+' to check'):''}`);
   }
-  const put=await db.prepare('UPDATE mc_moves SET label=?,priv=?,target=?,target_name=?,roster=?,stage=?,marker=?,run=?,code=?,flag=?,stats=?,fails=?,next=?,finished=?,updated=?,lease=NULL,until=0 WHERE id=? AND lease=?')
-    .bind(mv.label,mv.priv,mv.target,mv.target_name,mv.roster,mv.stage,mv.marker,mv.run,mv.code,mv.code?mv.flag:'',JSON.stringify(sum),mv.fails,mv.next,mv.finished,t,mv.id,run.lease).run();
-  if(put.meta.changes===1&&mv.stage!=='scan')await countAuthors(run);
+  // Once a transfer that somebody started is complete, "get new messages" moves them without another start.
+  const put=await db.prepare("UPDATE mc_moves SET label=?,priv=?,target=?,target_name=?,roster=?,stage=?,marker=?,run=?,code=?,flag=?,stats=?,fails=?,next=?,finished=?,updated=?,goal=CASE WHEN ?='done' AND started IS NOT NULL THEN 'send' ELSE goal END,lease=NULL,until=0 WHERE id=? AND lease=?")
+    .bind(mv.label,mv.priv,mv.target,mv.target_name,mv.roster,mv.stage,mv.marker,mv.run,mv.code,mv.code?mv.flag:'',JSON.stringify(sum),mv.fails,mv.next,mv.finished,t,mv.stage,mv.id,run.lease).run();
+  if(put.meta.changes===1&&(sending||mv.stage!=='scan'))await countAuthors(run);
   if(run.sent)await db.prepare('INSERT INTO mc_hours(space,hour,sent) VALUES(?,?,?) ON CONFLICT(space,hour) DO UPDATE SET sent=sent+excluded.sent').bind(mv.space,Math.floor(t/3600),run.sent).run();
   await record(db,mv.space,run.events);
 }
@@ -123,17 +131,20 @@ async function countAuthors(run){
 }
 
 // --- Reading side ---------------------------------------------------------
-// Any valid permission for the channel can read it. If one stops working, the next one takes over.
+// Any permission under the current terms can read the channel. If one stops working, the next one takes over.
+// One from 2.x ends at its approval. It still lets its author's own messages go, but read with it, a channel would look
+// complete without everything that was written later.
 async function openReader(run){
   const {env,db,mv}=run,private_=isDM(mv),lang=messageLanguage(env);
   const rows=(await db.prepare('SELECT * FROM mc_jobs WHERE space=? AND source=? AND secret IS NOT NULL AND expiry>?'+(private_?' AND actor=?':'')+' ORDER BY terms DESC,expiry DESC')
     .bind(mv.space,private_?dmSource:mv.source,now(),...(private_?[mv.actor]:[])).all()).results;
   const boss=ownerEmail(env),grants=[];
   for(const row of rows)try{grants.push({row,x:await openGrant(env,row)})}catch{}
-  grants.sort((a,b)=>Number(b.x.email===boss)-Number(a.x.email===boss)||b.row.terms-a.row.terms||b.row.expiry-a.row.expiry);
+  grants.sort((a,b)=>Number(b.x.email===boss)-Number(a.x.email===boss)||b.row.expiry-a.row.expiry);
   run.grants=grants;
+  const readers=grants.filter(g=>g.row.terms>=2);
   let trouble='';
-  for(const g of grants){
+  for(const g of readers){
     try{
       if(g.x.rot)await hydrateSlack(env,g.x,g.row.id);
       await sameClickUp(g.x);
@@ -152,7 +163,7 @@ async function openReader(run){
         run.entry=entry;run.place=place;run.owner=place.owner;
         run.source={people:dir.names,bots:dir.bots,lang,self:entry.self,origin:place.mode==='vault'&&entry.group||entry.group&&place.ids.length===2?entry.label:''};
       }
-      run.s={...g.x,grant:g.row.id};run.cutoff=g.row.terms>=2?'':g.row.cutoff;
+      run.s={...g.x,grant:g.row.id};
       return;
     }catch(e){
       if(!(e instanceof Stop)||e.wait||e.hold||e.transient||e.again)throw e;
@@ -160,7 +171,10 @@ async function openReader(run){
       say(run,'warn','login',J`${label(mv)} · ${T('Okuma izni kullanılamadı','A reading permission could not be used')} · ${e.detail||e.code||e.text}`);
     }
   }
-  hold('reader',private_?T('DM aktarım iznin bitti veya kaldırıldı. Yeniden başlat.','Your permission to move direct messages expired or was withdrawn. Start again.'):grants.length?J`${T('Kanalı okuyabilen izin kalmadı.','No permission is left that can read the channel.')} ${trouble}`
+  // Whoever reads next begins with a new scan. It goes from the newest message back, and more may have come in by then.
+  mv.stage='scan';mv.marker='';
+  hold('reader',private_?T('DM aktarım iznin bitti veya kaldırıldı. Yeniden başlat.','Your permission to move direct messages expired or was withdrawn. Start again.'):readers.length?J`${T('Kanalı okuyabilen izin kalmadı.','No permission is left that can read the channel.')} ${trouble}`
+    :grants.length?T('Bu kanalın izni eski koşullarla verilmiş, onaydan sonra yazılanları kapsamıyor. Bir üye iznini yenileyince sürer.','This channel was allowed under earlier terms, which do not cover what was written after the approval. It continues once a member renews the permission.')
     :T('Bu kanal için geçerli izin yok. Bir üye yeniden izin vermeli.','There is no valid permission for this channel. A member has to allow it again.'),{again:seldom});
 }
 const identities=new Map();
@@ -195,11 +209,11 @@ async function scan(run){
   const {db,mv,s}=run;
   while(more(run)){
     let parent='';
-    const p={channel:mv.source,limit:200,...(run.cutoff?{latest:run.cutoff}:{})};
+    const p={channel:mv.source,limit:200};
     if(mv.stage==='threads'){
       const t=await db.prepare('SELECT ts,marker FROM mc_replies WHERE move=? AND open=1 ORDER BY ts LIMIT 1').bind(mv.id).first();
       if(!t){
-        mv.stage='send';mv.marker='';
+        mv.stage='send';mv.marker='';run.read=now();
         const n=await db.prepare("SELECT COUNT(*) n,COALESCE(SUM(state='new'),0) rest FROM mc_items WHERE move=?").bind(mv.id).first();
         say(run,'info','scan',J`${label(mv)} · ${T('Tarama bitti · '+n.n+' kayıt, '+n.rest+' taşınacak','Scan finished · '+plural(n.n,'record')+', '+n.rest+' to move')}`);
         if(!n.rest){mv.stage='done';mv.run=0;mv.finished=now()}
@@ -224,7 +238,7 @@ async function scan(run){
 }
 async function enqueue(run,messages,parent,next){
   const {db,mv,dir,source,opts}=run,rows=[],threads=[],authors=new Map();
-  const list=messages.filter(m=>stamp(m.ts)&&m.ts!==parent&&(!run.cutoff||m.ts<run.cutoff));
+  const list=messages.filter(m=>stamp(m.ts)&&m.ts!==parent);
   const keys=await Promise.all(list.map(m=>receiptKey(run.owner,m.ts)));
   const known=new Map((await db.prepare('SELECT k,state FROM sent WHERE k IN (SELECT value FROM json_each(?))').bind(JSON.stringify(keys)).all()).results.map(r=>[r.k,r.state]));
   list.forEach((m,i)=>{
@@ -518,7 +532,7 @@ export async function runOne(env,s,all,id,ms){
 }
 
 // --- Buttons --------------------------------------------------------------
-// Continue with messages that were put back in line, without reading the history again.
+// Continue with messages that were put back in line. The history is only read again after them.
 export const requeue=(db,id)=>db.prepare("UPDATE mc_moves SET updated=?,goal='send',run=1,next=0,code='',fails=0,flag='',stage=CASE WHEN stage='done' THEN 'send' ELSE stage END WHERE id=?").bind(now(),id).run();
 export async function moveFor(db,s,id,isAdmin){
   check(recordID(id),T('Geçersiz kayıt.','Not a valid record.'));
@@ -533,7 +547,8 @@ export async function control(env,s,input,isAdmin){
   switch(input.op){
     case 'start':
       check(mv.stage!=='out',T('Önce kanalı kapsama al.','Include the channel first.'));
-      await set("goal='send',run=1,next=0,code='',fails=0,started=COALESCE(started,?),started_by=?,stage=CASE WHEN stage='done' THEN 'scan' ELSE stage END",t,s.uid);
+      // A scan that was interrupted begins again at the top, for the same reason as with a new reader.
+      await set("goal='send',run=1,next=0,code='',fails=0,marker='',started=COALESCE(started,?),started_by=?,stage=CASE WHEN stage='send' THEN stage ELSE 'scan' END",t,s.uid);
       return note(T('Aktarım başlatıldı','Transfer started'));
     case 'pause':
       await set("run=0,lease=NULL,until=0,code='paused',flag=''");

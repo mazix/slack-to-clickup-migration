@@ -1,6 +1,6 @@
 {
   "name": "slack-to-clickup-migration",
-  "version": "3.2.0",
+  "version": "3.2.1",
   "description": "Consent-based Slack to ClickUp Chat migration on Cloudflare Workers and D1",
   "private": true,
   "type": "module",

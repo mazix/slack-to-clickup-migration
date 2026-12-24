@@ -88,7 +88,7 @@ Worker'da **Edit code** ile [worker.js](../worker.js) içeriğini yerleştirip *
 
 1. **Duyurun.** Genel bakış ve Kişiler sekmelerindeki hatırlatma metinlerini kopyalayıp paylaşabilirsiniz. Metin, sayfanın açık olduğu dilde kopyalanır. Taşınan her mesaj ClickUp'ta yeni mesaj sayılır. Çalışanlardan geçiş boyunca sohbet bildirimlerini sessize almalarını isteyin.
 2. **Kapsamı tamamlayın.** Kanallar sekmesinin altındaki **Henüz izin verilmemiş kanallar** listesi, Slack'te kalacak kanalları gösterir. Üyesi olduğunuz kanallara kendiniz izin verebilirsiniz. Üyesi olmadığınız özel kanallar, bir üye kanal adlarını paylaşırsa görünür.
-3. **Başlatın.** Taraması biten kanallar **Hazır** görünür. Topluca başlatabilirsiniz. İzni eksik yazarı olan kanal bekler, izin gelince kendiliğinden sürer. Beklemek istemezseniz kanalın ayrıntılarında **İzin vermeyenleri bekleme** seçeneğini açın.
+3. **Başlatın.** Taraması biten kanallar **Hazır** görünür. Topluca başlatabilirsiniz. İzni eksik yazarı olan kanal bekler, izin gelince kendiliğinden sürer. Beklemek istemezseniz kanalın ayrıntılarında **İzin vermeyenleri bekleme** seçeneğini açın. Aktarım bitmeden önce geçmiş bir kez daha okunur, beklerken veya taşınırken yazılanlar da gelir.
 4. **Karar bekleyenleri çözün.** Panel, kendi çözemediği durumları ayrı bir listede ve ne yapılacağıyla birlikte gösterir.
 5. **Slack'i yazmaya kapatın**, ardından Genel bakış'taki **Son eşitleme** ile biten kanallarda yeni mesajları alın. Yalnızca eksikler taşınır. İzinler 7 gün sürdüğü için kapanış tarihini buna göre seçin, süresi dolan izinler yeniden istenir.
 6. **Slack'i kapatmaya hazır mıyız?** listesindeki satırlar tamamlanınca Slack'ten yönetici olarak bir dışa aktarım da alıp saklayın, sonra planı kapatın. Slack planını geçiş bitmeden düşürmeyin, eski mesaj ve dosyalar gizlenir.
@@ -130,13 +130,24 @@ Eksik veya yanlış taşınan bir kanalı baştan taşıyabilirsiniz.
 1. Süren aktarımları durdurun ve önceki `worker.js` ile ayarları saklayın.
 2. Aynı D1 bağlantısını, `SESSION_SECRET` ve `MIGRATION_KEY` değerlerini koruyun. Daha önce taşınmış mesajlar yeniden gönderilmez. Eski sürümün "gönderim sonucu belirsiz" diye bıraktığı mesajlar ClickUp'ta aranır, gerçekten gitmemiş olanlar gönderilir.
 3. `MIGRATION_OWNER` ekleyin, cron'u `* * * * *` yapın, yeni `worker.js` dosyasını yayımlayın.
-4. Herkes bir kez yeniden giriş yapar. Eski kanal izinleri kendi süresi ve koşuluyla geçerlidir, yalnızca onay anına kadar yazılanları kapsar. **İzinler → Yenile** yeni koşullara geçirir.
+4. Herkes bir kez yeniden giriş yapar. Eski kanal izinleri kendi süresi ve koşuluyla geçerlidir, sahibinin onay anına kadar yazdıklarını kapsar. Kanal bu izinle okunmaz, çünkü sonradan yazılanlar eksik kalırdı. Kanal başına bir üyenin izni yenilemesi yeterlidir: **Kanallar** sekmesindeki izin düğmesi veya **İzinler → Yenile**.
 5. **Geri dönüş için** aktarımları duraklatın, önceki `worker.js` dosyasını yayımlayın ve cron'u eski hâline getirin. ClickUp'a ulaşmış mesajlar geri alınmaz.
+
+## 3.x sürümleri arasında yükseltme
+
+Yeni `worker.js` içeriğini **Edit code** ile yerleştirip **Deploy** seçin. Ayarlar, D1 ve cron aynı kalır, kimsenin yeniden giriş yapması gerekmez.
+
+3.2.1, daha önce eski koşullu (2.x) izinle okunmuş olabilecek kanalları ilk açılışta bir kez baştan okur.
+
+- Süren aktarımlar birkaç dakika sonra kendiliğinden devam eder.
+- Bitmiş bir kanalda eksik mesaj çıkarsa kanal **Hazır** görünür, siz başlatırsınız. Çıkmazsa yeniden **Bitti** olur.
+- Yalnızca eski izni olan kanallar **İzin bekliyor** görünür. Erişiminiz olanlara Genel bakış'tan veya **Kanallar** sekmesinden topluca izin verebilirsiniz. Diğerleri için daha önce izin vermiş üyelerden kendi sayfalarında istenir, kim olduklarını geçiş sorumlusu **Kişiler** sekmesinde görür.
 
 ## Sorun giderme
 
 - **redirect_uri hatası:** İki uygulamanın adreslerini `APP_ORIGIN` ve doğru `/callback/...` yoluyla birebir karşılaştırın.
 - **İzin bekleniyor:** Kanalın ayrıntılarında kimin beklendiği yazar. Giriş yapmak tek başına izin vermez.
+- **İzni eski koşullarla verilmiş:** 2.x'te verilen izin onaydan sonra yazılanları kapsamaz, bu yüzden kanal okunmaz. Kanala erişiminiz varsa satırdaki **Kanala izin ver** yeterlidir. Yoksa daha önce izin vermiş bir üyesi yenilemelidir, **Kişiler** sekmesinden hatırlatabilirsiniz.
 - **Hedefi seç:** ClickUp'ta aynı adda birden fazla kanal, farklı gizlilikte bir kanal veya göremediğiniz bir kanal vardır. Doğru hedefi ayrıntılardan seçin.
 - **ClickUp'taki kanalı silinmiş:** Daha önce taşınan mesajlar kanalla birlikte silinmiştir. [Baştan taşıyın](#bir-kanalı-baştan-taşıma) veya kapsam dışına alın. **Yeni mesajları al** ve **Geçmişi yeniden tara** daha önce gönderilenleri yeniden göndermez.
 - **Art arda 8 mesaj taşınamadı:** Aktarım güvenlik için durur. Kontrol listesinde nedeni görün, düzeltince sürdürün.

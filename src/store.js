@@ -35,9 +35,9 @@ const ready=new WeakSet();
 export async function init(db){
   const raw=db.raw??db;
   if(ready.has(raw))return;
-  let current;
-  try{current=(await db.prepare("SELECT v FROM mc_meta WHERE k='schema'").first())?.v}catch{}
-  if(current!==schema){
+  let known={};
+  try{known=Object.fromEntries((await db.prepare("SELECT k,v FROM mc_meta WHERE k IN ('schema','reread')").all()).results.map(r=>[r.k,r.v]))}catch{}
+  if(known.schema!==schema){
     await db.batch(['CREATE TABLE IF NOT EXISTS mc_meta(k TEXT PRIMARY KEY,v TEXT NOT NULL)',...tables].map(sql=>db.prepare(sql)));
     // Permissions given before 3.0 keep their original, narrower terms.
     await db.prepare('ALTER TABLE mc_jobs ADD COLUMN terms INTEGER NOT NULL DEFAULT 1').run().catch(e=>{if(!/duplicate column/i.test(String(e?.message)))throw e});
@@ -51,7 +51,23 @@ export async function init(db){
       ...['mc_queue','mc_author_rows','mc_author_scan','mc_author_checks','mc_create'].map(name=>db.prepare('DROP TABLE IF EXISTS '+name))
     ]);
   }
+  if(!known.reread)await reread(db);
   ready.add(raw);
+}
+// Up to 3.2.0 a permission from 2.x could read a whole channel although it ends at its approval. What was written later is
+// missing there, and nothing says so. Those channels are read once more from the start. A finished one is only checked:
+// an administrator starts what turns up. The two minutes let a run of the release before this one end first.
+async function reread(db){
+  const old="EXISTS(SELECT 1 FROM mc_jobs j WHERE j.space=m.space AND j.source=m.source AND j.terms<2)",once="NOT EXISTS(SELECT 1 FROM mc_meta WHERE k='reread')";
+  await db.batch([
+    // A thread has been read when its last reply is on record.
+    db.prepare(`UPDATE mc_replies SET open=1,marker='' WHERE ${once} AND move IN (SELECT id FROM mc_moves m WHERE kind='channel' AND ${old})
+      AND (open=1 OR NOT EXISTS(SELECT 1 FROM mc_items i WHERE i.move=mc_replies.move AND i.ts=mc_replies.latest))`),
+    db.prepare(`UPDATE mc_moves AS m SET stage='scan',marker='',lease=NULL,until=0,next=?,goal=CASE stage WHEN 'done' THEN 'scan' ELSE goal END,
+      run=CASE WHEN code='ready' OR stage='done' AND code='' THEN 1 ELSE run END,code=CASE code WHEN 'ready' THEN '' ELSE code END
+      WHERE ${once} AND kind='channel' AND stage!='out' AND ${old}`).bind(now()+120),
+    db.prepare("INSERT OR IGNORE INTO mc_meta(k,v) VALUES('reread','1')")
+  ]);
 }
 export const setMeta=(db,k,v)=>db.prepare('INSERT OR REPLACE INTO mc_meta(k,v) VALUES(?,?)').bind(k,String(v)).run();
 export async function getMeta(db,k){return (await db.prepare('SELECT v FROM mc_meta WHERE k=?').bind(k).first())?.v}

@@ -33,7 +33,7 @@ async function look(env,s,mv,id,list){
   return {state:member?'gone':'hidden'};
 }
 // Channels that were moved and then deleted in ClickUp look finished here until someone notices. This is how the
-// panel notices. A stopped transfer stays stopped when its channel returns from the trash.
+// panel notices. When a channel returns from the trash, a stopped transfer stays stopped, but a scan needs nobody to start it.
 const perLook=30;
 export async function findLost(env,s){
   const db=env.DB,space=scopeOf(s),t=now();
@@ -55,7 +55,7 @@ export async function findLost(env,s){
   // Nothing is written over a run or a decision that came in between.
   const put=(mv,set,...a)=>db.prepare('UPDATE mc_moves SET '+set+' WHERE id=? AND until<=? AND updated IS ? AND code=?').bind(...a,mv.id,now(),mv.updated,mv.code);
   await db.batch([...lost.map(mv=>put(mv,"code='lost',flag=?,run=0,next=0",packed(T('ClickUp’taki kanalı silinmiş. Baştan taşı veya kapsam dışına al.','Its ClickUp channel was deleted. Start over or leave it out.')))),
-    ...back.map(mv=>put(mv,"code='',flag=''"))]);
+    ...back.map(mv=>put(mv,"code='',flag='',run=CASE WHEN goal='scan' AND stage IN ('scan','threads') THEN 1 ELSE run END"))]);
   await record(db,space,[...lost.map(mv=>({level:'warn',code:'lost',move:mv.id,text:J`${mv.label} · ${T('ClickUp’taki kanalı silinmiş','Its ClickUp channel was deleted')}`})),
     ...back.map(mv=>({level:'info',code:'back',move:mv.id,text:J`${mv.label} · ${T('ClickUp’taki kanalı yeniden açık','Its ClickUp channel is back')}`}))]);
 }

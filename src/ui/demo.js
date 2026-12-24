@@ -11,7 +11,7 @@ const mail=name=>ascii(name).replace(' ','.')+'@example.org';
 let seq=0;
 const id=()=>(++seq).toString(16).padStart(32,'0'),proof='0'.repeat(64);
 const entry=(source,label,more={})=>({entry:{id:source,label,channel:true,private:false,archived:false,shared:false,...more},proof});
-const stats=(total,ok,more={})=>({total,left:Math.max(0,total-ok-(more.skip||0)-(more.fix||0)),ok,skip:0,fix:0,look:0,why:{},rate:0,streak:0,...more});
+const stats=(total,ok,more={})=>({total,left:Math.max(0,total-ok-(more.skip||0)-(more.fix||0)),ok,skip:0,fix:0,look:0,why:{},rate:0,streak:0,read:0,...more});
 // name in both languages, total, moved, state, extra
 const rows=[
   ['genel','general',8420,8420],['duyurular','announcements',640,640],['ürün-tasarımı','product-design',3910,3910],['müşteri-başarısı','customer-success',5230,5230],['iş-ortakları','partners',1180,1180],['tedarik','procurement',2040,2040],['kalite','quality',1760,1760],

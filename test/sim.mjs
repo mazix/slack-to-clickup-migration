@@ -184,6 +184,15 @@ export function file(w,id,name,mimetype,bytes,extra={}){
 }
 export const png=Uint8Array.from([137,80,78,71,13,10,26,10,0,0,0,0,1,2]);
 export const approval={approved:true,consentVersion:'7d-v2'};
+// Turns permissions into ones given under the 2.x terms, the way an upgraded database holds them: they end at their approval.
+let vault;
+export async function age(w,actor){
+  vault??=await load('openGrant,lockValue,context');
+  for(const j of w.all('SELECT * FROM mc_jobs WHERE secret IS NOT NULL').filter(j=>!actor||j.actor===actor)){
+    const {allowArchive,...x}=await vault.openGrant(w.env,j),old={...j,cutoff:Math.floor(clock.t)+'.000000'};
+    w.db.prepare('UPDATE mc_jobs SET cutoff=?,secret=?,terms=1 WHERE id=?').run(old.cutoff,await vault.lockValue(w.env.MIGRATION_KEY,vault.context(w.env,old),x),j.id);
+  }
+}
 
 function client(w,id){
   const c={cookie:'',async request(path,body,headers={}){

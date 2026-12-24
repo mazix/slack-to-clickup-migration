@@ -2,7 +2,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {world,ts,clock,approval,file,png} from './sim.mjs';
+import {world,ts,clock,approval,file,png,age} from './sim.mjs';
 import {visit} from './dom.mjs';
 
 const read=name=>readFileSync(new URL('../'+name,import.meta.url),'utf8');
@@ -124,6 +124,24 @@ test('the line between the two colours stands where the migration stands',async(
   for(const c of ['#satış','#gizli'])await a.op(c,'start');await w.cron(3);await ui.advance(20000);
   assert.match(ui.text(),/Bütün kanallar ClickUp’ta/);assert.ok(line()<0,'no strip of the old colour is left');assert.equal(all().filter(n=>n.attributes.class==='party').length,1);
   assert.equal(all().find(n=>n.attributes.class==='tile'&&n.attributes['data-s']==='done').textContent,'3Bitti');
+});
+
+test('channels that only have permissions under earlier terms say so, and everyone finds the ones they can allow again',async()=>{
+  const w=office(),a=await w.client('U1').login(),b=await w.client('U2').login();for(const [id,name] of [['C5','ekip'],['C6','plan']]){w.slack[id]={id,name,priv:true,members:['U2']};w.history[id]=[say(1,'U2',name)]}
+  await a.allow('#genel','#satış','#gizli');await b.allow('#genel','#satış','#ekip','#plan');await (await w.client('U3').login()).allow('#genel');await age(w);clock.t+=60;w.history.C2.push({ts:Math.floor(clock.t)+'.000100',user:'U1',text:'sonra'});await w.cron(1);
+  const ui=await visit(a);assert.match(ui.text(),/Kanallar izin bekliyor5 kanal bir üyesinin iznini bekliyor\./);assert.equal(ui.find('button',/^3 kanala izin ver$/).length,2,'at the top and among the own steps');await ui.click(/^3 kanala izin ver$/);
+  // The other two are private channels of someone else.
+  assert.match(ui.text('box'),/3 kanala izin ver.*#genel, #gizli, #satış.*7 gün/);assert.doesNotMatch(ui.text('box'),/ekip|plan/);await ui.click(/^Vazgeç$/,'box');
+  await ui.go('kanallar');await ui.click(/^3 kanala izin ver$/);await ui.click(/^İzin ver$/,'box');assert.match(ui.text('toasts'),/3 kanala izin verildi/);
+  await w.cron(1);await ui.advance(20000);assert.deepEqual(['#genel','#satış','#gizli'].map(l=>w.move(l).code),['ready','ready','ready']);assert.equal(w.move('#satış').stats.left,3);
+  assert.match(ui.text(),/#ekipBu kanalın izni eski koşullarla verilmiş, onaydan sonra yazılanları kapsamıyor\. Bir üye iznini yenileyince sürer\./);assert.equal(ui.find('button',/kanala izin ver$/).length,0);
+  await ui.click(/^Kanala izin ver$/);assert.equal(ui.el('box').open,false);assert.match(ui.text('toasts'),/#ekip kanalına erişimin yok\. Bir üyesinin izin vermesi gerekiyor/);
+  // The owner sees who can help, and Baran is asked on his own page.
+  await ui.go('kisiler');const row=ui.find('tr',/Baran Koç/)[0];assert.match(row.textContent,/2 kanal bekliyor/);row.all().find(n=>n.tag==='button'&&n.textContent==='Hatırlat').fire('click');await ui.settle();assert.match(ui.copied.at(-1),/Şu kanallara izin ver: #ekip, #plan\./);
+  const his=await visit(b);assert.match(his.text(),/2 kanal senin iznini bekliyor: #ekip, #plan/);await his.go('izinler');assert.match(his.text(),/#ekipKanalın okunması için senin veya başka bir üyesinin izni gerekiyor/);
+  assert.match(his.text(),/#ekipEski koşullarla verildi\. Yeni mesajları kapsaması için yenile\. Bir üyenin iznini yenilemesi bekleniyor\. Bitiş/);
+  his.find('li',/^#ekipEski/)[0].all().find(n=>n.tag==='button'&&n.textContent==='Yenile').fire('click');await his.settle();assert.match(his.text('box'),/#ekip için izin ver/);await his.click(/^İzin ver$/,'box');
+  await w.cron(1);assert.deepEqual(['#ekip','#plan'].map(l=>w.move(l).code),['ready','reader']);await his.advance(20000);await his.go('ozet');assert.match(his.text(),/1 kanal senin iznini bekliyor: #plan/);
 });
 
 test('channels deleted in ClickUp are pointed out, and one button moves them again',async()=>{

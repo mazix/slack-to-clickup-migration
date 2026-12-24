@@ -1,4 +1,4 @@
-// Slack → ClickUp Migration Center • Cloudflare Worker (ES module) • 3.2.0
+// Slack → ClickUp Migration Center • Cloudflare Worker (ES module) • 3.2.1
 // Built from src/ by build.mjs. Change the sources, not this file.
 
 // ── core ──────────────────────────────────────────────────────────────────
@@ -190,7 +190,7 @@ async function clickPages(token,path,key,params=''){
 
 // Appearance is independent of the list of identities allowed into the workspace.
 const defaults={"name": "Migration Center", "domain": "", "team": "", "workspace": "", "admins": "", "logo": "", "color": "#5941ce", "language": "tr"};
-const version='3.2.0';
+const version='3.2.1';
 const companyDomain=env=>mail(env.ALLOWED_EMAIL_DOMAIN??defaults.domain);
 const matchesDomain=(email,domain)=>/^[^@\s]+@[^@\s]+$/.test(mail(email))&&mail(email).split('@')[1]===domain;
 const allowed=(env,email)=>matchesDomain(email,companyDomain(env));
@@ -287,9 +287,9 @@ const ready=new WeakSet();
 async function init(db){
   const raw=db.raw??db;
   if(ready.has(raw))return;
-  let current;
-  try{current=(await db.prepare("SELECT v FROM mc_meta WHERE k='schema'").first())?.v}catch{}
-  if(current!==schema){
+  let known={};
+  try{known=Object.fromEntries((await db.prepare("SELECT k,v FROM mc_meta WHERE k IN ('schema','reread')").all()).results.map(r=>[r.k,r.v]))}catch{}
+  if(known.schema!==schema){
     await db.batch(['CREATE TABLE IF NOT EXISTS mc_meta(k TEXT PRIMARY KEY,v TEXT NOT NULL)',...tables].map(sql=>db.prepare(sql)));
     // Permissions given before 3.0 keep their original, narrower terms.
     await db.prepare('ALTER TABLE mc_jobs ADD COLUMN terms INTEGER NOT NULL DEFAULT 1').run().catch(e=>{if(!/duplicate column/i.test(String(e?.message)))throw e});
@@ -303,7 +303,23 @@ async function init(db){
       ...['mc_queue','mc_author_rows','mc_author_scan','mc_author_checks','mc_create'].map(name=>db.prepare('DROP TABLE IF EXISTS '+name))
     ]);
   }
+  if(!known.reread)await reread(db);
   ready.add(raw);
+}
+// Up to 3.2.0 a permission from 2.x could read a whole channel although it ends at its approval. What was written later is
+// missing there, and nothing says so. Those channels are read once more from the start. A finished one is only checked:
+// an administrator starts what turns up. The two minutes let a run of the release before this one end first.
+async function reread(db){
+  const old="EXISTS(SELECT 1 FROM mc_jobs j WHERE j.space=m.space AND j.source=m.source AND j.terms<2)",once="NOT EXISTS(SELECT 1 FROM mc_meta WHERE k='reread')";
+  await db.batch([
+    // A thread has been read when its last reply is on record.
+    db.prepare(`UPDATE mc_replies SET open=1,marker='' WHERE ${once} AND move IN (SELECT id FROM mc_moves m WHERE kind='channel' AND ${old})
+      AND (open=1 OR NOT EXISTS(SELECT 1 FROM mc_items i WHERE i.move=mc_replies.move AND i.ts=mc_replies.latest))`),
+    db.prepare(`UPDATE mc_moves AS m SET stage='scan',marker='',lease=NULL,until=0,next=?,goal=CASE stage WHEN 'done' THEN 'scan' ELSE goal END,
+      run=CASE WHEN code='ready' OR stage='done' AND code='' THEN 1 ELSE run END,code=CASE code WHEN 'ready' THEN '' ELSE code END
+      WHERE ${once} AND kind='channel' AND stage!='out' AND ${old}`).bind(now()+120),
+    db.prepare("INSERT OR IGNORE INTO mc_meta(k,v) VALUES('reread','1')")
+  ]);
 }
 const setMeta=(db,k,v)=>db.prepare('INSERT OR REPLACE INTO mc_meta(k,v) VALUES(?,?)').bind(k,String(v)).run();
 async function getMeta(db,k){return (await db.prepare('SELECT v FROM mc_meta WHERE k=?').bind(k).first())?.v}
@@ -1734,6 +1750,8 @@ const wakeDMs=(db,space,actor)=>db.batch([
 // Private channels wait for the next run, which also knows who is still a member.
 const arrived=(db,s)=>db.prepare("UPDATE mc_authors SET why='' WHERE actor=? AND why='noclick' AND move IN (SELECT id FROM mc_moves WHERE space=? AND kind='channel' AND priv=0)").bind(s.uid,scopeOf(s)).run();
 const seldom=1800;
+// "Done" is only said of a history that was read within this many seconds. An older one is read once more first.
+const fresh=60;
 
 // --- Slices ---------------------------------------------------------------
 const more=run=>Date.now()<run.end&&run.db.used<850&&meter.http-run.http<8000;
@@ -1799,18 +1817,24 @@ async function tally(db,mv){
   await db.prepare('UPDATE mc_moves SET stats=? WHERE id=?').bind(JSON.stringify(sum),mv.id).run();
 }
 async function close(run){
-  const {db,mv,stats}=run,t=now(),sum=await count(db,mv.id);
+  const {db,mv,stats}=run,t=now(),sum=await count(db,mv.id),sending=mv.stage==='send';
   const minutes=(Date.now()-run.began)/60000;
   sum.rate=run.sent?Math.round(((stats.rate||run.sent/Math.max(minutes,.05))*2+run.sent/Math.max(minutes,.05))/3):stats.rate||0;
   sum.streak=run.streak||0;
-  if(mv.stage==='send'&&!sum.left&&!mv.code){mv.stage='done';mv.run=0;mv.finished=t}
+  sum.read=run.read||stats.read||0;
+  if(sending&&!sum.left&&!mv.code){
+    // The list of messages is as old as its scan, and people go on writing while it waits or moves.
+    if(t-sum.read>fresh){mv.stage='scan';mv.marker=''}
+    else{mv.stage='done';mv.run=0;mv.finished=t}
+  }
   if(mv.stage==='done'){
     mv.code='';
     say(run,'info','done',J`${label(mv)} · ${T('Bitti · '+sum.ok+' mesaj taşındı','Done · '+plural(sum.ok,'message')+' moved')}${sum.fix?T(' · '+sum.fix+' kontrol bekliyor',' · '+sum.fix+' to check'):''}`);
   }
-  const put=await db.prepare('UPDATE mc_moves SET label=?,priv=?,target=?,target_name=?,roster=?,stage=?,marker=?,run=?,code=?,flag=?,stats=?,fails=?,next=?,finished=?,updated=?,lease=NULL,until=0 WHERE id=? AND lease=?')
-    .bind(mv.label,mv.priv,mv.target,mv.target_name,mv.roster,mv.stage,mv.marker,mv.run,mv.code,mv.code?mv.flag:'',JSON.stringify(sum),mv.fails,mv.next,mv.finished,t,mv.id,run.lease).run();
-  if(put.meta.changes===1&&mv.stage!=='scan')await countAuthors(run);
+  // Once a transfer that somebody started is complete, "get new messages" moves them without another start.
+  const put=await db.prepare("UPDATE mc_moves SET label=?,priv=?,target=?,target_name=?,roster=?,stage=?,marker=?,run=?,code=?,flag=?,stats=?,fails=?,next=?,finished=?,updated=?,goal=CASE WHEN ?='done' AND started IS NOT NULL THEN 'send' ELSE goal END,lease=NULL,until=0 WHERE id=? AND lease=?")
+    .bind(mv.label,mv.priv,mv.target,mv.target_name,mv.roster,mv.stage,mv.marker,mv.run,mv.code,mv.code?mv.flag:'',JSON.stringify(sum),mv.fails,mv.next,mv.finished,t,mv.stage,mv.id,run.lease).run();
+  if(put.meta.changes===1&&(sending||mv.stage!=='scan'))await countAuthors(run);
   if(run.sent)await db.prepare('INSERT INTO mc_hours(space,hour,sent) VALUES(?,?,?) ON CONFLICT(space,hour) DO UPDATE SET sent=sent+excluded.sent').bind(mv.space,Math.floor(t/3600),run.sent).run();
   await record(db,mv.space,run.events);
 }
@@ -1823,17 +1847,20 @@ async function countAuthors(run){
 }
 
 // --- Reading side ---------------------------------------------------------
-// Any valid permission for the channel can read it. If one stops working, the next one takes over.
+// Any permission under the current terms can read the channel. If one stops working, the next one takes over.
+// One from 2.x ends at its approval. It still lets its author's own messages go, but read with it, a channel would look
+// complete without everything that was written later.
 async function openReader(run){
   const {env,db,mv}=run,private_=isDM(mv),lang=messageLanguage(env);
   const rows=(await db.prepare('SELECT * FROM mc_jobs WHERE space=? AND source=? AND secret IS NOT NULL AND expiry>?'+(private_?' AND actor=?':'')+' ORDER BY terms DESC,expiry DESC')
     .bind(mv.space,private_?dmSource:mv.source,now(),...(private_?[mv.actor]:[])).all()).results;
   const boss=ownerEmail(env),grants=[];
   for(const row of rows)try{grants.push({row,x:await openGrant(env,row)})}catch{}
-  grants.sort((a,b)=>Number(b.x.email===boss)-Number(a.x.email===boss)||b.row.terms-a.row.terms||b.row.expiry-a.row.expiry);
+  grants.sort((a,b)=>Number(b.x.email===boss)-Number(a.x.email===boss)||b.row.expiry-a.row.expiry);
   run.grants=grants;
+  const readers=grants.filter(g=>g.row.terms>=2);
   let trouble='';
-  for(const g of grants){
+  for(const g of readers){
     try{
       if(g.x.rot)await hydrateSlack(env,g.x,g.row.id);
       await sameClickUp(g.x);
@@ -1852,7 +1879,7 @@ async function openReader(run){
         run.entry=entry;run.place=place;run.owner=place.owner;
         run.source={people:dir.names,bots:dir.bots,lang,self:entry.self,origin:place.mode==='vault'&&entry.group||entry.group&&place.ids.length===2?entry.label:''};
       }
-      run.s={...g.x,grant:g.row.id};run.cutoff=g.row.terms>=2?'':g.row.cutoff;
+      run.s={...g.x,grant:g.row.id};
       return;
     }catch(e){
       if(!(e instanceof Stop)||e.wait||e.hold||e.transient||e.again)throw e;
@@ -1860,7 +1887,10 @@ async function openReader(run){
       say(run,'warn','login',J`${label(mv)} · ${T('Okuma izni kullanılamadı','A reading permission could not be used')} · ${e.detail||e.code||e.text}`);
     }
   }
-  hold('reader',private_?T('DM aktarım iznin bitti veya kaldırıldı. Yeniden başlat.','Your permission to move direct messages expired or was withdrawn. Start again.'):grants.length?J`${T('Kanalı okuyabilen izin kalmadı.','No permission is left that can read the channel.')} ${trouble}`
+  // Whoever reads next begins with a new scan. It goes from the newest message back, and more may have come in by then.
+  mv.stage='scan';mv.marker='';
+  hold('reader',private_?T('DM aktarım iznin bitti veya kaldırıldı. Yeniden başlat.','Your permission to move direct messages expired or was withdrawn. Start again.'):readers.length?J`${T('Kanalı okuyabilen izin kalmadı.','No permission is left that can read the channel.')} ${trouble}`
+    :grants.length?T('Bu kanalın izni eski koşullarla verilmiş, onaydan sonra yazılanları kapsamıyor. Bir üye iznini yenileyince sürer.','This channel was allowed under earlier terms, which do not cover what was written after the approval. It continues once a member renews the permission.')
     :T('Bu kanal için geçerli izin yok. Bir üye yeniden izin vermeli.','There is no valid permission for this channel. A member has to allow it again.'),{again:seldom});
 }
 const identities=new Map();
@@ -1895,11 +1925,11 @@ async function scan(run){
   const {db,mv,s}=run;
   while(more(run)){
     let parent='';
-    const p={channel:mv.source,limit:200,...(run.cutoff?{latest:run.cutoff}:{})};
+    const p={channel:mv.source,limit:200};
     if(mv.stage==='threads'){
       const t=await db.prepare('SELECT ts,marker FROM mc_replies WHERE move=? AND open=1 ORDER BY ts LIMIT 1').bind(mv.id).first();
       if(!t){
-        mv.stage='send';mv.marker='';
+        mv.stage='send';mv.marker='';run.read=now();
         const n=await db.prepare("SELECT COUNT(*) n,COALESCE(SUM(state='new'),0) rest FROM mc_items WHERE move=?").bind(mv.id).first();
         say(run,'info','scan',J`${label(mv)} · ${T('Tarama bitti · '+n.n+' kayıt, '+n.rest+' taşınacak','Scan finished · '+plural(n.n,'record')+', '+n.rest+' to move')}`);
         if(!n.rest){mv.stage='done';mv.run=0;mv.finished=now()}
@@ -1924,7 +1954,7 @@ async function scan(run){
 }
 async function enqueue(run,messages,parent,next){
   const {db,mv,dir,source,opts}=run,rows=[],threads=[],authors=new Map();
-  const list=messages.filter(m=>stamp(m.ts)&&m.ts!==parent&&(!run.cutoff||m.ts<run.cutoff));
+  const list=messages.filter(m=>stamp(m.ts)&&m.ts!==parent);
   const keys=await Promise.all(list.map(m=>receiptKey(run.owner,m.ts)));
   const known=new Map((await db.prepare('SELECT k,state FROM sent WHERE k IN (SELECT value FROM json_each(?))').bind(JSON.stringify(keys)).all()).results.map(r=>[r.k,r.state]));
   list.forEach((m,i)=>{
@@ -2218,7 +2248,7 @@ async function runOne(env,s,all,id,ms){
 }
 
 // --- Buttons --------------------------------------------------------------
-// Continue with messages that were put back in line, without reading the history again.
+// Continue with messages that were put back in line. The history is only read again after them.
 const requeue=(db,id)=>db.prepare("UPDATE mc_moves SET updated=?,goal='send',run=1,next=0,code='',fails=0,flag='',stage=CASE WHEN stage='done' THEN 'send' ELSE stage END WHERE id=?").bind(now(),id).run();
 async function moveFor(db,s,id,isAdmin){
   check(recordID(id),T('Geçersiz kayıt.','Not a valid record.'));
@@ -2233,7 +2263,8 @@ async function control(env,s,input,isAdmin){
   switch(input.op){
     case 'start':
       check(mv.stage!=='out',T('Önce kanalı kapsama al.','Include the channel first.'));
-      await set("goal='send',run=1,next=0,code='',fails=0,started=COALESCE(started,?),started_by=?,stage=CASE WHEN stage='done' THEN 'scan' ELSE stage END",t,s.uid);
+      // A scan that was interrupted begins again at the top, for the same reason as with a new reader.
+      await set("goal='send',run=1,next=0,code='',fails=0,marker='',started=COALESCE(started,?),started_by=?,stage=CASE WHEN stage='send' THEN stage ELSE 'scan' END",t,s.uid);
       return note(T('Aktarım başlatıldı','Transfer started'));
     case 'pause':
       await set("run=0,lease=NULL,until=0,code='paused',flag=''");
@@ -2319,7 +2350,7 @@ async function look(env,s,mv,id,list){
   return {state:member?'gone':'hidden'};
 }
 // Channels that were moved and then deleted in ClickUp look finished here until someone notices. This is how the
-// panel notices. A stopped transfer stays stopped when its channel returns from the trash.
+// panel notices. When a channel returns from the trash, a stopped transfer stays stopped, but a scan needs nobody to start it.
 const perLook=30;
 async function findLost(env,s){
   const db=env.DB,space=scopeOf(s),t=now();
@@ -2341,7 +2372,7 @@ async function findLost(env,s){
   // Nothing is written over a run or a decision that came in between.
   const put=(mv,set,...a)=>db.prepare('UPDATE mc_moves SET '+set+' WHERE id=? AND until<=? AND updated IS ? AND code=?').bind(...a,mv.id,now(),mv.updated,mv.code);
   await db.batch([...lost.map(mv=>put(mv,"code='lost',flag=?,run=0,next=0",packed(T('ClickUp’taki kanalı silinmiş. Baştan taşı veya kapsam dışına al.','Its ClickUp channel was deleted. Start over or leave it out.')))),
-    ...back.map(mv=>put(mv,"code='',flag=''"))]);
+    ...back.map(mv=>put(mv,"code='',flag='',run=CASE WHEN goal='scan' AND stage IN ('scan','threads') THEN 1 ELSE run END"))]);
   await record(db,space,[...lost.map(mv=>({level:'warn',code:'lost',move:mv.id,text:J`${mv.label} · ${T('ClickUp’taki kanalı silinmiş','Its ClickUp channel was deleted')}`})),
     ...back.map(mv=>({level:'info',code:'back',move:mv.id,text:J`${mv.label} · ${T('ClickUp’taki kanalı yeniden açık','Its ClickUp channel is back')}`}))]);
 }
@@ -2411,7 +2442,7 @@ async function moveDMs(env,s,input){
   for(const e of entries){
     const kind=e.self?'self':e.group?'group':'dm';
     const mv=await ensureMove(env.DB,{space:scopeOf(s),kind,source:e.id,actor:s.uid,label:e.label,priv:1},'send');
-    await env.DB.prepare("UPDATE mc_moves SET label=?,goal='send',run=1,next=0,code='',fails=0,flag='',opts=?,started=COALESCE(started,?),started_by=?,stage=CASE WHEN stage='done' THEN 'scan' ELSE stage END WHERE id=? AND until<=?")
+    await env.DB.prepare("UPDATE mc_moves SET label=?,goal='send',run=1,next=0,code='',fails=0,flag='',opts=?,started=COALESCE(started,?),started_by=?,marker='',stage=CASE WHEN stage='send' THEN stage ELSE 'scan' END WHERE id=? AND until<=?")
       .bind(e.label,JSON.stringify({archive:input.archive===true}),now(),s.uid,mv.id,now()).run();
   }
   await audit(env.DB,scopeOf(s),s.uid,J`${T(entries.length+' özel sohbet için aktarım başlatıldı','Transfer started for '+plural(entries.length,'private conversation'))}${input.archive===true?T(' · izin vermeyenler arşiv olarak',' · people without permission through the archive'):''}`);
@@ -2497,6 +2528,12 @@ async function settlePicked(env,s,input){
 
 // A channel permission covers an author when it is active, matches the channel's visibility and reaches the last message.
 const covered="EXISTS(SELECT 1 FROM mc_jobs g WHERE g.space=m.space AND g.source=m.source AND g.actor=a.actor AND g.priv=m.priv AND g.secret IS NOT NULL AND g.expiry>? AND (g.terms>=2 OR g.cutoff>a.last))";
+// Who is asked to allow a channel: authors whose waiting messages no permission covers and, once nobody's permission can
+// read the channel, everyone whose own ran out or was given under earlier terms. Whoever withdrew theirs is left alone.
+const mustAllow=one=>`(SELECT a.actor,m.source,m.label,m.priv,a.pending FROM mc_authors a JOIN mc_moves m ON m.id=a.move
+    WHERE m.space=?${one?' AND a.actor=?':''} AND m.kind='channel' AND m.stage!='out' AND a.pending>0 AND a.why='' AND NOT ${covered}
+  UNION ALL SELECT g.actor,m.source,m.label,m.priv,0 FROM mc_jobs g JOIN mc_moves m ON m.space=g.space AND m.source=g.source
+    WHERE g.space=?${one?' AND g.actor=?':''} AND m.kind='channel' AND m.code='reader' AND (g.flag='expired' OR g.secret IS NOT NULL AND (g.terms<2 OR g.expiry<=?)))`;
 const view=m=>({id:m.id,kind:m.kind,source:m.source,label:m.label,priv:!!m.priv,target:m.target_name||'',stage:m.stage,goal:m.goal,run:!!m.run,busy:m.until>now(),code:m.code,flag:unpacked(m.flag),next:m.next,
   stats:JSON.parse(m.stats),opts:JSON.parse(m.opts),started:m.started,updated:m.updated,finished:m.finished});
 // "full" adds the authors of every channel. An open page polls without them and keeps the last list.
@@ -2505,7 +2542,7 @@ async function board(env,s,full=true){
   const [jobs,moves,needs,authors,index,hours]=(await db.batch([
     db.prepare('SELECT id,source,label,priv,expiry,terms,flag,updated,secret IS NOT NULL AND expiry>? AS active FROM mc_jobs WHERE space=? AND actor=? AND (secret IS NOT NULL OR updated>?) ORDER BY updated DESC').bind(t,space,s.uid,t-WEEK),
     db.prepare("SELECT * FROM mc_moves m WHERE space=? AND (actor=? OR kind='channel' AND (?=1 OR EXISTS(SELECT 1 FROM mc_jobs g WHERE g.space=m.space AND g.source=m.source AND g.actor=? AND g.secret IS NOT NULL AND g.expiry>?))) ORDER BY label").bind(space,s.uid,Number(isAdmin),s.uid,t),
-    db.prepare("SELECT m.source,m.label,m.priv,a.pending FROM mc_authors a JOIN mc_moves m ON m.id=a.move WHERE m.space=? AND m.kind='channel' AND m.stage!='out' AND a.actor=? AND a.pending>0 AND a.why='' AND NOT "+covered+' ORDER BY m.label').bind(space,s.uid,t),
+    db.prepare('SELECT source,label,priv,MAX(pending) pending FROM '+mustAllow(true)+' GROUP BY source ORDER BY label').bind(space,s.uid,t,space,s.uid,t),
     db.prepare("SELECT a.move,a.actor,a.label,a.why,a.pending,"+covered+" AS granted FROM mc_authors a JOIN mc_moves m ON m.id=a.move WHERE m.space=? AND m.kind='channel' AND a.pending>0 AND ?=1 ORDER BY a.pending DESC").bind(t,space,Number(isAdmin&&full)),
     db.prepare('SELECT items,seen FROM mc_index WHERE space=? AND actor=? AND seen>?').bind(space,s.uid,t-WEEK),
     db.prepare('SELECT hour,sent FROM mc_hours WHERE space=? AND hour>? AND ?=1 ORDER BY hour').bind(space,Math.floor(t/3600)-48,Number(isAdmin))
@@ -2516,10 +2553,10 @@ async function board(env,s,full=true){
     by.get(a.move).push({name:a.label,n:a.pending,why:a.why,state:a.why==='bot'?'bot':a.why?'archive':a.granted?'ok':'wait'});
   }
   const mine=jobs.filter(j=>j.source!==dmSource),progress=new Map(moves.filter(m=>m.kind==='channel').map(m=>[m.source,view(m)]));
-  const asked=await signEntries(s,needs.map(n=>({id:n.source,label:n.label,channel:true,private:!!n.priv,archived:false,shared:false})));
+  const wanted=await signEntries(s,needs.map(n=>({id:n.source,label:n.label,channel:true,private:!!n.priv,archived:false,shared:false})));
   return {now:t,full,admin:isAdmin,owner:isOwner,ownerSet:!!ownerEmail(env),
     grants:mine.map(j=>({id:j.id,source:j.source,label:j.label,priv:!!j.priv,expiry:j.expiry,active:!!j.active,old:j.terms<2,flag:j.flag,move:j.active&&progress.has(j.source)?brief(progress.get(j.source)):null})),
-    needs:asked.map((x,i)=>({...x,n:needs[i].pending})),
+    needs:wanted.map((x,i)=>({...x,n:needs[i].pending})),
     dm:jobs.find(j=>j.source===dmSource&&j.active)||null,
     dms:moves.filter(m=>m.kind!=='channel').map(m=>({...view(m),vault:!!JSON.parse(m.roster||'{}').vault})),
     channels:isAdmin?moves.filter(m=>m.kind==='channel').map(m=>({...view(m),authors:by.get(m.id)||[]})):[],
@@ -2534,7 +2571,7 @@ async function people(env,s){
   const [logins,dm,needs,moves]=(await db.batch([
     db.prepare('SELECT actor,MAX(expires) until FROM mc_login WHERE space=? AND expires>? GROUP BY actor').bind(space,t),
     db.prepare('SELECT actor,expires until FROM mc_dm_grants WHERE space=? AND expires>?').bind(space,t),
-    db.prepare("SELECT a.actor,m.label,a.pending FROM mc_authors a JOIN mc_moves m ON m.id=a.move WHERE m.space=? AND m.kind='channel' AND m.stage!='out' AND a.pending>0 AND a.why='' AND NOT "+covered+' ORDER BY a.pending DESC').bind(space,t),
+    db.prepare('SELECT actor,label,MAX(pending) pending FROM '+mustAllow(false)+' GROUP BY actor,source ORDER BY 3 DESC').bind(space,t,space,t),
     db.prepare("SELECT actor,COUNT(*) n,SUM(stage='done') done,SUM(COALESCE(json_extract(stats,'$.ok'),0)) ok,SUM(COALESCE(json_extract(stats,'$.left'),0)) rest,SUM(COALESCE(json_extract(stats,'$.fix'),0)) fix FROM mc_moves WHERE space=? AND kind!='channel' GROUP BY actor").bind(space)
   ])).map(r=>r.results);
   const map=rows=>new Map(rows.map(r=>[r.actor,r])),a=map(logins),b=map(dm),c=map(moves),want=new Map();
@@ -3564,16 +3601,17 @@ async function catalog(){
   draw();
   return S.channels;
 }
-async function renew(sourceID,label){
-  const hit=(await catalog()).find(x=>x.entry.id===sourceID);
-  if(!hit)throw Error(T(label+' kanalına erişimin yok. Bir üyesinin izin vermesi gerekiyor.','You have no access to '+label+'. One of its members has to allow it.'));
-  await allowChannels([hit]);
+// Channels whose permission ended or was given under earlier terms. The ones this person cannot see stay with their members.
+async function renew(...wanted){
+  const known=await catalog(),hits=wanted.map(w=>known.find(x=>x.entry.id===w.source)).filter(Boolean),names=list(wanted.map(w=>w.label));
+  if(!hits.length)throw Error(T(names+' kanalına erişimin yok. Bir üyesinin izin vermesi gerekiyor.','You have no access to '+names+'. One of its members has to allow it.'));
+  await allowChannels(hits);
 }
 // Progress of a channel this person allowed: only its state and how far it is.
 const progressOf=m=>phase({goal:m.code==='ready'?'scan':'send',next:0,...m});
 const stateOf=m=>{
   const p=progressOf(m);
-  return p.key==='wait'?T('Diğer yazarların izni bekleniyor','Waiting for the permission of other authors'):p.key==='stop'?T('Yöneticinin kararı bekleniyor','Waiting for an administrator’s decision')
+  return p.key==='wait'?m.code==='reader'?T('Bir üyenin iznini yenilemesi bekleniyor','Waiting for a member to renew the permission'):T('Diğer yazarların izni bekleniyor','Waiting for the permission of other authors'):p.key==='stop'?T('Yöneticinin kararı bekleniyor','Waiting for an administrator’s decision')
     :p.key==='ready'?T('Yönetici başlatacak','An administrator will start it'):p.key==='move'?T('Taşınıyor, ','Moving, ')+percent(share(m)):p.text;
 };
 const until=t=>T('Bitiş '+when(t)+', '+span(t-now())+' kaldı','Ends '+when(t)+', '+span(t-now())+' left');
@@ -3592,9 +3630,9 @@ function permitsView(){
       b.dm&&row('job',true,T('Sohbet aktarımı','Moving your conversations'),until(b.dm.expiry),verify(b.dm.id,talks),
         link(drop,()=>dropPermit(b.dm.id,talks,T('Süren sohbet aktarımların durur.','Transfers of your conversations that are still running will stop.')),{key:'drop-job'})),
       active.map(g=>row(g.id,g.old?'wait':g.move?progressOf(g.move).key:'ready',g.label,(g.old?T('Eski koşullarla verildi. Yeni mesajları kapsaması için yenile. ','Given under earlier terms. Renew it to cover new messages. '):'')+(g.move?stateOf(g.move)+'. ':'')+until(g.expiry),
-        g.old?btn(T('Yenile','Renew'),()=>renew(g.source,g.label),{key:'renew-'+g.id}):verify(g.id,g.label),
+        g.old?btn(T('Yenile','Renew'),()=>renew(g),{key:'renew-'+g.id}):verify(g.id,g.label),
         link(drop,()=>dropPermit(g.id,g.label,T('Kanal artık senin erişiminle okunamaz ve yeni mesajların taşınamaz.','The channel can no longer be read with your access, and your new messages cannot be moved.')),{key:'drop-'+g.id}))),
-      ended.map(g=>row(g.id,'out',g.label,endings()[g.flag]||T('İzin kapandı','The permission has ended'),btn(T('Yeniden izin ver','Allow again'),()=>renew(g.source,g.label),{key:'again-'+g.id}))))),
+      ended.map(g=>row(g.id,'out',g.label,endings()[g.flag]||T('İzin kapandı','The permission has ended'),btn(T('Yeniden izin ver','Allow again'),()=>renew(g),{key:'again-'+g.id}))))),
     h('section',{id:'katalog'},h('h2',T('Kanal izni ver','Allow channels')),
       h('p.hint',T('Bir kanalın taşınabilmesi için en az bir üyesinin izin vermesi yeterli. Aktarımı yöneticiler başlatır.','A channel can move once one of its members allows it. Administrators start the transfer.')),
       !S.channels?h('p.quiet',T('Kanallar yükleniyor…','Loading channels…')):[
@@ -3616,7 +3654,7 @@ function needsBlock(){
   const needs=S.board.needs;
   if(!needs.length)return null;
   return h('section.asked',{key:'needs'},h('h2',T('Senden izin bekleyen kanallar','Channels waiting for your permission')),
-    h('ul.rows',needs.map(n=>h('li',{key:n.entry.id,'data-s':'wait'},mark('wait'),h('div',h('strong',n.entry.label),h('span',T(num(n.n)+' mesajın bu izni bekliyor',num(n.n)+' of your messages '+(n.n===1?'needs':'need')+' this permission'))),
+    h('ul.rows',needs.map(n=>h('li',{key:n.entry.id,'data-s':'wait'},mark('wait'),h('div',h('strong',n.entry.label),h('span',n.n?T(num(n.n)+' mesajın bu izni bekliyor',num(n.n)+' of your messages '+(n.n===1?'needs':'need')+' this permission'):T('Kanalın okunması için senin veya başka bir üyesinin izni gerekiyor','The channel can be read once you or another member allow it again'))),
       h('div.acts',btn(T('İzin ver','Allow'),()=>allowChannels([n]),{key:'need-'+n.entry.id}))))),
     needs.length>1&&btn(T(num(needs.length)+' kanalın hepsine izin ver','Allow all '+num(needs.length)+' channels'),()=>allowChannels(needs),{kind:'main',key:'need-all'}));
 }
@@ -3861,9 +3899,11 @@ function nextStep(m){
   if(m.code==='target')return btn(pickText(),()=>pickTarget(m),key('target'));
   if(m.code==='guests')return btn(T('Onayla','Approve'),()=>setOption(m,'guests',true),key('guests'));
   if(m.code==='breaker'&&S.me.owner)return btn(T('Nedenleri gör','See the reasons'),()=>showIssues(m),key('issues'));
-  if(m.code==='reader'||m.code==='archive')return btn(T('Kanala izin ver','Allow channel'),()=>renew(m.source,m.label),key('renew'));
+  if(locked(m))return btn(T('Kanala izin ver','Allow channel'),()=>renew(m),key('renew'));
   return go(T('Yeniden dene','Try again'));
 }
+const locked=m=>m.code==='reader'||m.code==='archive';   // waits for any one member, not for a certain author
+const openToMe=m=>locked(m)&&(!m.priv||S.board.needs.some(n=>n.entry.id===m.source));   // a private one may belong to others
 const groups={'':()=>true,act:m=>['stop','look'].includes(m.phase.key),wait:m=>m.phase.key==='wait',ready:m=>m.phase.key==='ready',move:m=>['move','scan','paused'].includes(m.phase.key),done:m=>['done','look'].includes(m.phase.key),out:m=>m.phase.key==='out'};
 const groupOf={scan:'move',ready:'ready',wait:'wait',stop:'act',paused:'move',move:'move',look:'act',done:'done',out:'out'};
 function progress(m){
@@ -3905,16 +3945,17 @@ function channelMore(m){
 }
 function channelsView(){
   const all=channels(),state=S.find.state||'',seen=all.filter(m=>groups[state](m)&&matches(m.label,S.find.channel)),n=k=>all.filter(groups[k]).length;
-  const ready=seen.filter(groups.ready),done=seen.filter(m=>m.phase.key==='done'),waiting=seen.filter(m=>m.code==='perm'),going=seen.filter(m=>m.run&&['move','scan'].includes(m.phase.key)),held=seen.filter(m=>m.phase.key==='paused'),lost=seen.filter(m=>m.code==='lost');
+  const ready=seen.filter(groups.ready),done=seen.filter(m=>m.phase.key==='done'),waiting=seen.filter(m=>m.code==='perm'),shut=seen.filter(openToMe),going=seen.filter(m=>m.run&&['move','scan'].includes(m.phase.key)),held=seen.filter(m=>m.phase.key==='paused'),lost=seen.filter(m=>m.code==='lost');
   const forAll=(moves,op,extra,many)=>async()=>{await each(moves,m=>api('move',{id:m.id,op,...extra}),m=>m.label,many);await refresh()};
   const labels=[['',T('Tümü','All')],['act',T('Karar bekleyen','Needs a decision')],['wait',T('İzin bekleyen','Needs permission')],['ready',T('Hazır','Ready')],['move',T('Süren','Running')],['done',T('Biten','Done')],['out',T('Kapsam dışı','Left out')]];
   return [stage(T('Kanallar','Channels'),T('Bir üye izin verdiğinde kanal burada belirir ve geçmişi taranır. Tarama bitince aktarımı sen başlatırsın.','A channel appears here once a member allows it, and its history is scanned. When the scan is finished, you start the transfer.')),
     h('section',
       h('div.tools',search('channel',T('Kanal ara','Search channels')),segments(T('Durum','State'),state,labels.filter(([k])=>!k||n(k)||k===state).map(([k,t])=>[k,t,n(k),k==='act'?'stop':k||null]),v=>{S.find.state=v})),
-      (lost.length>1||ready.length>1||waiting.length>1||state==='done'&&done.length>1||state==='move'&&going.length+held.length>1)&&h('div.bulk',
+      (lost.length>1||ready.length>1||waiting.length>1||shut.length>1||state==='done'&&done.length>1||state==='move'&&going.length+held.length>1)&&h('div.bulk',
         state==='move'&&going.length>1&&btn(T('Süren '+num(going.length)+' aktarımı duraklat','Pause '+num(going.length)+' running transfers'),forAll(going,'pause',{},done=>T(num(done)+' aktarım duraklatıldı',some(done,'transfer')+' paused')),{key:'pause-all'}),
         state==='move'&&held.length>1&&btn(T('Duraklatılan '+num(held.length)+' aktarımı sürdür','Continue '+num(held.length)+' paused transfers'),forAll(held,'start',{confirmed:true},done=>T(num(done)+' aktarım sürüyor',some(done,'transfer')+' running')),{key:'resume-all'}),
         lost.length>1&&btn(overAll(lost.length),()=>startOver(lost),{kind:'main',key:'over-all'}),
+        shut.length>1&&btn(allowText(shut.length),()=>renew(...shut),{kind:'main',key:'renew-all'}),
         ready.length>1&&btn(startAll(ready.length),()=>startMoves(ready),{kind:'main',key:'start-all'}),
         waiting.length>1&&btn(T('İzin bekleyenlere hatırlatma kopyala','Copy a reminder for missing permissions'),()=>askAuthors(waiting),{key:'ask-all'}),
         state==='done'&&done.length>1&&btn(T('Bitenlerde yeni mesajları al','Get new messages in finished channels'),()=>syncMoves(done),{key:'sync-all'})),
@@ -4042,15 +4083,17 @@ function overview(){return S.me.admin?adminOverview():staffOverview()}
 function adminOverview(){
   const all=channels(),inside=all.filter(m=>m.phase.key!=='out'),on=k=>inside.filter(m=>m.phase.key===k),moving=on('move'),done=[...on('done'),...on('look')];
   const total=sum(inside,'total'),left=sum(inside,'left'),pct=total?Math.floor((total-left)/total*100):0,speed=pace(inside),open=sum(moving,'left');
-  const ready=on('ready'),scanning=on('scan'),act=inside.filter(m=>groups.act(m)&&!forOwner(m)),waiting=waitingAuthors(inside.filter(m=>m.code==='perm')),closed=done.length===inside.length&&!on('look').length,lost=inside.filter(m=>m.code==='lost'),own=steps();
+  const ready=on('ready'),scanning=on('scan'),act=inside.filter(m=>groups.act(m)&&!forOwner(m)),waiting=waitingAuthors(inside.filter(m=>m.code==='perm')),closed=done.length===inside.length&&!on('look').length,lost=inside.filter(m=>m.code==='lost'),shut=inside.filter(locked).length,mine=inside.filter(openToMe),own=steps();
   const lead=[
     !inside.length&&T('Bir kanala izin verildiğinde geçmişi taranır, aktarımı sen başlatırsın.','Once a channel is allowed, its history is scanned and you start the transfer.'),
     left>0&&T(num(left)+' mesaj kaldı.',some(left,'message')+' left.'),
+    shut>0&&T(num(shut)+' kanal bir üyesinin iznini bekliyor.',some(shut,'channel')+(shut===1?' waits':' wait')+' for the permission of a member.'),
     moving.length>0&&speed>1&&T('Süren aktarımlar yaklaşık '+span(open/speed*60)+' içinde biter.','Running transfers finish in about '+span(open/speed*60)+'.'),
     scanning.length>0&&T(num(scanning.length)+' kanal hâlâ taranıyor, toplam artabilir.','The total may grow, '+some(scanning.length,'channel')+(scanning.length===1?' is':' are')+' still being scanned.'),
     closed&&inside.length>0&&T('Kanallar tamam. Slack’i kapatmadan önce aşağıdaki listeyi gözden geçir.','The channels are done. Go through the list below before you close Slack.')].filter(Boolean).join(' ');
-  return [stage(!inside.length?T('Geçiş henüz başlamadı','The migration has not started yet'):closed?T('Bütün kanallar ClickUp’ta','All channels are in ClickUp'):total?T('Geçişin %'+pct+suffix(pct)+' tamam','The migration is '+pct+'% done'):T('Kanallar taranıyor','Channels are being scanned'),lead,
+  return [stage(!inside.length?T('Geçiş henüz başlamadı','The migration has not started yet'):closed?T('Bütün kanallar ClickUp’ta','All channels are in ClickUp'):total?T('Geçişin %'+pct+suffix(pct)+' tamam','The migration is '+pct+'% done'):shut&&!scanning.length?T('Kanallar izin bekliyor','Channels are waiting for permission'):T('Kanallar taranıyor','Channels are being scanned'),lead,
       {wide:true,acts:[!inside.length&&h('a.btn.main',{href:'#izinler'},T('Kanal izni ver','Allow channels')),
+        mine.length>0&&btn(mine.length===1?T(mine[0].label+' kanalına izin ver','Allow '+mine[0].label):allowText(mine.length),()=>renew(...mine),{kind:ready.length?'':'main',key:'renew-overview'}),
         ready.length>0&&btn(ready.length===1?T(ready[0].label+' kanalını başlat','Start '+ready[0].label):startAll(ready.length),()=>startMoves(ready),{kind:'main',key:'start-ready'}),
         waiting.size>0&&btn(T('Bekleyen '+num(waiting.size)+' kişiye hatırlatma kopyala','Copy a reminder for '+people(waiting.size)),()=>askAuthors(inside.filter(m=>m.code==='perm')),{key:'ask-overview'})],
       more:[closed&&inside.length>0&&party(),inside.length>0&&crossing(asItems(inside),'channel',x=>{S.open.add(x.id);showChannels(x.phase.key);reveal('c-'+x.id)})]}),

@@ -17,6 +17,7 @@ Move Slack channels, direct messages, group DMs and notes to yourself into Click
 - **Transfers run without a browser.** A cron trigger continues started transfers every minute. An open page adds speed and shows progress live.
 - **Limits are waited out.** The Worker reads ClickUp's quota headers, pauses in time and continues by itself. ClickUp allows 100 requests per minute and token on Free, Unlimited and Business, 1,000 on Business Plus and 10,000 on Enterprise.
 - **One bad message never blocks the rest.** A refused file or message is set aside with its reason, and the migration owner decides later. Eight failures in a row stop the run.
+- **Done means nothing is missing.** Before a transfer is called done, the history is read once more, so messages written while it waited or moved come along. What is written after that is fetched with one button.
 - **Nothing is sent twice.** Every message is claimed in D1 before it is sent. If an answer gets lost, the Worker looks the message up in ClickUp before trying again.
 - **A transfer can start over.** When a channel was deleted in ClickUp, the panel notices and offers to move its whole history once more, one channel or all of them at a time. If the channel is still there, it warns first, because messages would appear twice.
 - **Everything is visible.** The owner sees progress per channel, who still has to act, what needs a decision, messages per hour, an exportable event log and a checklist for closing Slack. No view contains message text.
@@ -40,7 +41,7 @@ Administrators run channel transfers. The person list, the event log, uncovered 
 
 ### Permissions
 
-A permission lasts seven days from approval. It covers existing messages and those written while it is valid. It can be withdrawn at any time, which takes effect before the next message is sent. Signing out does not end it, and signing in again does not extend it. Permissions given in 2.x keep their original terms and cover messages up to their approval.
+A permission lasts seven days from approval. It covers existing messages and those written while it is valid. It can be withdrawn at any time, which takes effect before the next message is sent. Signing out does not end it, and signing in again does not extend it. Permissions given in 2.x keep their original terms and let their author’s messages go up to the approval. They no longer read a channel, because everything written later would be missing without notice. A channel without any other permission waits until one member renews.
 
 ### Languages
 
