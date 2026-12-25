@@ -1,4 +1,4 @@
-// Slack → ClickUp Migration Center • Cloudflare Worker (ES module) • 3.2.2
+// Slack → ClickUp Migration Center • Cloudflare Worker (ES module) • 3.2.3
 // Built from src/ by build.mjs. Change the sources, not this file.
 
 // ── core ──────────────────────────────────────────────────────────────────
@@ -190,7 +190,7 @@ async function clickPages(token,path,key,params=''){
 
 // Appearance is independent of the list of identities allowed into the workspace.
 const defaults={"name": "Migration Center", "domain": "", "team": "", "workspace": "", "admins": "", "logo": "", "color": "#5941ce", "language": "tr"};
-const version='3.2.2';
+const version='3.2.3';
 const companyDomain=env=>mail(env.ALLOWED_EMAIL_DOMAIN??defaults.domain);
 const matchesDomain=(email,domain)=>/^[^@\s]+@[^@\s]+$/.test(mail(email))&&mail(email).split('@')[1]===domain;
 const allowed=(env,email)=>matchesDomain(email,companyDomain(env));
@@ -288,14 +288,17 @@ async function init(db){
   const raw=db.raw??db;
   if(ready.has(raw))return;
   let known={};
-  try{known=Object.fromEntries((await db.prepare("SELECT k,v FROM mc_meta WHERE k IN ('schema','reread')").all()).results.map(r=>[r.k,r.v]))}catch{}
+  const ask=()=>db.prepare("SELECT k,v FROM mc_meta WHERE k IN ('schema','reread','undm')").all();
+  try{known=Object.fromEntries((await ask().catch(()=>sleep(250).then(ask))).results.map(r=>[r.k,r.v]))}
+  // Only a database without this table is a new one. Whatever else went wrong, the next request looks again.
+  catch(e){if(await db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE name='mc_meta'").first())throw e}
   if(known.schema!==schema){
     await db.batch(['CREATE TABLE IF NOT EXISTS mc_meta(k TEXT PRIMARY KEY,v TEXT NOT NULL)',...tables].map(sql=>db.prepare(sql)));
     // Permissions given before 3.0 keep their original, narrower terms.
     await db.prepare('ALTER TABLE mc_jobs ADD COLUMN terms INTEGER NOT NULL DEFAULT 1').run().catch(e=>{if(!/duplicate column/i.test(String(e?.message)))throw e});
     await db.batch([
       db.prepare(`INSERT OR IGNORE INTO mc_moves(id,space,kind,source,label,priv,created,updated)
-        SELECT lower(hex(randomblob(16))),space,'channel',source,label,priv,?,? FROM mc_jobs WHERE secret IS NOT NULL AND expiry>? GROUP BY space,source`).bind(now(),now(),now()),
+        SELECT lower(hex(randomblob(16))),space,'channel',source,label,priv,?,? FROM mc_jobs WHERE secret IS NOT NULL AND expiry>? AND source!='dm' GROUP BY space,source`).bind(now(),now(),now()),
       db.prepare("INSERT OR REPLACE INTO mc_meta(k,v) VALUES('schema',?)").bind(schema),
       // A 2.6 DM permission ended with its login. Those logins cannot sign out any more, so close them here.
       db.prepare("DELETE FROM mc_dm_grants WHERE login NOT LIKE 'dm-%'"),
@@ -304,6 +307,9 @@ async function init(db){
     ]);
   }
   if(!known.reread)await reread(db);
+  // Up to 3.2.2 one failed read of that table set the database up again, and a permission to move conversations became
+  // a channel called "DM" that nobody can read. The conversations themselves are rows of their own.
+  if(!known.undm)await db.batch([db.prepare("DELETE FROM mc_moves WHERE kind='channel' AND source='dm'"),db.prepare("INSERT OR IGNORE INTO mc_meta(k,v) VALUES('undm','1')")]);
   ready.add(raw);
 }
 // Up to 3.2.0 a permission from 2.x could read a whole channel although it ends at its approval. What was written later is

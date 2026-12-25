@@ -150,6 +150,7 @@ Yeni `worker.js` içeriğini **Edit code** ile yerleştirip **Deploy** seçin. A
 - **redirect_uri hatası:** İki uygulamanın adreslerini `APP_ORIGIN` ve doğru `/callback/...` yoluyla birebir karşılaştırın.
 - **İzin bekleniyor:** Kanalın ayrıntılarında kimin beklendiği yazar. Giriş yapmak kanal izni vermez.
 - **İzni eski koşullarla verilmiş:** 2.x'te verilen izin onaydan sonra yazılanları kapsamaz, bu yüzden kanal okunmaz. Kanala erişiminiz varsa satırdaki **Kanala izin ver** yeterlidir. Yoksa daha önce izin vermiş bir üyesi yenilemelidir, **Kişiler** sekmesinden hatırlatabilirsiniz.
+- **Listede "DM" adlı bir kanal var:** Gerçek bir kanal değildir, özel sohbet aktarımlarını etkilemez. 3.2.2 ve öncesinde veritabanına bir an ulaşılamayınca oluşabiliyordu. 3.2.3 onu kendiliğinden kaldırır, daha eski sürümde **Kapsam dışına al** yeterlidir.
 - **Hedefi seç:** ClickUp'ta aynı adda birden fazla kanal, farklı gizlilikte bir kanal veya göremediğiniz bir kanal vardır. Doğru hedefi ayrıntılardan seçin.
 - **ClickUp'taki kanalı silinmiş:** Daha önce taşınan mesajlar kanalla birlikte silinmiştir. [Baştan taşıyın](#bir-kanalı-baştan-taşıma) veya kapsam dışına alın. **Yeni mesajları al** ve **Geçmişi yeniden tara** daha önce gönderilenleri yeniden göndermez.
 - **Art arda 8 mesaj taşınamadı:** Aktarım güvenlik için durur. Kontrol listesinde nedeni görün, düzeltince sürdürün.

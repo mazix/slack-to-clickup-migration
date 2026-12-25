@@ -222,6 +222,24 @@ test('without the other side’s permission a person can still archive the conve
   assert.deepEqual(Object.values(w.channels)[0].members,['1','2']);
 });
 
+test('a permission to move conversations never turns into a channel, not even when the database fails while an instance starts',async()=>{
+  const w=world(people());w.slack.D1={id:'D1',members:['U1','U2']};w.history.D1=[1,2,3].map(i=>({ts:ts(i),user:'U'+(i%2+1),text:'m'+i}));
+  const a=await w.client('U1').login(true);await w.client('U2').login(true);
+  await a.api('moveDMs',{...approval,sources:(await a.dms()).filter(x=>!x.entry.self)});await w.cron(3);
+  const DB=w.env.DB,rows=()=>w.all('SELECT kind,source,stage FROM mc_moves ORDER BY kind'),only=[{kind:'dm',source:'D1',stage:'done'}];
+  // Every instance of the Worker has a database object of its own and looks at the schema once.
+  const instance=(fails=0)=>{w.env.DB={...DB,prepare:sql=>/SELECT k,v FROM mc_meta/.test(sql)&&fails-->0?{all:async()=>{throw Error('D1_ERROR: Network connection lost.')}}:DB.prepare(sql)}};
+  instance(1);assert.equal((await a.api('status')).ready,true,'one failure passes unnoticed');assert.deepEqual(rows(),only);
+  instance(2);assert.match((await a.api('status')).error,/Yeniden dene/);assert.equal((await a.api('status')).ready,true,'the next request looks again');await w.cron(3);assert.deepEqual(rows(),only);
+  // The same setup runs when a database comes back to an older schema.
+  w.db.exec("UPDATE mc_meta SET v='2' WHERE k='schema'");instance();await a.api('status');assert.deepEqual(rows(),only);
+  // Releases up to 3.2.2 could leave such a channel behind. It waits for a permission nobody can give, and people are asked for it.
+  const {space}=w.get('SELECT space FROM mc_moves');
+  w.db.prepare("INSERT INTO mc_moves(id,space,kind,source,label,priv,code,created,updated) VALUES(?,?,'channel','dm','DM',1,'reader',1,1)").run('d'.repeat(32),space);
+  w.db.exec("DELETE FROM mc_meta WHERE k='undm'");w.db.exec("UPDATE mc_jobs SET flag='expired',secret=NULL WHERE source='dm'");
+  let b=await a.api('board');assert.deepEqual([b.channels.map(m=>m.label),b.needs.map(n=>n.entry.label)],[['DM'],['DM']]);
+  instance();b=await a.api('board');assert.deepEqual([b.channels.length,b.needs.length,b.dms.length],[0,0,1]);assert.deepEqual(rows(),only);
+});
 test('a conversation with someone who left goes to a channel only its owner can see',async()=>{
   const w=world(people(gone));
   w.slack.D9={id:'D9',members:['U1','UX']};w.history.D9=[say(1,'UX','anahtar kimde?'),say(2,'U1','bende')];
