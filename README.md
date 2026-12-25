@@ -43,6 +43,8 @@ Administrators run channel transfers. The person list, the event log, uncovered 
 
 A permission lasts seven days from approval. It covers existing messages and those written while it is valid. It can be withdrawn at any time, which takes effect before the next message is sent. Signing out does not end it, and signing in again does not extend it. Permissions given in 2.x keep their original terms and let their author’s messages go up to the approval. They no longer read a channel, because everything written later would be missing without notice. A channel without any other permission waits until one member renews.
 
+Connecting ClickUp asks for two permissions with boxes that are ticked beforehand: the DM permission, and sharing the names of one’s private channels with the migration owner, so that no channel is forgotten. Whoever clears a box connects without that permission. Both can be given or withdrawn later under **Permissions**. Channels are always allowed one by one or in a selection, never by signing in.
+
 ### Languages
 
 The interface opens in Turkish if the browser is set to Turkish and in English otherwise. Everyone can switch in the header, and the choice stays in that browser. **MESSAGE_LANGUAGE** (`tr` or `en`, Turkish by default) sets the language of the line above each moved message. The whole company reads that line, so choose it before the first transfer. The text of the messages is never translated.

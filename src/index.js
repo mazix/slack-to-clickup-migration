@@ -50,7 +50,7 @@ async function status(env,s,auth,ready){
   if(ready)try{dm=await env.DB.prepare('SELECT expires,login FROM mc_dm_grants WHERE space=? AND actor=? AND expires>?').bind(scopeOf(s),s.uid,now()).first()}catch{unknown=true}
   return {slack:!!auth,ready,vault:vaultReady(env),admin:ready&&admin(s,env),owner:ready&&owner(s,env),email:auth?s.email:'',workspace:ready?s.name:'',
     sessionExpires:ready?s.exp:null,dmPermission:!!dm,dmExpires:dm?.expires??null,dmUnknown:unknown,
-    inventory:!!s.inventory,message:s.error||(auth&&!s.canFiles?canRead:'')};
+    wants:{dmConsent:s.dmConsent!==null,inventory:s.inventory!==false},message:s.error||(auth&&!s.canFiles?canRead:'')};   // ticked beforehand on the sign-in page
 }
 const needsSlack=new Set(['listDMs','shareIndex','channels','grant','preview','send','settle','moveDMs','coverage','people','issues','events']);
 const shareFirst=T('Önce paylaşım seçimini onayla.','Confirm sharing first.');
@@ -194,7 +194,7 @@ export default {
         check(action==='slack'||auth&&!ready,T('Önce Slack hesabını bağla.','Connect your Slack account first.'));
         if(action==='clickup'&&input.dmConsent===true)check(input.consentVersion===consentVersion,T('Yeni izin koşulları için sayfayı yenile.','Reload the page to see the new terms.'));
         const state=rand(),until=now()+600;
-        const keep=action==='slack'?{inventory:input.inventory===true}:{inventory:input.inventory===true,dmConsent:input.dmConsent===true?consentVersion:null,uid:s.uid,st:s.st,rotation:s.rotation,canFiles:s.canFiles,groups:s.groups,groupRead:s.groupRead,email:s.email,team};
+        const keep=action==='slack'?{}:{inventory:input.inventory===true,dmConsent:input.dmConsent===true?consentVersion:null,uid:s.uid,st:s.st,rotation:s.rotation,canFiles:s.canFiles,groups:s.groups,groupRead:s.groupRead,email:s.email,team};
         headers['Set-Cookie']=await seal(env,{...keep,provider:action,state,until,exp:until});
         return json({url:authURL(env,action,state)});
       }
@@ -208,7 +208,7 @@ export default {
       if(callback&&url.origin===env.APP_ORIGIN&&env.SESSION_SECRET?.length>=32){
         const keep=p==='/callback/clickup'&&session?.provider==='clickup'&&session.state&&session.state===url.searchParams.get('state')&&session.until>now()&&
           session.st&&session.team===spaces(env).team&&allowed(env,session.email);
-        const saved=keep?{uid:session.uid,team:session.team,email:session.email,st:session.st,rotation:session.rotation,canFiles:session.canFiles,groups:session.groups,groupRead:session.groupRead,exp:session.exp}:{exp:now()+180};
+        const saved=keep?{inventory:session.inventory,dmConsent:session.dmConsent,uid:session.uid,team:session.team,email:session.email,st:session.st,rotation:session.rotation,canFiles:session.canFiles,groups:session.groups,groupRead:session.groupRead,exp:session.exp}:{exp:now()+180};
         headers['Set-Cookie']=await seal(env,{...saved,error});
         return back();
       }

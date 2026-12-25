@@ -58,7 +58,7 @@ test('an English reader meets no Turkish on any page, in any dialog, or in anyth
   assert.equal(ui.lang,'en');assert.match(ui.text(),/We are moving from Slack to ClickUp/);clean(ui);await ui.click(/Connect Slack/);
   for(const [provider,code] of [['slack','U1'],['clickup','1']]){
     await c.request('/callback/'+provider+'?code='+code+'&state='+new URL(ui.redirect).searchParams.get('state'));ui=await visit(c,'en-US');clean(ui);
-    if(provider==='slack')await ui.click(/No, just connect/);
+    if(provider==='slack'){for(const box of [/^Give DM permission/,/^Share the names of my private channels/])await ui.check(box,false);await ui.click(/^Connect ClickUp$/)}
   }
   assert.match(ui.text(),/The migration has not started yet/);
   // Allowing channels, then everything an owner sees while they are scanned, wait and move

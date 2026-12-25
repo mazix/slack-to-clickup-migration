@@ -24,16 +24,31 @@ async function authorize(w,c,ui,id){
   return visit(c);
 }
 
-test('a first visit: two accounts, an equal choice about direct messages, and a remembered wish',async()=>{
-  const w=office(),c=w.client('U2');let ui=await visit(c);
-  assert.match(ui.text(),/Slack’ten ClickUp’a geçiyoruz/);assert.equal(ui.find('button',/ClickUp|DM izniyle/).length,0,'one step at a time');
-  await ui.check(/Özel kanallarımın adlarını/);await ui.click(/Slack’i bağla/);ui=await authorize(w,c,ui,'U2');
-  assert.match(ui.text(),/Slack bağlandı/);assert.equal(ui.find('label',/Özel kanallarımın/)[0].all().find(n=>n.tag==='input').checked,true);
-  const [yes,no]=[/Evet, DM izniyle bağla/,/Hayır, yalnızca bağla/].map(t=>ui.find('button',t)[0]);
-  assert.equal(yes.attributes.class,no.attributes.class,'neither answer is pushed');
-  await ui.click(/Hayır, yalnızca bağla/);ui=await authorize(w,c,ui,'U2');
-  assert.match(ui.text(),/Senden .* adım bekleniyor/);assert.equal(w.get('SELECT COUNT(*) n FROM mc_dm_grants').n,0);assert.equal(w.get('SELECT COUNT(*) n FROM mc_index').n,1);
-  assert.equal(w.shown().length,0);assert.doesNotMatch(ui.text('nav'),/Kanallar|Kişiler|Kayıtlar/);
+test('a first visit: two accounts, two permissions ticked beforehand, and what somebody clears stays cleared',async()=>{
+  const w=office(),given=()=>['mc_dm_grants','mc_index'].map(t=>w.all('SELECT actor FROM '+t+' ORDER BY actor').map(r=>r.actor).join());
+  const dm=/^DM izni ver/,names=/^Özel kanallarımın adlarını/,ticks=ui=>[dm,names].map(t=>ui.find('label',t)[0].all().find(n=>n.tag==='input').checked);
+  const arrive=async id=>{const c=w.client(id);let ui=await visit(c);await ui.click(/Slack’i bağla/);ui=await authorize(w,c,ui,id);assert.match(ui.text(),/Slack bağlandı/);return [c,ui]};
+  const refuse=async(c,ui)=>{await c.request('/callback/clickup?error=access_denied&state='+new URL(ui.redirect).searchParams.get('state'));return visit(c)};
+  const first=await visit(w.client('U2'));
+  assert.match(first.text(),/Slack’ten ClickUp’a geçiyoruz/);assert.equal(first.find('button',/ClickUp/).length+first.find('label',/./).length,0,'one step at a time');
+  // Left as it is, both are given and it says so.
+  let [c,ui]=await arrive('U2');
+  assert.deepEqual(ticks(ui),[true,true]);assert.match(ui.text(),/aşağıdaki iki izni de 7 günlüğüne vermiş olursun/);assert.match(ui.text(),/senin yazdığın mesajlar senin ClickUp hesabından gider/);
+  await ui.click(/^ClickUp’ı bağla$/);assert.deepEqual(given(),['',''],'nothing is given before ClickUp agrees');ui=await authorize(w,c,ui,'U2');
+  assert.deepEqual(given(),['U2','U2']);assert.match(ui.text(),/Senden .* adım bekleniyor/);assert.equal(w.shown().length,0);assert.doesNotMatch(ui.text('nav'),/Kanallar|Kişiler|Kayıtlar/);
+  await ui.go('izinler');assert.match(ui.text(),/DM izniBitiş/);assert.match(ui.text(),/Özel kanalın olmadığı için paylaşılan bir ad yok/);
+  // One is cleared. ClickUp is left without an answer first, then it says no, and the choice is still there.
+  [c,ui]=await arrive('U1');await ui.check(dm,false);assert.deepEqual(ticks(ui),[false,true]);await ui.click(/^ClickUp’ı bağla$/);
+  assert.deepEqual(ticks(await visit(c)),[false,true]);
+  ui=await refuse(c,ui);
+  assert.match(ui.text(),/İzin verilmedi/);assert.deepEqual(ticks(ui),[false,true]);await ui.click(/^ClickUp’ı bağla$/);ui=await authorize(w,c,ui,'U1');
+  assert.deepEqual(given(),['U2','U1,U2']);await ui.go('izinler');assert.match(ui.text(),/DM izniKapalı/);assert.match(ui.text(),/1 özel kanalının adı .+ tarihine kadar geçiş sorumlusuna görünüyor/);
+  await ui.click(/^DM izni ver$/);for(const part of [/senin yazdığın mesajlar senin ClickUp hesabından gider/,/7 gün sürer/,/yazdığın yeni mesajlar/,/içeriğini göremez/,/şifreli saklanır/])assert.match(ui.text('box'),part);await ui.click(/^Vazgeç$/,'box');assert.deepEqual(given(),['U2','U1,U2']);
+  // Both are cleared, one of them after a change of mind. The accounts are connected all the same.
+  [c,ui]=await arrive('U3');await ui.check(names,false);await ui.check(dm,false);await ui.check(names,true);await ui.check(names,false);assert.deepEqual(ticks(ui),[false,false]);
+  await ui.click(/^ClickUp’ı bağla$/);assert.deepEqual(ticks(await visit(c)),[false,false]);ui=await refuse(c,ui);assert.deepEqual(ticks(ui),[false,false]);
+  await ui.click(/^ClickUp’ı bağla$/);ui=await authorize(w,c,ui,'U3');
+  assert.deepEqual(given(),['U2','U1,U2']);assert.equal((await c.api('status')).ready,true);assert.match(ui.text(),/Senden .* adım bekleniyor/);
 });
 
 test('an employee reads the terms, can still say no, and approves everything that waits in one go',async()=>{

@@ -54,6 +54,15 @@ test('approval needs the current terms',async()=>{
   assert.equal(w.dm(),undefined);assert.equal(w.job(),undefined);
 });
 
+test('signing in gives only what the page said in the ClickUp step, and nothing under older terms',async()=>{
+  const w=office(),c=w.client('U1'),all={dmConsent:true,inventory:true,consentVersion:'7d-v2'},rows=()=>w.get('SELECT (SELECT COUNT(*) FROM mc_dm_grants)+(SELECT COUNT(*) FROM mc_index) n').n;
+  const step=async(provider,body,code)=>{const {url}=await c.api(provider,body);return c.request('/callback/'+provider+'?code='+code+'&state='+new URL(url).searchParams.get('state'))};
+  assert.deepEqual((await c.api('status')).wants,{dmConsent:true,inventory:true},'the boxes are ticked beforehand');
+  await step('slack',all,'U1');assert.match((await c.api('clickup',{...all,consentVersion:'7d-v1'})).error,/sayfayı yenile/);
+  await step('clickup',{},'1');assert.equal((await c.api('status')).ready,true);assert.equal(rows(),0,'a ticked box counts only once the page sent it');
+  await c.api('logout');await step('slack',{},'U1');await step('clickup',all,'1');assert.equal(rows(),2);
+});
+
 test('a permission given under the 2.x terms reads no channel, because later messages would be missing without a word',async()=>{
   const w=office(),a=await w.client('U1').login(),b=await w.client('U2').login(),state=()=>{const m=w.move('#genel');return [m.stage,m.code,m.run,w.shown().length]};
   await a.allow('#genel');await b.allow('#genel');await age(w);

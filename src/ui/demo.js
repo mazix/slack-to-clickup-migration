@@ -111,7 +111,7 @@ const opText=x=>({start:T('Aktarım başlatıldı','Transfer started'),pause:T('
   target:J`${T('Hedef seçildi','Target chosen')} · ${x.name||''}`,out:T('Kapsam dışına alındı','Left out'),in:T('Kapsama alındı','Included again')})[x.op];
 const act={
   status:()=>({slack:step>0,ready:step===2,vault:true,admin:step===2&&role==='owner',owner:step===2&&role==='owner',email:step?mail(me().name):'',workspace:step===2?'Example':'',sessionExpires:step===2?t0+6*DAY:null,
-    dmPermission:!!me().dm,dmExpires:me().dm||null,dmUnknown:false,inventory:false,message:''}),
+    dmPermission:!!me().dm,dmExpires:me().dm||null,dmUnknown:false,wants:{dmConsent:true,inventory:true},message:''}),
   slack(){step=1;return {url:''}},
   clickup(x){step=2;if(x.dmConsent)me().dm=t0+WEEK;shared=!!x.inventory;return {url:''}},
   logout(){step=0;return {ok:true}},
