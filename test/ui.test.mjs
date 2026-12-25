@@ -2,7 +2,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {world,ts,clock,approval,file,png} from './sim.mjs';
+import {world,ts,clock,approval,file,png,age} from './sim.mjs';
 import {visit} from './dom.mjs';
 
 const read=name=>readFileSync(new URL('../'+name,import.meta.url),'utf8');
@@ -24,16 +24,31 @@ async function authorize(w,c,ui,id){
   return visit(c);
 }
 
-test('a first visit: two accounts, an equal choice about direct messages, and a remembered wish',async()=>{
-  const w=office(),c=w.client('U2');let ui=await visit(c);
-  assert.match(ui.text(),/Slack’ten ClickUp’a geçiyoruz/);assert.equal(ui.find('button',/ClickUp|DM izniyle/).length,0,'one step at a time');
-  await ui.check(/Özel kanallarımın adlarını/);await ui.click(/Slack’i bağla/);ui=await authorize(w,c,ui,'U2');
-  assert.match(ui.text(),/Slack bağlandı/);assert.equal(ui.find('label',/Özel kanallarımın/)[0].all().find(n=>n.tag==='input').checked,true);
-  const [yes,no]=[/Evet, DM izniyle bağla/,/Hayır, yalnızca bağla/].map(t=>ui.find('button',t)[0]);
-  assert.equal(yes.attributes.class,no.attributes.class,'neither answer is pushed');
-  await ui.click(/Hayır, yalnızca bağla/);ui=await authorize(w,c,ui,'U2');
-  assert.match(ui.text(),/Senden .* adım bekleniyor/);assert.equal(w.get('SELECT COUNT(*) n FROM mc_dm_grants').n,0);assert.equal(w.get('SELECT COUNT(*) n FROM mc_index').n,1);
-  assert.equal(w.shown().length,0);assert.doesNotMatch(ui.text('nav'),/Kanallar|Kişiler|Kayıtlar/);
+test('a first visit: two accounts, two permissions ticked beforehand, and what somebody clears stays cleared',async()=>{
+  const w=office(),given=()=>['mc_dm_grants','mc_index'].map(t=>w.all('SELECT actor FROM '+t+' ORDER BY actor').map(r=>r.actor).join());
+  const dm=/^DM izni ver/,names=/^Özel kanallarımın adlarını/,ticks=ui=>[dm,names].map(t=>ui.find('label',t)[0].all().find(n=>n.tag==='input').checked);
+  const arrive=async id=>{const c=w.client(id);let ui=await visit(c);await ui.click(/Slack’i bağla/);ui=await authorize(w,c,ui,id);assert.match(ui.text(),/Slack bağlandı/);return [c,ui]};
+  const refuse=async(c,ui)=>{await c.request('/callback/clickup?error=access_denied&state='+new URL(ui.redirect).searchParams.get('state'));return visit(c)};
+  const first=await visit(w.client('U2'));
+  assert.match(first.text(),/Slack’ten ClickUp’a geçiyoruz/);assert.equal(first.find('button',/ClickUp/).length+first.find('label',/./).length,0,'one step at a time');
+  // Left as it is, both are given and it says so.
+  let [c,ui]=await arrive('U2');
+  assert.deepEqual(ticks(ui),[true,true]);assert.match(ui.text(),/aşağıdaki iki izni de 7 günlüğüne vermiş olursun/);assert.match(ui.text(),/senin yazdığın mesajlar senin ClickUp hesabından gider/);
+  await ui.click(/^ClickUp’ı bağla$/);assert.deepEqual(given(),['',''],'nothing is given before ClickUp agrees');ui=await authorize(w,c,ui,'U2');
+  assert.deepEqual(given(),['U2','U2']);assert.match(ui.text(),/Senden .* adım bekleniyor/);assert.equal(w.shown().length,0);assert.doesNotMatch(ui.text('nav'),/Kanallar|Kişiler|Kayıtlar/);
+  await ui.go('izinler');assert.match(ui.text(),/DM izniBitiş/);assert.match(ui.text(),/Özel kanalın olmadığı için paylaşılan bir ad yok/);
+  // One is cleared. ClickUp is left without an answer first, then it says no, and the choice is still there.
+  [c,ui]=await arrive('U1');await ui.check(dm,false);assert.deepEqual(ticks(ui),[false,true]);await ui.click(/^ClickUp’ı bağla$/);
+  assert.deepEqual(ticks(await visit(c)),[false,true]);
+  ui=await refuse(c,ui);
+  assert.match(ui.text(),/İzin verilmedi/);assert.deepEqual(ticks(ui),[false,true]);await ui.click(/^ClickUp’ı bağla$/);ui=await authorize(w,c,ui,'U1');
+  assert.deepEqual(given(),['U2','U1,U2']);await ui.go('izinler');assert.match(ui.text(),/DM izniKapalı/);assert.match(ui.text(),/1 özel kanalının adı .+ tarihine kadar geçiş sorumlusuna görünüyor/);
+  await ui.click(/^DM izni ver$/);for(const part of [/senin yazdığın mesajlar senin ClickUp hesabından gider/,/7 gün sürer/,/yazdığın yeni mesajlar/,/içeriğini göremez/,/şifreli saklanır/])assert.match(ui.text('box'),part);await ui.click(/^Vazgeç$/,'box');assert.deepEqual(given(),['U2','U1,U2']);
+  // Both are cleared, one of them after a change of mind. The accounts are connected all the same.
+  [c,ui]=await arrive('U3');await ui.check(names,false);await ui.check(dm,false);await ui.check(names,true);await ui.check(names,false);assert.deepEqual(ticks(ui),[false,false]);
+  await ui.click(/^ClickUp’ı bağla$/);assert.deepEqual(ticks(await visit(c)),[false,false]);ui=await refuse(c,ui);assert.deepEqual(ticks(ui),[false,false]);
+  await ui.click(/^ClickUp’ı bağla$/);ui=await authorize(w,c,ui,'U3');
+  assert.deepEqual(given(),['U2','U1,U2']);assert.equal((await c.api('status')).ready,true);assert.match(ui.text(),/Senden .* adım bekleniyor/);
 });
 
 test('an employee reads the terms, can still say no, and approves everything that waits in one go',async()=>{
@@ -124,6 +139,24 @@ test('the line between the two colours stands where the migration stands',async(
   for(const c of ['#satış','#gizli'])await a.op(c,'start');await w.cron(3);await ui.advance(20000);
   assert.match(ui.text(),/Bütün kanallar ClickUp’ta/);assert.ok(line()<0,'no strip of the old colour is left');assert.equal(all().filter(n=>n.attributes.class==='party').length,1);
   assert.equal(all().find(n=>n.attributes.class==='tile'&&n.attributes['data-s']==='done').textContent,'3Bitti');
+});
+
+test('channels that only have permissions under earlier terms say so, and everyone finds the ones they can allow again',async()=>{
+  const w=office(),a=await w.client('U1').login(),b=await w.client('U2').login();for(const [id,name] of [['C5','ekip'],['C6','plan']]){w.slack[id]={id,name,priv:true,members:['U2']};w.history[id]=[say(1,'U2',name)]}
+  await a.allow('#genel','#satış','#gizli');await b.allow('#genel','#satış','#ekip','#plan');await (await w.client('U3').login()).allow('#genel');await age(w);clock.t+=60;w.history.C2.push({ts:Math.floor(clock.t)+'.000100',user:'U1',text:'sonra'});await w.cron(1);
+  const ui=await visit(a);assert.match(ui.text(),/Kanallar izin bekliyor5 kanal bir üyesinin iznini bekliyor\./);assert.equal(ui.find('button',/^3 kanala izin ver$/).length,2,'at the top and among the own steps');await ui.click(/^3 kanala izin ver$/);
+  // The other two are private channels of someone else.
+  assert.match(ui.text('box'),/3 kanala izin ver.*#genel, #gizli, #satış.*7 gün/);assert.doesNotMatch(ui.text('box'),/ekip|plan/);await ui.click(/^Vazgeç$/,'box');
+  await ui.go('kanallar');await ui.click(/^3 kanala izin ver$/);await ui.click(/^İzin ver$/,'box');assert.match(ui.text('toasts'),/3 kanala izin verildi/);
+  await w.cron(1);await ui.advance(20000);assert.deepEqual(['#genel','#satış','#gizli'].map(l=>w.move(l).code),['ready','ready','ready']);assert.equal(w.move('#satış').stats.left,3);
+  assert.match(ui.text(),/#ekipBu kanalın izni eski koşullarla verilmiş, onaydan sonra yazılanları kapsamıyor\. Bir üye iznini yenileyince sürer\./);assert.equal(ui.find('button',/kanala izin ver$/).length,0);
+  await ui.click(/^Kanala izin ver$/);assert.equal(ui.el('box').open,false);assert.match(ui.text('toasts'),/#ekip kanalına erişimin yok\. Bir üyesinin izin vermesi gerekiyor/);
+  // The owner sees who can help, and Baran is asked on his own page.
+  await ui.go('kisiler');const row=ui.find('tr',/Baran Koç/)[0];assert.match(row.textContent,/2 kanal bekliyor/);row.all().find(n=>n.tag==='button'&&n.textContent==='Hatırlat').fire('click');await ui.settle();assert.match(ui.copied.at(-1),/Şu kanallara izin ver: #ekip, #plan\./);
+  const his=await visit(b);assert.match(his.text(),/2 kanal senin iznini bekliyor: #ekip, #plan/);await his.go('izinler');assert.match(his.text(),/#ekipKanalın okunması için senin veya başka bir üyesinin izni gerekiyor/);
+  assert.match(his.text(),/#ekipEski koşullarla verildi\. Yeni mesajları kapsaması için yenile\. Bir üyenin iznini yenilemesi bekleniyor\. Bitiş/);
+  his.find('li',/^#ekipEski/)[0].all().find(n=>n.tag==='button'&&n.textContent==='Yenile').fire('click');await his.settle();assert.match(his.text('box'),/#ekip için izin ver/);await his.click(/^İzin ver$/,'box');
+  await w.cron(1);assert.deepEqual(['#ekip','#plan'].map(l=>w.move(l).code),['ready','reader']);await his.advance(20000);await his.go('ozet');assert.match(his.text(),/1 kanal senin iznini bekliyor: #plan/);
 });
 
 test('channels deleted in ClickUp are pointed out, and one button moves them again',async()=>{

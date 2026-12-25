@@ -5,14 +5,13 @@ async function connect(provider,extra){
   await pause(4000);   // keep the button busy while the browser leaves
 }
 const seven=()=>T('İzin 7 gün sürer. İstediğin an kaldırabilirsin, çıkış yapmak izni kapatmaz.','The permission lasts 7 days. You can withdraw it at any time. Signing out does not end it.');
-const dmTerms=()=>[
-  h('p',T('Seninle birebir veya grup sohbeti olan iş arkadaşların kendi sohbetlerini taşırken, senin yazdığın mesajlar senin ClickUp hesabından gider.',
-    'When colleagues move their direct or group conversations with you, the messages you wrote are sent from your ClickUp account.')),
-  h('ul.terms',
-    h('li',seven()),
-    h('li',T('İzin süresince yazdığın yeni mesajlar da kapsama girer.','It also covers new messages you write during that time.')),
-    h('li',T('Mesajları yalnızca o sohbette olanlar görür. Yöneticiler özel sohbetlerin adını ve içeriğini göremez.','Only the people in a conversation see its messages. Administrators cannot see the names or the content of private conversations.')),
-    h('li',T('ClickUp erişimin bu süre boyunca şifreli saklanır. Slack erişimin bu izinle saklanmaz.','Your ClickUp access is stored encrypted for that time. Your Slack access is not stored with this permission.')))];
+const dmPurpose=()=>T('Seninle birebir veya grup sohbeti olan iş arkadaşların kendi sohbetlerini taşırken, senin yazdığın mesajlar senin ClickUp hesabından gider.',
+  'When colleagues move their direct or group conversations with you, the messages you wrote are sent from your ClickUp account.');
+const dmTerms=()=>h('ul.terms',
+  h('li',seven()),
+  h('li',T('İzin süresince yazdığın yeni mesajlar da kapsama girer.','It also covers new messages you write during that time.')),
+  h('li',T('Mesajları yalnızca o sohbette olanlar görür. Yöneticiler özel sohbetlerin adını ve içeriğini göremez.','Only the people in a conversation see its messages. Administrators cannot see the names or the content of private conversations.')),
+  h('li',T('ClickUp erişimin bu süre boyunca şifreli saklanır. Slack erişimin bu izinle saklanmaz.','Your ClickUp access is stored encrypted for that time. Your Slack access is not stored with this permission.')));
 // Three messages cross the line in turn. Each has two sides: how it looks in Slack and how it arrives.
 function crossingTalk(){
   const talks=[['Elif Kaya','10:24',T('14.03.2025 10:24:05 TSİ','14 Mar 2025 10:24:05 GMT+3'),T('Revize teklif ekte. Cumaya kadar onaylayalım.','The revised quote is attached. Let’s approve it by Friday.'),T('teklif-rev2.pdf','quote-rev2.pdf')],
@@ -24,8 +23,9 @@ function crossingTalk(){
     h('figcaption',T('Solda Slack’teki, sağda ClickUp’a ulaşan mesaj. Yazan kişi, tarih, yanıtlar ve dosyalar korunur.','On the left the message in Slack, on the right the one that arrived in ClickUp. Author, date, replies and files are kept.')));
 }
 function startView(){
-  const me=S.me,linked=me.slack,inventory=S.find.inventory??me.inventory;   // the choice made before the first sign-in comes back with it
-  const join=(text,dm)=>btn(text,()=>connect('clickup',{inventory,dmConsent:dm,consentVersion}),{key:'click-'+dm,class:'wide'});
+  // Two permissions are ticked beforehand. What somebody cleared stays cleared, also when ClickUp has to be connected again.
+  const me=S.me,linked=me.slack,wants={...me.wants,...S.find.wants};
+  const want=(key,label,note)=>tick(label,wants[key],v=>{S.find.wants={...wants,[key]:v};draw()},{key,note});
   return [h('div.stage',{key:'stage',css:lined()},tide(),h('div.pitch',h('div.top',{key:'start'},
       h('h1',T('Slack’ten ClickUp’a geçiyoruz','We are moving from Slack to ClickUp')),
       h('p.lead',T('Yazışmaların ve dosyaların seninle gelsin. İki hesabını bağla, neyin taşınacağını sen seç.','Bring your messages and files along. Connect your two accounts, then choose what moves.')),
@@ -34,13 +34,14 @@ function startView(){
       h('ol.steps',
         h('li',{key:'slack','data-state':linked?'done':'now'},h('img',{src:logos.slack,alt:''}),
           h('div',h('strong',linked?T('Slack bağlandı','Slack is connected'):T('Slack hesabını bağla','Connect your Slack account')),h('span',linked?me.email:T('Yazışmaların buradan okunur. @{{domain}} adresini kullan.','Your messages are read from here. Use your @{{domain}} address.'))),
-          linked?h('span.ok',icon(icons.check)):btn(T('Slack’i bağla','Connect Slack'),()=>connect('slack',{inventory}),{kind:'main'})),
-        h('li',{key:'click','data-state':linked?'now':'later'},h('img',{src:logos.click,alt:''}),
-          h('div',h('strong',T('ClickUp hesabını bağla','Connect your ClickUp account')),h('span',linked?T('Özel sohbetlerde yazdıkların da taşınabilsin mi?','May the messages you wrote in private conversations be moved as well?'):T('Yazışmaların buraya taşınır. Önce Slack’i bağla.','Your messages move here. Connect Slack first.')),
-            linked&&h('div.choice',join(T('Evet, DM izniyle bağla','Yes, connect with DM permission'),true),join(T('Hayır, yalnızca bağla','No, just connect'),false)),
-            linked&&h('details',h('summary',T('DM izni neyi kapsar?','What does the DM permission cover?')),dmTerms())))),
-      tick(T('Özel kanallarımın adlarını geçiş sorumlusuyla paylaş','Share the names of my private channels with the migration owner'),!!inventory,v=>{S.find.inventory=v;draw()},
-        {note:T('İsteğe bağlı. Hiçbir kanal unutulmasın diye yalnızca ad, arşiv durumu ve iş e-postan 7 gün görünür. Mesajlar paylaşılmaz.','Optional. It makes sure that no channel is forgotten. Only the name, the archive state and your work email are visible, for 7 days. Messages are not shared.')})),
+          linked?h('span.ok',icon(icons.check)):btn(T('Slack’i bağla','Connect Slack'),()=>connect('slack'),{kind:'main'})),
+        h('li',{key:'click','data-state':linked?'now':'later',born:n=>linked&&setTimeout(()=>n.scrollIntoView({block:'nearest'}))},h('img',{src:logos.click,alt:''}),
+          h('div',h('strong',T('ClickUp hesabını bağla','Connect your ClickUp account')),h('span',linked?T('Yazışmaların buraya taşınır. Bağlandığında aşağıdaki iki izni de 7 günlüğüne vermiş olursun. İstemediğinin işaretini kaldırabilirsin.','Your messages move here. Connecting also gives the two permissions below for 7 days. You can clear the box of any you do not want.'):T('Yazışmaların buraya taşınır. Önce Slack’i bağla.','Your messages move here. Connect Slack first.')),
+            linked&&h('div.wants',want('dmConsent',giveDM(),dmPurpose()),
+              h('details',h('summary',T('DM izni neyi kapsar?','What does the DM permission cover?')),dmTerms()),
+              want('inventory',T('Özel kanallarımın adlarını geçiş sorumlusuyla paylaş','Share the names of my private channels with the migration owner'),
+                T('Hiçbir kanal unutulmasın diye. Yalnızca ad, arşiv durumu ve iş e-postan görünür, mesajlar paylaşılmaz.','So that no channel is forgotten. Only the name, the archive state and your work email are visible. Messages are not shared.')),
+              btn(T('ClickUp’ı bağla','Connect ClickUp'),()=>connect('clickup',{...wants,consentVersion}))))))),
   h('section.answers',h('h2',T('Merak edilenler','Common questions')),h('div',[
     [T('Slack’teki mesajlarım silinir mi?','Will my messages in Slack be deleted?'),T('Hayır. Slack’ten hiçbir şey silinmez, ClickUp’ta yeni kopyaları oluşturulur.','No. Nothing is deleted from Slack. New copies are created in ClickUp.')],
     [T('Özel mesajlarımı kim görür?','Who can see my private messages?'),T('Yalnızca o sohbette olanlar. Yöneticiler kanal adlarını ve ilerlemeyi görür, özel sohbetlerin adını ve içeriğini göremez.','Only the people in that conversation. Administrators see channel names and progress, but neither the names nor the content of private conversations.')],
@@ -76,7 +77,7 @@ async function each(items,act,name,many,single){
 }
 const giveDM=()=>T('DM izni ver','Give DM permission'),stays=()=>T('Taşınmış mesajlar ClickUp’ta kalır.','Messages that have already been moved stay in ClickUp.');
 async function allowDM(){
-  if(!await ask({title:giveDM(),ok:giveDM(),body:dmTerms}))return;
+  if(!await ask({title:giveDM(),ok:giveDM(),body:()=>[h('p',dmPurpose()),dmTerms()]}))return;
   await api('grantDM',{approved:true,consentVersion});
   await refresh(true);toast(T('DM izni verildi','DM permission given'));
 }
@@ -96,16 +97,17 @@ async function catalog(){
   draw();
   return S.channels;
 }
-async function renew(sourceID,label){
-  const hit=(await catalog()).find(x=>x.entry.id===sourceID);
-  if(!hit)throw Error(T(label+' kanalına erişimin yok. Bir üyesinin izin vermesi gerekiyor.','You have no access to '+label+'. One of its members has to allow it.'));
-  await allowChannels([hit]);
+// Channels whose permission ended or was given under earlier terms. The ones this person cannot see stay with their members.
+async function renew(...wanted){
+  const known=await catalog(),hits=wanted.map(w=>known.find(x=>x.entry.id===w.source)).filter(Boolean),names=list(wanted.map(w=>w.label));
+  if(!hits.length)throw Error(T(names+' kanalına erişimin yok. Bir üyesinin izin vermesi gerekiyor.','You have no access to '+names+'. One of its members has to allow it.'));
+  await allowChannels(hits);
 }
 // Progress of a channel this person allowed: only its state and how far it is.
 const progressOf=m=>phase({goal:m.code==='ready'?'scan':'send',next:0,...m});
 const stateOf=m=>{
   const p=progressOf(m);
-  return p.key==='wait'?T('Diğer yazarların izni bekleniyor','Waiting for the permission of other authors'):p.key==='stop'?T('Yöneticinin kararı bekleniyor','Waiting for an administrator’s decision')
+  return p.key==='wait'?m.code==='reader'?T('Bir üyenin iznini yenilemesi bekleniyor','Waiting for a member to renew the permission'):T('Diğer yazarların izni bekleniyor','Waiting for the permission of other authors'):p.key==='stop'?T('Yöneticinin kararı bekleniyor','Waiting for an administrator’s decision')
     :p.key==='ready'?T('Yönetici başlatacak','An administrator will start it'):p.key==='move'?T('Taşınıyor, ','Moving, ')+percent(share(m)):p.text;
 };
 const until=t=>T('Bitiş '+when(t)+', '+span(t-now())+' kaldı','Ends '+when(t)+', '+span(t-now())+' left');
@@ -124,9 +126,9 @@ function permitsView(){
       b.dm&&row('job',true,T('Sohbet aktarımı','Moving your conversations'),until(b.dm.expiry),verify(b.dm.id,talks),
         link(drop,()=>dropPermit(b.dm.id,talks,T('Süren sohbet aktarımların durur.','Transfers of your conversations that are still running will stop.')),{key:'drop-job'})),
       active.map(g=>row(g.id,g.old?'wait':g.move?progressOf(g.move).key:'ready',g.label,(g.old?T('Eski koşullarla verildi. Yeni mesajları kapsaması için yenile. ','Given under earlier terms. Renew it to cover new messages. '):'')+(g.move?stateOf(g.move)+'. ':'')+until(g.expiry),
-        g.old?btn(T('Yenile','Renew'),()=>renew(g.source,g.label),{key:'renew-'+g.id}):verify(g.id,g.label),
+        g.old?btn(T('Yenile','Renew'),()=>renew(g),{key:'renew-'+g.id}):verify(g.id,g.label),
         link(drop,()=>dropPermit(g.id,g.label,T('Kanal artık senin erişiminle okunamaz ve yeni mesajların taşınamaz.','The channel can no longer be read with your access, and your new messages cannot be moved.')),{key:'drop-'+g.id}))),
-      ended.map(g=>row(g.id,'out',g.label,endings()[g.flag]||T('İzin kapandı','The permission has ended'),btn(T('Yeniden izin ver','Allow again'),()=>renew(g.source,g.label),{key:'again-'+g.id}))))),
+      ended.map(g=>row(g.id,'out',g.label,endings()[g.flag]||T('İzin kapandı','The permission has ended'),btn(T('Yeniden izin ver','Allow again'),()=>renew(g),{key:'again-'+g.id}))))),
     h('section',{id:'katalog'},h('h2',T('Kanal izni ver','Allow channels')),
       h('p.hint',T('Bir kanalın taşınabilmesi için en az bir üyesinin izin vermesi yeterli. Aktarımı yöneticiler başlatır.','A channel can move once one of its members allows it. Administrators start the transfer.')),
       !S.channels?h('p.quiet',T('Kanallar yükleniyor…','Loading channels…')):[
@@ -137,7 +139,8 @@ function permitsView(){
         !seen.length&&h('p.quiet',S.channels.length?open.length?noChannel():T('Erişebildiğin bütün kanallara izin verdin.','You have allowed every channel you can access.'):T('Erişebildiğin bir kanal bulunamadı.','There is no channel you can access.'))],
       chosen.length>0&&h('div.sticky',h('span',T(num(chosen.length)+' kanal seçildi',some(chosen.length,'channel')+' selected')),btn(allowText(chosen.length),()=>allowChannels(chosen),{kind:'main',key:'allow-chosen'}))),
     h('section',h('h2',T('Özel kanallarının adları','Names of your private channels')),
-      h('p.hint',b.index?T(num(b.index.count)+' özel kanalının adı '+when(b.index.until)+' tarihine kadar geçiş sorumlusuna görünüyor.','The migration owner can see the names of your private channels ('+num(b.index.count)+') until '+when(b.index.until)+'.')
+      h('p.hint',b.index?!b.index.count?T('Özel kanalın olmadığı için paylaşılan bir ad yok.','You have no private channels, so there are no names to share.')
+        :T(num(b.index.count)+' özel kanalının adı '+when(b.index.until)+' tarihine kadar geçiş sorumlusuna görünüyor.','The migration owner can see the names of your private channels ('+num(b.index.count)+') until '+when(b.index.until)+'.')
         :T('Paylaşırsan geçiş sorumlusu, henüz kimsenin izin vermediği özel kanalları görür ve hiçbiri unutulmaz. Yalnızca ad, arşiv durumu ve iş e-postan paylaşılır.','If you share them, the migration owner can see private channels nobody has allowed yet, so none is forgotten. Only the name, the archive state and your work email are shared.')),
       b.index?btn(T('Paylaşımı kaldır','Stop sharing'),async()=>{await api('dropIndex',{approved:true});await refresh();toast(T('Paylaşım kaldırıldı','Sharing stopped'))})
         :btn(T('Kanal adlarını paylaş','Share channel names'),async()=>{const {count}=await patient('shareIndex',{approved:true});await refresh();toast(T(num(count)+' kanal adı paylaşıldı',some(count,'channel name')+' shared'))})),
@@ -148,7 +151,7 @@ function needsBlock(){
   const needs=S.board.needs;
   if(!needs.length)return null;
   return h('section.asked',{key:'needs'},h('h2',T('Senden izin bekleyen kanallar','Channels waiting for your permission')),
-    h('ul.rows',needs.map(n=>h('li',{key:n.entry.id,'data-s':'wait'},mark('wait'),h('div',h('strong',n.entry.label),h('span',T(num(n.n)+' mesajın bu izni bekliyor',num(n.n)+' of your messages '+(n.n===1?'needs':'need')+' this permission'))),
+    h('ul.rows',needs.map(n=>h('li',{key:n.entry.id,'data-s':'wait'},mark('wait'),h('div',h('strong',n.entry.label),h('span',n.n?T(num(n.n)+' mesajın bu izni bekliyor',num(n.n)+' of your messages '+(n.n===1?'needs':'need')+' this permission'):T('Kanalın okunması için senin veya başka bir üyesinin izni gerekiyor','The channel can be read once you or another member allow it again'))),
       h('div.acts',btn(T('İzin ver','Allow'),()=>allowChannels([n]),{key:'need-'+n.entry.id}))))),
     needs.length>1&&btn(T(num(needs.length)+' kanalın hepsine izin ver','Allow all '+num(needs.length)+' channels'),()=>allowChannels(needs),{kind:'main',key:'need-all'}));
 }

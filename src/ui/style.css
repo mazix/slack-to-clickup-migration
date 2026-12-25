@@ -409,11 +409,14 @@ figcaption{margin-top:10px;font-size:14px;max-width:56ch}
 .steps>li>.btn:hover:not(:disabled){background:#611f69;box-shadow:0 7px 20px #4a154b66}
 .steps>li>.btn{color:#fff}
 .ok{align-self:center;display:grid;place-items:center;width:42px;height:36px;border-radius:var(--ours);background:var(--arrived);color:#fff;animation:pop .5s var(--spring)}
-.choice{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:16px 0 14px}
-.choice .btn,.choice .btn:hover:not(:disabled){min-height:50px;border-color:transparent;background:var(--arrived);color:#fff}
-.steps details{margin-top:4px}
-.steps details>*+*{margin-top:10px;font-size:14px}
-.start>.tick{margin:22px 28px 0}
+/* Once Slack is connected, the step that still has something to say gets the room. */
+.steps>[data-state=done]>div{flex-basis:140px}
+@media(min-width:1000px){.steps:has(>[data-state=done]){grid-template-columns:5fr 8fr}}
+.wants{display:grid;gap:12px;margin-top:18px}
+.wants .btn,.wants .btn:hover:not(:disabled){justify-self:start;min-height:50px;margin-top:8px;padding-inline:26px;border-color:transparent;background:var(--arrived);color:#fff}
+.wants details{margin:-4px 0 6px;padding-left:29px;font-size:14px}
+.wants summary{justify-content:flex-start;color:var(--link);font-weight:500}
+.wants details>*+*{margin-top:10px}
 .answers>div{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,440px),1fr));gap:6px 12px}
 .answers details{align-self:start;padding:15px 18px;border-radius:18px 18px 18px 5px;background:var(--wash);transition:background-color .2s}
 .answers details[open]{background:#efecfe;border-radius:18px 18px 5px 18px}
@@ -488,7 +491,6 @@ dialog::backdrop{background:#2a0a2bb3;animation:fade .25s}
   .hours{gap:1px;height:190px}
   .hour i{border-radius:3px 3px 1px 3px;background-size:100% 128px}
   .rows .acts .btn:not(.plain){min-height:40px}
-  .choice{grid-template-columns:1fr}
   .pitch{padding-bottom:56px}
   .flight{height:186px;--dx:calc(100vw - 40px - 260px);--dy:18px}
   .hop{width:260px;top:34px}
@@ -496,8 +498,7 @@ dialog::backdrop{background:#2a0a2bb3;animation:fade .25s}
   .steps{grid-template-columns:1fr}
   .steps>li{padding:20px}
   .steps>li+li{border-left:0;border-top:1px solid var(--line)}
-  .steps>li>.btn{width:100%}
-  .start>.tick{margin-inline:4px}
+  .steps>li>.btn,.wants .btn{width:100%}
   .events li{grid-template-columns:20px 1fr auto;gap:2px 10px}
   .events li>span:not(.who){grid-column:2/-1;grid-row:2}
   .events .who{text-align:right}

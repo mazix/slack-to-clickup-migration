@@ -13,7 +13,7 @@ Run a separate Worker and D1 database for each organisation. Restrict access to 
 
 - A person sees their own conversations, permissions and progress. Previews of message text are shown only to someone who can read the same message in Slack.
 - Administrators see channel names, progress and the names of authors in channels whose transfer was allowed.
-- The migration owner additionally sees the people of the company with their sign-in and permission state, counts of their private conversations without names, the event log, channels nobody allowed yet and the list of undelivered channel messages with links to Slack. Slack decides who can open such a link. An administrator who leaves the ClickUp workspace loses the panel within minutes.
+- The migration owner additionally sees the people of the company with their sign-in and permission state, counts of their private conversations without names, the event log, channels nobody allowed yet and the list of undelivered channel messages with links to Slack. Slack decides who can open such a link. The name of a private channel the owner is not in appears there only if a member shares it. The box for that is ticked beforehand when someone connects, can be cleared, and the sharing ends after seven days. An administrator who leaves the ClickUp workspace loses the panel within minutes.
 - The server never moves a private conversation into a place that includes someone who was not part of it. It compares the members before every run and stops if anyone else is in there.
 
 ## When the migration is over

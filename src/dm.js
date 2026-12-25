@@ -29,7 +29,7 @@ export async function moveDMs(env,s,input){
   for(const e of entries){
     const kind=e.self?'self':e.group?'group':'dm';
     const mv=await ensureMove(env.DB,{space:scopeOf(s),kind,source:e.id,actor:s.uid,label:e.label,priv:1},'send');
-    await env.DB.prepare("UPDATE mc_moves SET label=?,goal='send',run=1,next=0,code='',fails=0,flag='',opts=?,started=COALESCE(started,?),started_by=?,stage=CASE WHEN stage='done' THEN 'scan' ELSE stage END WHERE id=? AND until<=?")
+    await env.DB.prepare("UPDATE mc_moves SET label=?,goal='send',run=1,next=0,code='',fails=0,flag='',opts=?,started=COALESCE(started,?),started_by=?,marker='',stage=CASE WHEN stage='send' THEN stage ELSE 'scan' END WHERE id=? AND until<=?")
       .bind(e.label,JSON.stringify({archive:input.archive===true}),now(),s.uid,mv.id,now()).run();
   }
   await audit(env.DB,scopeOf(s),s.uid,J`${T(entries.length+' özel sohbet için aktarım başlatıldı','Transfer started for '+plural(entries.length,'private conversation'))}${input.archive===true?T(' · izin vermeyenler arşiv olarak',' · people without permission through the archive'):''}`);

@@ -1,7 +1,7 @@
 // Whole transfers against simulated providers, with the failures that stopped earlier versions.
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {world,ts,rich,file,png,clock,approval,site,load} from './sim.mjs';
+import {world,ts,rich,file,png,clock,approval,site,load,age} from './sim.mjs';
 
 const people=more=>({U1:{email:'u1@example.org',cu:'1',name:'Ada'},U2:{email:'u2@example.org',cu:'2',name:'Baran'},U3:{email:'u3@example.org',cu:'3',name:'Ece'},...more});
 const gone={UX:{email:'cem@example.org',name:'Cem',deleted:true}};
@@ -222,6 +222,24 @@ test('without the other side’s permission a person can still archive the conve
   assert.deepEqual(Object.values(w.channels)[0].members,['1','2']);
 });
 
+test('a permission to move conversations never turns into a channel, not even when the database fails while an instance starts',async()=>{
+  const w=world(people());w.slack.D1={id:'D1',members:['U1','U2']};w.history.D1=[1,2,3].map(i=>({ts:ts(i),user:'U'+(i%2+1),text:'m'+i}));
+  const a=await w.client('U1').login(true);await w.client('U2').login(true);
+  await a.api('moveDMs',{...approval,sources:(await a.dms()).filter(x=>!x.entry.self)});await w.cron(3);
+  const DB=w.env.DB,rows=()=>w.all('SELECT kind,source,stage FROM mc_moves ORDER BY kind'),only=[{kind:'dm',source:'D1',stage:'done'}];
+  // Every instance of the Worker has a database object of its own and looks at the schema once.
+  const instance=(fails=0)=>{w.env.DB={...DB,prepare:sql=>/SELECT k,v FROM mc_meta/.test(sql)&&fails-->0?{all:async()=>{throw Error('D1_ERROR: Network connection lost.')}}:DB.prepare(sql)}};
+  instance(1);assert.equal((await a.api('status')).ready,true,'one failure passes unnoticed');assert.deepEqual(rows(),only);
+  instance(2);assert.match((await a.api('status')).error,/Yeniden dene/);assert.equal((await a.api('status')).ready,true,'the next request looks again');await w.cron(3);assert.deepEqual(rows(),only);
+  // The same setup runs when a database comes back to an older schema.
+  w.db.exec("UPDATE mc_meta SET v='2' WHERE k='schema'");instance();await a.api('status');assert.deepEqual(rows(),only);
+  // Releases up to 3.2.2 could leave such a channel behind. It waits for a permission nobody can give, and people are asked for it.
+  const {space}=w.get('SELECT space FROM mc_moves');
+  w.db.prepare("INSERT INTO mc_moves(id,space,kind,source,label,priv,code,created,updated) VALUES(?,?,'channel','dm','DM',1,'reader',1,1)").run('d'.repeat(32),space);
+  w.db.exec("DELETE FROM mc_meta WHERE k='undm'");w.db.exec("UPDATE mc_jobs SET flag='expired',secret=NULL WHERE source='dm'");
+  let b=await a.api('board');assert.deepEqual([b.channels.map(m=>m.label),b.needs.map(n=>n.entry.label)],[['DM'],['DM']]);
+  instance();b=await a.api('board');assert.deepEqual([b.channels.length,b.needs.length,b.dms.length],[0,0,1]);assert.deepEqual(rows(),only);
+});
 test('a conversation with someone who left goes to a channel only its owner can see',async()=>{
   const w=world(people(gone));
   w.slack.D9={id:'D9',members:['U1','UX']};w.history.D9=[say(1,'UX','anahtar kimde?'),say(2,'U1','bende')];
@@ -319,6 +337,64 @@ test('messages written later are picked up by a new scan, including replies in o
   assert.equal(w.shown().find(m=>/geç yanıt/.test(m.content)).parent,w.shown()[0].id);assert.ok(reads()-n<=2,'unchanged threads are not read again');
 });
 
+// Written right now. The number keeps several of them apart.
+const fresh=(user,text,n=1,extra)=>({ts:Math.floor(clock.t)+'.'+String(n).padStart(6,'0'),user,text,...extra});
+const pages=w=>w.log.filter(r=>r.path.endsWith('conversations.history')&&!r.q.oldest);
+
+test('a transfer is done when Slack has nothing more, not when the list from its scan is empty',async()=>{
+  const w=world(people());open(w,[say(1,'U1','bir'),say(2,'U2','iki')],['U1','U2','U3']);
+  const a=await w.client('U1').login(),b=await w.client('U2').login(),e=await w.client('U3').login();await a.allow('#genel');await b.allow('#genel');await w.cron(1);assert.equal(w.move('#genel').code,'ready');
+  clock.t+=2*86400;w.history.C1.push(fresh('U1','iki gün sonra'),fresh('U2','geç yanıt',2,{thread_ts:ts(1)}),fresh('U3','izni olmayan',3));
+  await a.op('#genel','start');await w.cron(2);
+  // Everything that was known has moved. Ece wrote in the meantime, so the channel asks for her instead of calling itself done.
+  assert.deepEqual([w.move('#genel').stage,w.move('#genel').code],['send','perm']);assert.match(w.move('#genel').flag,/Ece/);assert.deepEqual(bodies(w),['bir','iki']);
+  assert.deepEqual((await a.api('board')).channels[0].authors.map(x=>[x.name,x.n,x.state]).sort(),[['Ada',1,'ok'],['Baran',1,'ok'],['Ece',1,'wait']]);
+  await e.allow('#genel');await w.cron(1);
+  assert.equal(w.move('#genel').stage,'done');assert.deepEqual(bodies(w).sort(),['bir','geç yanıt','iki','iki gün sonra','izni olmayan']);assert.equal(w.shown().find(m=>/geç yanıt/.test(m.content)).parent,w.shown()[0].id);
+});
+
+test('the last look costs one scan and ends, although people keep writing',async()=>{
+  const w=world(people());open(w,Array.from({length:240},(_,i)=>say(i+1,'U1','m'+i)));w.limit=100;
+  const {U1}=await start(w,'#genel',['U1']);w.log.length=0;let n=0;
+  w.afterPost=()=>{if(++n%40===0)w.history.C1.push(fresh('U1','yeni'+n,n))};
+  await w.cron(6);assert.equal(w.move('#genel').stage,'done');assert.equal(bodies(w).length,246);uniq(bodies(w));
+  assert.equal(pages(w).length,2,'two pages, read once');
+  // Asked again right away there is nothing to look at twice.
+  w.afterPost=null;w.log.length=0;await U1.op('#genel','sync');await w.cron(1);assert.equal(pages(w).length,2);assert.equal(w.move('#genel').stage,'done');
+});
+
+test('an interrupted scan begins again at the top, where new messages may have come in',async()=>{
+  for(const way of ['paused','without a reader','chosen again']){
+    // Hundreds of notices that stay in Slack and one message: sending is over at once, so only the scan itself can find the later one.
+    const w=world(people()),old=[...Array.from({length:900},(_,i)=>say(i+1,'U1','',{subtype:'channel_join'})),say(901,'U1','bir')],talk=way==='chosen again',label=talk?'Baran':'#genel';
+    open(w,[...old]);w.slack.D1={id:'D1',members:['U1','U2']};w.history.D1=[...old];const a=await w.client('U1').login(),choose=async()=>a.api('moveDMs',{...approval,sources:await a.dms()});
+    let n=0;w.fault=r=>r.path.endsWith('conversations.history')&&++n>3?new Response('{"ok":false,"error":"ratelimited"}',{status:429,headers:{'Retry-After':'70'}}):null;
+    await(talk?choose():a.allow(label));await w.cron(1);assert.deepEqual([w.move(label).stage,w.move(label).marker],['scan','n600']);
+    if(way==='without a reader')await a.api('revoke',{id:(await a.api('board')).grants[0].id});else await a.op(label,'pause');
+    await w.cron(3);clock.t+=3*86400;w.fault=null;w.history[talk?'D1':'C1'].push(fresh('U1','hafta sonu'));
+    if(way==='paused')await a.op(label,'start');else if(talk)await choose();else{assert.equal(w.move(label).code,'reader');await a.allow(label)}
+    await w.cron(2);
+    if(way==='without a reader')assert.deepEqual([w.move(label).code,w.move(label).stats.left],['ready',2]);
+    else{assert.equal(w.move(label).stage,'done');assert.deepEqual(bodies(w),['bir','hafta sonu'],way)}
+  }
+});
+
+test('a list that is seconds old is enough, and a last look nobody can take waits without open messages',async()=>{
+  const w=world(people());open(w,[say(1,'U1','bir')]);w.slack.C2={id:'C2',name:'satış',members:['U1']};w.history.C2=[say(1,'U1','iki')];
+  const a=await w.client('U1').login(),show=l=>{const m=w.move(l);return [m.stage,m.code,m.stats.left]},authors=async()=>(await a.api('board')).channels.find(c=>c.label==='#satış').authors.map(x=>[x.name,x.n]);
+  await a.allow('#genel');await a.api('tick');assert.deepEqual(show('#genel'),['send','ready',1]);await a.op('#genel','start');await a.api('tick');assert.deepEqual(show('#genel'),['done','',0]);assert.equal(pages(w).length,1);
+  // Here the last message takes a while, and the permission ends right after it.
+  await a.allow('#satış');await w.cron(1);assert.deepEqual(await authors(),[['Ada',1]]);const {id}=(await a.api('board')).grants.find(g=>g.label==='#satış');w.afterPost=async()=>{clock.t+=90;await a.api('revoke',{id})};
+  await a.op('#satış','start');await w.cron(2);assert.deepEqual(show('#satış'),['scan','reader',0]);assert.deepEqual(await authors(),[]);assert.deepEqual((await a.api('board')).needs,[],'whoever withdrew a permission is not asked for it');
+  w.afterPost=null;await a.allow('#satış');await w.cron(1);assert.deepEqual(show('#satış'),['done','',0]);assert.deepEqual(bodies(w),['bir','iki']);
+});
+
+test('a channel that had nothing to move still waits for its start when something comes in',async()=>{
+  const w=world(people());open(w,[]);const a=await w.client('U1').login();await a.allow('#genel');await w.cron(1);assert.equal(w.move('#genel').stage,'done');
+  w.history.C1.push(fresh('U1','ilk'));await a.op('#genel','sync');await w.cron(2);assert.equal(w.move('#genel').code,'ready');assert.equal(w.shown().length,0);
+  await a.op('#genel','start');await w.cron(1);assert.equal(w.move('#genel').stage,'done');w.history.C1.push(fresh('U1','ikinci',2));await a.op('#genel','sync');await w.cron(1);assert.deepEqual(bodies(w),['ilk','ikinci']);
+});
+
 test('a long message is split without losing a character',async()=>{
   const w=world(people()),long=Array.from({length:900},(_,i)=>'satır '+i+' '+'x'.repeat(40)).join('\n');
   open(w,[say(1,'U1',long),say(2,'U1','sonra')]);
@@ -407,6 +483,39 @@ test('a complete 2.8 database opens in 3.0, and 2.8 could still open it after a 
   assert.equal(w.get("SELECT COUNT(*) n FROM sqlite_master WHERE name='mc_author_rows'").n,0,'scratch data with names and addresses is gone');
   for(const sql of schema)w.db.exec(sql);
   w.db.exec("INSERT INTO mc_jobs(id,space,actor,source,label,priv,secret,expiry,cutoff,stage,marker,flag,until,updated) VALUES('r','s','U1','C1','#genel',0,NULL,0,'','scan','','',0,0)");
+});
+
+test('channels that an earlier 3.x read with a 2.x permission are read once more, and only what is missing moves',async()=>{
+  const w=world(people()),names=['bitti','tam','bekler','hazır','durdu','silindi','dışarıda','yeni'],label=n=>'#'+n;
+  names.forEach((name,i)=>{const id='C'+(i+1);w.slack[id]={id,name,members:['U1','U2']};w.history[id]=[say(1,'U1',name+' konu'),say(2,'U2',name+' yanıt',{thread_ts:ts(1)}),say(3,'U1',name+' iki')]});
+  const a=await w.client('U1').login(),b=await w.client('U2').login(),state=name=>{const m=w.move(label(name));return [m.stage,m.code,m.run].join(' ')},sent=()=>w.texts().filter(t=>/geç/.test(t)).sort();
+  await a.allow(...names.map(label));await b.allow(...names.map(label));await w.cron(1);await a.op('#dışarıda','out');
+  for(const n of names.filter(n=>!['hazır','dışarıda'].includes(n)))await a.op(label(n),'start');await w.cron(2);
+  // What such a release leaves behind: later messages are unknown, a thread with a later reply counts as read, and nobody is told.
+  await age(w);clock.t+=600;
+  names.forEach((name,i)=>{if(name==='tam')return;const reply=fresh('U2',name+' geç yanıt',1,{thread_ts:ts(1)});w.history['C'+(i+1)].push(reply,fresh('U1',name+' geç mesaj',2));w.db.prepare('UPDATE mc_replies SET latest=? WHERE move=?').run(reply.ts,w.move(label(name)).id)});
+  w.db.exec("UPDATE mc_moves SET stats=json_remove(stats,'$.read');DELETE FROM mc_meta WHERE k='reread';DELETE FROM mc_jobs WHERE source='C8'");
+  w.db.prepare("UPDATE mc_moves SET stage='send',code='paused',run=0 WHERE label='#durdu'").run();w.db.prepare("UPDATE mc_moves SET code='lost',run=0 WHERE label='#silindi'").run();
+  w.db.prepare("UPDATE mc_moves SET stage='send',run=1,lease='önceki',until=? WHERE label='#bekler'").run(Math.floor(clock.t)+200);
+  for(const n of names)if(n!=='bekler'){const c=w.move(label(n)).source;for(const x of n==='bitti'?[a]:[a,b])if(!['hazır','yeni'].includes(n))await x.allow(label(n))}
+  const deploy=()=>{w.env.DB={...w.env.DB}},before=w.shown().length;deploy();w.log.length=0;await a.api('board');
+  assert.deepEqual(names.map(state),['scan  1','scan  1','scan  1','scan  1','scan paused 0','scan lost 0','out  0','done  0']);
+  // A run of the earlier release may still be on its way. It has lost its hold, and nothing starts before it has ended.
+  assert.equal(w.get("SELECT COUNT(*) n FROM mc_moves WHERE lease IS NOT NULL").n,0);await w.cron(1);assert.equal(pages(w).length,0);
+  await w.cron(3);
+  assert.deepEqual(names.map(state),['send ready 0','done  0','scan reader 1','scan reader 1','scan paused 0','scan lost 0','out  0','done  0']);
+  assert.deepEqual(w.log.filter(r=>r.path.endsWith('conversations.replies')).map(r=>r.q.channel),['C1'],'threads that are complete are not read again');
+  assert.equal(w.shown().length,before,'finished channels are only checked');assert.equal(w.move('#bitti').stats.left,2);assert.equal(w.move('#bitti').goal,'scan','an administrator starts what turned up');assert.equal(new Set(pages(w).map(r=>r.q.channel)).size,2);
+  await b.allow('#bitti');for(const n of ['bekler','hazır']){await a.allow(label(n));await b.allow(label(n))}
+  for(const n of ['bitti','durdu'])await a.op(label(n),'start');await w.cron(2);assert.deepEqual(['bitti','bekler','hazır','durdu'].map(state),['done  0','done  0','send ready 0','done  0']);
+  assert.deepEqual(sent(),['bekler geç mesaj','bekler geç yanıt','bitti geç mesaj','bitti geç yanıt','durdu geç mesaj','durdu geç yanıt']);uniq(bodies(w));
+  for(const m of w.shown().filter(m=>/geç yanıt/.test(m.content)))assert.match(w.messages[m.parent].content,/konu$/);
+  // The one that counted as deleted turns up again. Its check needs nobody to start it.
+  await a.api('lost');assert.equal(state('silindi'),'scan  1');await w.cron(1);assert.equal(state('silindi'),'send ready 0');
+  // The complete one is as finished as before: new messages move without another start.
+  w.history.C2.push(fresh('U1','tam geç mesaj',3));await a.op('#tam','sync');await w.cron(1);assert.equal(state('tam'),'done  0');assert.ok(sent().includes('tam geç mesaj'));
+  // It happens once. The next start of the Worker leaves everything as it is.
+  const rows=()=>w.all('SELECT id,stage,run,code,marker FROM mc_moves ORDER BY id'),was=rows();deploy();await a.api('board');assert.deepEqual(rows(),was);
 });
 
 test('messages that 2.8 left without an answer are looked up in the whole conversation, not asked about one by one',async()=>{

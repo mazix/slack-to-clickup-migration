@@ -69,7 +69,7 @@ export async function exchange(env,s,provider,q){
       rotation=readRotation(j.authed_user,token);
     }
     // The intermediate cookie is only for completing the OAuth handshake.
-    return {inventory:!!s.inventory,uid,email,st:token,rotation,team,canFiles:scopes.has('files:read'),groups:groupRead&&scopes.has('mpim:history'),groupRead,exp:now()+600};
+    return {uid,email,st:token,rotation,team,canFiles:scopes.has('files:read'),groups:groupRead&&scopes.has('mpim:history'),groupRead,exp:now()+600};
   }
   check(s.st&&s.team===team&&allowed(env,s.email),T('Önce izinli Slack hesabını bağla.','Connect an allowed Slack account first.'));
   check(j.access_token,T('ClickUp OAuth [C1] • Erişim alınamadı. ClickUp uygulama ayarlarını kontrol et.','ClickUp OAuth [C1] • No access was returned. Check the settings of the ClickUp app.'));
