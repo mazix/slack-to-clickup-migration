@@ -62,7 +62,7 @@ test('an English reader meets no Turkish on any page, in any dialog, or in anyth
   }
   assert.match(ui.text(),/The migration has not started yet/);
   // Allowing channels, then everything an owner sees while they are scanned, wait and move
-  await ui.go('izinler');clean(ui);await ui.click(/Select all shown/);await ui.click(/^Allow 4 channels$/);assert.match(ui.text('box'),/lasts 7 days/);clean(ui,'box');await ui.click(/^Allow$/,'box');clean(ui);
+  await ui.go('izinler');clean(ui);await ui.click(/Select all shown/);assert.match(ui.text(),/3 channels selected/,'archived ones are only ticked by hand');await ui.check(/^#old/);await ui.click(/^Allow 4 channels$/);assert.match(ui.text('box'),/lasts 7 days.*archived in Slack\. Such channels do not move by default\. This way you add them/);clean(ui,'box');await ui.click(/^Allow$/,'box');clean(ui);
   await w.cron(1);await ui.advance(20000);await ui.go('ozet');clean(ui);await ui.click(/^Start/);clean(ui,'box');await ui.click(/Start transfer/,'box');clean(ui);
   await w.cron(2);await ui.advance(20000);await ui.advance(7000);clean(ui);assert.match(ui.text(),/No channel is left behind/);
   await ui.go('kanallar');clean(ui);for(const name of [/^#general/,/^#sales/,/^#secret/,/^#old/])await ui.click(name);clean(ui);

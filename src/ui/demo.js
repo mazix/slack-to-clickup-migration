@@ -11,7 +11,7 @@ const mail=name=>ascii(name).replace(' ','.')+'@example.org';
 let seq=0;
 const id=()=>(++seq).toString(16).padStart(32,'0'),proof='0'.repeat(64);
 const entry=(source,label,more={})=>({entry:{id:source,label,channel:true,private:false,archived:false,shared:false,...more},proof});
-const stats=(total,ok,more={})=>({total,left:Math.max(0,total-ok-(more.skip||0)-(more.fix||0)),ok,skip:0,fix:0,look:0,why:{},rate:0,streak:0,read:0,...more});
+const year=365*DAY,stats=(total,ok,more={})=>({total,left:Math.max(0,total-ok-(more.skip||0)-(more.fix||0)),ok,skip:0,fix:0,look:0,why:{},first:t0-5*year,last:t0-3*3600,rate:0,streak:0,read:0,...more});
 // name in both languages, total, moved, state, extra
 const rows=[
   ['genel','general',8420,8420],['duyurular','announcements',640,640],['ürün-tasarımı','product-design',3910,3910],['müşteri-başarısı','customer-success',5230,5230],['iş-ortakları','partners',1180,1180],['tedarik','procurement',2040,2040],['kalite','quality',1760,1760],
@@ -21,7 +21,8 @@ const rows=[
   ['finans','finance',2380,0,'perm',{priv:true,who:[['Onur Kılıç',412],['Lale Sezer',96]]}],['lojistik','logistics',1870,0,'perm',{who:[['Umut Eren',233]]}],['saha-ekibi','field-team',2640,0,'perm',{who:[['Kerem Doğan',540],['Pınar Güneş',75]]}],
   ['yönetim','management',980,0,'ready',{priv:true}],['insan-kaynakları','human-resources',1240,0,'ready',{priv:true}],['sunucu-anahtarları','server-keys',360,0,'ready',{priv:true}],['mobil-uygulama','mobile-app',3050,0,'ready'],
   ['bayi-destek','dealer-support',1420,310,'guests'],['proje-anka','project-phoenix',2190,0,'target'],['web-sitesi','website',1680,1677,'look'],['yemekhane','canteen',1510,0,'scan'],['test','test',44,0,'out'],
-  ['fuar','trade-fair',830,512,'lost'],['staj','internship',640,640,'lost']
+  ['fuar','trade-fair',830,512,'lost'],['staj','internship',640,640,'lost'],
+  ['ihracat','export',1413,0,'held',{there:1380,since:5*year}],['servis','service',2260,0,'held',{there:18,since:12*DAY}],['eski-projeler','old-projects',1320,0,'held',{archived:true}]
 ];
 const moves=rows.map(([tr,en,total,ok,state='done',more={}],i)=>{
   const s={id:id(),kind:'channel',source:'C'+(1000+i),label:T('#'+tr,'#'+en),priv:!!more.priv,target:ok?T(tr,en):'',stage:'done',goal:'send',run:false,busy:false,code:'',flag:'',next:0,stats:stats(total,ok,{skip:0}),opts:{},
@@ -36,6 +37,10 @@ const moves=rows.map(([tr,en,total,ok,state='done',more={}],i)=>{
   if(state==='look')s.stats=stats(total,ok,{fix:3,why:{'fix:file':2,'fix:unsure':1}});
   if(state==='scan')Object.assign(s,{stage:'scan',goal:'scan',run:true,started:null,stats:stats(total,0)});
   if(state==='out')Object.assign(s,{stage:'out',started:null});
+  if(state==='held')Object.assign(s,{stage:'send',goal:'scan',code:'decide',flag:'',started:null,authors:[{name:'Ada Yılmaz',n:Math.round(total*.6),why:'',state:'ok'},{name:'Umut Eren',n:Math.round(total*.4),why:'',state:'wait'}]});
+  // What the last count found on both sides. A channel that moved had nothing in ClickUp before.
+  const n=more.there||0;
+  Object.assign(s.stats,{archived:!!more.archived,there:{n,of:n?1:0,name:n?T(tr,en):'',same:true,first:n?t0-more.since:0,last:n?t0-DAY:0,at:t0-3600}});
   return s;
 });
 const named=tr=>moves.find(m=>m.label.tr==='#'+tr).label;
@@ -59,14 +64,16 @@ const permit=(m,days,old=false)=>({id:id(),source:m.source,label:m.label,priv:m.
 grants.owner=[moves[0],moves[18],moves[19],moves[26]].map((m,i)=>permit(m,3+i));
 grants.staff=[permit(moves[0],4),permit(moves[18],6),permit(moves[2],1,true)];
 const free=[entry('C1101',T('#bisiklet','#cycling')),entry('C1102',T('#eski-kampanyalar','#old-campaigns'),{archived:true}),entry('C1103',T('#tedarikçi-ortak','#supplier-shared'),{shared:true}),entry('C1104',T('#strateji','#strategy'),{private:true})];
+// Private channels of others, known because a member shared their names.
+const apart=[entry('C1105',T('#yatırım-komitesi','#investment-committee'),{private:true}),entry('C1106',T('#2019-taşınma','#2019-move'),{private:true,archived:true})];
 const allowedNote=T('Kanal izni verildi · koşul 7d-v2','Channel permission given · terms 7d-v2'),dmNote=T('DM yazar izni verildi · koşul 7d-v2','DM permission given · terms 7d-v2'),doneNote=n=>T('Bitti · '+n+' mesaj taşındı','Done · '+n+' messages moved');
 const log=[['info','',J`${named('pazarlama')} · ${T('Tarama bitti · 4310 kayıt, 4270 taşınacak','Scan finished · 4310 records, 4270 to move')}`],['warn','',J`${named('bayi-destek')} · ${T('Hedef kanalda şirket dışından hesap var · bayi@example.com','The target channel has accounts from outside the company · dealer@example.com')}`],
   ['audit','Ada Yılmaz',J`${named('üretim')} · ${T('Aktarım başlatıldı','Transfer started')}`],['warn','',J`${named('web-sitesi')} · ${T('Dosya aktarılamadı','A file could not be moved')} · HTTP 413`],['info','',J`${named('depo')} · ${doneNote(919)}`],
   ['audit','Baran Koç',J`${named('satış')} · ${allowedNote}`],['error','',J`${named('arge')} · ${T('ClickUp mesaj gönderimi • HTTP 503.','ClickUp message delivery • HTTP 503.')}`],['info','',J`${named('prototip')} · ${doneNote(1946)}`],
-  ['audit','Selin Öztürk',dmNote],['audit','Ada Yılmaz',J`${named('test')} · ${T('Kapsam dışına alındı','Left out')}`],['info','',J`DM · ${doneNote(820)}`]]
+  ['info','',J`${named('ihracat')} · ${T('Slack’te 1413 mesaj, ClickUp’ta 1380 mesaj. Yönetici karar verene kadar bekletiliyor.','1413 messages in Slack, 1380 messages in ClickUp. Held back until an administrator decides.')}`],['audit','Selin Öztürk',dmNote],['audit','Ada Yılmaz',J`${named('test')} · ${T('Kapsam dışına alındı','Left out')}`],['info','',J`DM · ${doneNote(820)}`]]
   .map(([level,who,text],i)=>({id:900-i,at:t0-240*i*i-60,level,code:'',text,who}));
 const note=(text,level='audit')=>log.unshift({id:901+log.length,at:now(),level,code:'',text,who:level==='audit'?me().name:''});
-const brief=m=>({stage:m.stage,code:m.code,run:m.run,stats:{total:m.stats.total,ok:m.stats.ok,left:m.stats.left}});
+const brief=m=>({stage:m.stage,goal:m.goal,code:m.code,run:m.run,stats:{total:m.stats.total,ok:m.stats.ok,left:m.stats.left}});
 function board(){
   const boss=role==='owner',r=me();
   const last=Math.floor(now()/3600);
@@ -97,7 +104,7 @@ const others=()=>crew.filter(n=>n!==me().name);
 const lines=[T('Revize teklif ekte. Cumaya kadar onaylayalım.','The revised quote is attached. Let’s approve it by Friday.'),T('Test sunucusunun anahtarı: sk_test_4eC39HqLyjWD','The key of the test server: sk_test_4eC39HqLyjWD'),T('Toplantıyı 14:30’a aldım, uygun mu?','I moved the meeting to 14:30, does that work?'),
   T('Müşteri numuneleri onayladı.','The customer approved the samples.'),T('Montaj fotoğraflarını ekledim.','I added the assembly photos.'),T('Teşekkürler, bakıyorum.','Thanks, I am looking at it.')];
 const ops={
-  start(m){Object.assign(m,{goal:'send',run:true,code:'',flag:'',started:m.started||now(),stage:m.stage==='done'?'scan':m.stage})},
+  start(m,x){if(x?.anyway)Object.assign(m.opts,{archived:true,anyway:true});Object.assign(m,{goal:'send',run:true,code:'',flag:'',started:m.started||now(),stage:m.stage==='done'?'scan':m.stage})},
   pause(m){Object.assign(m,{run:false,code:'paused',flag:''})},
   sync(m){Object.assign(m,{run:true,code:'',stage:'send',flag:''});m.stats.total+=12;m.stats.left+=12},
   retry(m){const s=m.stats;s.left+=s.fix;s.fix=0;s.why={};Object.assign(m,{run:true,code:'',stage:'send',flag:''})},
@@ -119,7 +126,16 @@ const act={
   verifyGrant:()=>({ok:true,expires:t0+5*DAY}),
   grantDM(){me().dm=t0+WEEK;note(dmNote);return {ok:true,dmPermission:true}},
   revokeDM(){me().dm=0;note(T('DM yazar izni kaldırıldı','DM permission withdrawn'));return {ok:true,dmPermission:false}},
-  channels:()=>({sources:[...moves.slice(0,role==='owner'?40:22).map(m=>entry(m.source,m.label,{private:m.priv})),...free].sort((a,b)=>a.entry.label.tr.localeCompare(b.entry.label.tr,'tr'))}),
+  channels(){
+    const boss=role==='owner',all=[...moves.slice(0,boss?moves.length:22).map(m=>entry(m.source,m.label,{private:m.priv,archived:!!m.stats.archived})),...free],open=all.filter(x=>boss||!x.entry.archived);
+    return {sources:open.sort((a,b)=>a.entry.label.tr.localeCompare(b.entry.label.tr,'tr')),kept:all.length-open.length};
+  },
+  add({source:{entry:e}}){
+    const i=apart.findIndex(x=>x.entry.id===e.id),{label}=apart.splice(i,1)[0].entry;
+    moves.push({...clone(moves[33]),id:id(),source:e.id,label,priv:true,stage:'scan',goal:'scan',run:true,code:'reader',flag:T('Bu kanal için geçerli izin yok. Bir üyesi izin vermeli.','There is no valid permission for this channel. A member has to allow it.'),next:now()+1800,stats:stats(0,0,{archived:true}),authors:[]});
+    note(J`${label} · ${T('Arşivdeki kanal listeye eklendi','Archived channel added to the list')}`);
+    return {ok:true};
+  },
   grant({source:{entry:e}}){
     const i=free.findIndex(x=>x.entry.id===e.id),label=i<0?moves.find(m=>m.source===e.id).label:free[i].entry.label;
     let m=moves.find(m=>m.source===e.id);
@@ -169,8 +185,10 @@ const act={
   people:()=>({people:over?crew.map((label,i)=>({label,email:mail(label),click:true,login:t0+4*DAY,dm:t0+(2+i%5)*DAY,needs:[],dms:{n:6+i*3%17,done:6+i*3%17,ok:900+i*317,left:0,fix:0}})):crew.map((label,i)=>({label,email:mail(label),click:i!==16,login:i<13&&i!==9?t0+4*DAY:0,dm:i%3!==2&&i<13?t0+(2+i%5)*DAY:0,needs:i===9||i===16?[named('finans')]:i===17?[named('lojistik')]:i===7||i===14?[named('saha-ekibi')]:[],
     dms:i<11&&i!==9?{n:6+i*3%17,done:i%4===1?3+i%3:6+i*3%17,ok:900+i*317,left:i%4===1?240:0,fix:0}:null}))}),
   events:x=>({events:log.filter(e=>!x.level||e.level===x.level),next:null}),
-  coverage:()=>({channels:over?[]:[...free.map(x=>({label:x.entry.label,private:x.entry.private,archived:x.entry.archived,shared:x.entry.shared,contacts:[],source:x})),
-    {label:T('#yatırım-komitesi','#investment-committee'),private:true,archived:false,shared:false,contacts:[mail('Baran Koç')],source:null}]})
+  coverage:()=>({channels:over?[]:[...free,...apart].map(x=>{
+    const {label,private:priv,archived,shared}=x.entry,mine=free.includes(x);
+    return {label,private:priv,archived,shared,contacts:mine?[]:[mail('Baran Koç')],mine,twin:x.entry.id==='C1101',source:x};
+  })})
 };
 const answer=(body,lang)=>inLanguage(clone(act[body.action](body)),lang);
 globalThis.demo=async body=>{

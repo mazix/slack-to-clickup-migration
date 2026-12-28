@@ -54,7 +54,9 @@ async function status(env,s,auth,ready){
 }
 const needsSlack=new Set(['listDMs','shareIndex','channels','grant','preview','send','settle','moveDMs','coverage','people','issues','events']);
 const shareFirst=T('Önce paylaşım seçimini onayla.','Confirm sharing first.');
-const adminActions=new Set(['targets','people','events','coverage','lost','place']);
+const adminActions=new Set(['targets','people','events','coverage','lost','place','add']);
+// An archived channel is not moved by default. Only an administrator puts one on the list, then its members can allow it too.
+const listed=async(db,space)=>new Set((await db.prepare("SELECT source FROM mc_moves WHERE space=? AND kind='channel' AND stage!='out'").bind(space).all()).results.map(r=>r.source));
 
 async function act(env,s,input,ctx){
   const db=env.DB,isAdmin=admin(s,env),isOwner=owner(s,env),space=scopeOf(s),action=input.action;
@@ -66,7 +68,19 @@ async function act(env,s,input,ctx){
     });
     case 'grantDM':checkConsent(input);await grantDM(env,s);await wakeDMs(db,space,s.uid);return {ok:true,dmPermission:true};
     case 'revokeDM':check(input.approved===true,T('İzni kaldırmayı onayla.','Confirm that you withdraw the permission.'));await revokeDM(db,s);return {ok:true,dmPermission:false};
-    case 'channels':return {sources:await signEntries(s,await listChannels(s))};
+    case 'channels':{
+      const all=await listChannels(s),on=isAdmin?null:await listed(db,space),open=all.filter(c=>isAdmin||!c.archived||on.has(c.id));
+      return {sources:await signEntries(s,open),kept:all.length-open.length};
+    }
+    // For a private channel the administrator is not in. It appears to its members from now on.
+    case 'add':{
+      check(isAdmin,T('Yönetici yetkisi gerekli.','Administrator rights are needed.'));
+      const entry=await verifiedEntry(s,input.source);
+      check(entry.channel===true&&entry.archived===true,T('Bir kanal seç.','Choose a channel.'));
+      const mv=await ensureMove(db,{space,kind:'channel',source:entry.id,label:entry.label,priv:Number(entry.private),opts:{archived:true}});
+      await audit(db,space,s.uid,J`${entry.label} · ${T('Arşivdeki kanal listeye eklendi','Archived channel added to the list')}`,mv.id);
+      return {ok:true};
+    }
     case 'grant':{
       checkConsent(input);
       check(s.canFiles,canRead);
@@ -74,8 +88,9 @@ async function act(env,s,input,ctx){
       check(entry.channel===true,T('Bir kanal seç.','Choose a channel.'));
       const c=await slackChannel(s.st,entry.id);
       check(c.priv===entry.private,T('Kanalın gizliliği değişti. Listeyi yenile.','The channel’s visibility has changed. Reload the list.'));
+      check(!c.archived||isAdmin||(await listed(db,space)).has(entry.id),T('Bu kanal Slack’te arşivlenmiş. Taşınması gerekiyorsa geçiş yöneticisi eklemeli.','This channel is archived in Slack. If it has to move, a migration administrator adds it first.'));
       const label='#'+c.name,g=await addGrant(env,s,{source:entry.id,label,priv:Number(c.priv),allowCreate:input.allowCreate===true});
-      const mv=await ensureMove(db,{space,kind:'channel',source:entry.id,label,priv:Number(c.priv)});
+      const mv=await ensureMove(db,{space,kind:'channel',source:entry.id,label,priv:Number(c.priv),opts:c.archived?{archived:isAdmin}:{}});
       if(g.created)await audit(db,space,s.uid,J`${label} · ${T('Kanal izni verildi · koşul ','Channel permission given · terms ')}${consentVersion}`,mv.id);
       await wake(db,space,entry.id);
       return {id:g.id};

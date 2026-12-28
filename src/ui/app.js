@@ -12,7 +12,7 @@ const reveal=id=>setTimeout(()=>el(id)?.scrollIntoView({block:'start'}),80);
 const showChannels=state=>{S.find.state=groupOf[state]??state;S.find.channel='';location.hash='kanallar'};
 function overview(){return S.me.admin?adminOverview():staffOverview()}
 function adminOverview(){
-  const all=channels(),inside=all.filter(m=>m.phase.key!=='out'),on=k=>inside.filter(m=>m.phase.key===k),moving=on('move'),done=[...on('done'),...on('look')];
+  const all=channels(),inside=all.filter(m=>!staysBehind(m)),held=all.filter(groups.held),on=k=>inside.filter(m=>m.phase.key===k),moving=on('move'),done=[...on('done'),...on('look')];
   const total=sum(inside,'total'),left=sum(inside,'left'),pct=total?Math.floor((total-left)/total*100):0,speed=pace(inside),open=sum(moving,'left');
   const ready=on('ready'),scanning=on('scan'),act=inside.filter(m=>groups.act(m)&&!forOwner(m)),waiting=waitingAuthors(inside.filter(m=>m.code==='perm')),closed=done.length===inside.length&&!on('look').length,lost=inside.filter(m=>m.code==='lost'),shut=inside.filter(locked).length,mine=inside.filter(openToMe),own=steps();
   const lead=[
@@ -20,6 +20,7 @@ function adminOverview(){
     left>0&&T(num(left)+' mesaj kaldı.',some(left,'message')+' left.'),
     shut>0&&T(num(shut)+' kanal bir üyesinin iznini bekliyor.',some(shut,'channel')+(shut===1?' waits':' wait')+' for the permission of a member.'),
     moving.length>0&&speed>1&&T('Süren aktarımlar yaklaşık '+span(open/speed*60)+' içinde biter.','Running transfers finish in about '+span(open/speed*60)+'.'),
+    held.length>0&&T(num(held.length)+' kanal varsayılan olarak taşınmıyor, kararı sende.',some(held.length,'channel')+(held.length===1?' does':' do')+' not move by default. You decide.'),
     scanning.length>0&&T(num(scanning.length)+' kanal hâlâ taranıyor, toplam artabilir.','The total may grow, '+some(scanning.length,'channel')+(scanning.length===1?' is':' are')+' still being scanned.'),
     closed&&inside.length>0&&T('Kanallar tamam. Slack’i kapatmadan önce aşağıdaki listeyi gözden geçir.','The channels are done. Go through the list below before you close Slack.')].filter(Boolean).join(' ');
   return [stage(!inside.length?T('Geçiş henüz başlamadı','The migration has not started yet'):closed?T('Bütün kanallar ClickUp’ta','All channels are in ClickUp'):total?T('Geçişin %'+pct+suffix(pct)+' tamam','The migration is '+pct+'% done'):shut&&!scanning.length?T('Kanallar izin bekliyor','Channels are waiting for permission'):T('Kanallar taranıyor','Channels are being scanned'),lead,
@@ -33,19 +34,20 @@ function adminOverview(){
     act.length>0&&h('section',{key:'act'},h('h2',decide()),lost.length>1&&h('div.bulk',btn(overAll(lost.length),()=>startOver(lost),{kind:'main',key:'over-overview'})),h('ul.rows.moves',act.slice(0,12).map((m,i)=>h('li',{key:m.id,'data-s':m.phase.key,css:{'--i':String(i)}},mark(m.phase.key),h('div',h('strong',m.label),h('span',stateText(m))),h('div.acts',nextStep(m))))),
       act.length>12&&link(T('Hepsini gör ('+num(act.length)+')','See all ('+num(act.length)+')'),()=>showChannels('act'),{key:'see-all'})),
     hourly(),
-    S.me.owner&&inside.length>0&&exitList(inside),
+    S.me.owner&&inside.length>0&&exitList(inside,held.length),
     own.todo>0&&h('section',{key:'own'},h('h2',T('Kendi adımların','Your own steps')),own.rows)];
 }
 const decide=()=>T('Senden karar bekleyenler','Waiting for your decision'),finishedTalks=(done,n)=>T(num(done)+' / '+num(n)+' sohbet bitti.',num(done)+' of '+some(n,'conversation')+' done.');
 // Can Slack be closed? Every line is counted from live data, none is ticked by hand.
-function exitList(inside){
-  const c=S.coverage,p=S.people,openly=(c||[]).filter(x=>!x.archived),kept=(c||[]).length-openly.length;
+function exitList(inside,held){
+  const c=S.coverage,p=S.people,openly=(c||[]).filter(x=>!x.archived),kept=(c||[]).length-openly.length,twins=openly.filter(x=>x.twin).length;
   const finished=inside.filter(m=>['done','look'].includes(m.phase.key)).length,fix=sum(inside,'fix'),dm=(p||[]).reduce((n,x)=>({n:n.n+(x.dms?.n||0),done:n.done+(x.dms?.done||0)}),{n:0,done:0});
   const away=(p||[]).filter(x=>!x.dms),covered=c?!openly.length:null,arrived=finished===inside.length,talked=p?!away.length&&dm.done===dm.n:null;
-  return h('section',{key:'exit'},h('h2',T('Slack’i kapatmaya hazır mıyız?','Are we ready to close Slack?'),h('span.tally',{'aria-hidden':'true'},[covered,arrived,!fix,talked,false].map((on,i)=>h('i',{key:i,'data-on':on||null})))),
+  return h('section',{key:'exit'},h('h2',T('Slack’i kapatmaya hazır mıyız?','Are we ready to close Slack?'),h('span.tally',{'aria-hidden':'true'},[covered,arrived,...(held?[false]:[]),!fix,talked,false].map((on,i)=>h('i',{key:i,'data-on':on||null})))),
     h('ul.rows',
-      step('cover',covered,T('Bütün kanallar kapsamda','Every channel is covered'),!c?T('Karşılaştırılıyor…','Comparing…'):openly.length?T(num(openly.length)+' kanala henüz kimse izin vermedi.',some(openly.length,'channel')+(openly.length===1?' has':' have')+' not been allowed by anyone yet.'):kept?T('Arşivdeki '+num(kept)+' kanal Slack’te kalacak.',some(kept,'archived channel')+' will stay in Slack.'):T('Açıkta kanal yok.','No channel is left behind.'),btn(T('Kanalları gör','See channels'),()=>{showChannels('');reveal('kapsam')},{key:'see-cover'}),c?'wait':'scan'),
+      step('cover',covered,T('Bütün kanallar kapsamda','Every channel is covered'),!c?T('Karşılaştırılıyor…','Comparing…'):openly.length?T(num(openly.length)+' kanala henüz kimse izin vermedi.'+(twins?' '+num(twins)+' tanesinin ClickUp’ta aynı adlı kanalı var.':''),some(openly.length,'channel')+(openly.length===1?' has':' have')+' not been allowed by anyone yet.'+(twins?' ClickUp has a channel of the same name for '+num(twins)+' of them.':'')):kept?T('Arşivdeki '+num(kept)+' kanal Slack’te kalacak.',some(kept,'archived channel')+' will stay in Slack.'):T('Açıkta kanal yok.','No channel is left behind.'),btn(T('Kanalları gör','See channels'),()=>{showChannels('');reveal('kapsam')},{key:'see-cover'}),c?'wait':'scan'),
       step('moves',arrived,T('Kanal aktarımları bitti','Channel transfers are finished'),T(num(finished)+' / '+num(inside.length)+' kanal bitti.',num(finished)+' of '+some(inside.length,'channel')+' done.'),btn(T('Kalanları gör','See the rest'),()=>showChannels(['act','wait','ready','move'].find(k=>inside.some(m=>groups[k](m)))||''),{key:'see-moves'}),'move'),
+      held>0&&step('held',false,T('Bekletilen kanallar','Channels held back'),T(num(held)+' kanal, Slack’te arşivlendiği veya ClickUp’ta zaten mesajı olduğu için bekletiliyor. Karar vermezsen Slack’te kalır.',some(held,'channel')+(held===1?' is held back because it is archived in Slack or has':' are held back because they are archived in Slack or have')+' messages in ClickUp already. Without your decision '+(held===1?'it stays':'they stay')+' in Slack.'),btn(T('Kanalları gör','See channels'),()=>showChannels('held'),{key:'see-held'}),'held'),
       step('fix',!fix,T('Kontrol bekleyen mesaj yok','No messages left to check'),fix?T(num(fix)+' mesaj için karar ver.','Decide about '+some(fix,'message')+'.'):T('Hepsi yerine ulaştı.','Everything arrived.'),btn(said.review(),()=>showChannels('act'),{key:'see-fix'}),'look'),
       step('dms',talked,T('Özel sohbetler taşındı','Private conversations have been moved'),!p?T('Kişiler eşleştiriliyor…','Matching people…'):[dm.n>0&&finishedTalks(dm.done,dm.n),away.length>0&&T(num(away.length)+' kişi henüz sohbetlerini taşımadı.',people(away.length)+(away.length===1?' has':' have')+' not moved their conversations yet.')].filter(Boolean).join(' '),h('a.btn',{href:'#kisiler'},T('Kişileri gör','See people')),p?'wait':'scan'),
       step('last',null,T('Son eşitleme','Final sync'),T('Slack’i yazmaya kapattıktan sonra bir kez daha çalıştır. Yalnızca eksik mesajlar taşınır.','Run it once more after Slack is closed for new messages. Only missing messages are moved.'),
@@ -106,7 +108,7 @@ function route(){
   setTimeout(()=>el('nav').querySelector('[aria-current]')?.scrollIntoView({inline:'center',block:'nearest'}),50);
 }
 const title=document.title;
-const headline=()=>{const m=channels().filter(x=>x.phase.key!=='out'),t=sum(m,'total');return t?percent((t-sum(m,'left'))/t):T('Hazırlık','Preparing')};
+const headline=()=>{const m=channels().filter(x=>!staysBehind(x)),t=sum(m,'total');return t?percent((t-sum(m,'left'))/t):T('Hazırlık','Preparing')};
 // Everything is said again in the other language, including what the Worker words.
 async function speak(to){
   lang=to;document.documentElement.lang=to;
@@ -140,7 +142,7 @@ function hourly(){
 function arrivedShare(){
   if(!S.me?.ready)return S.me?.32:null;
   if(!S.board)return null;
-  const moves=S.me.admin?channels().filter(m=>m.phase.key!=='out'):S.board.dms.map(m=>({...m,phase:phase(m)})),total=sum(moves,'total');
+  const moves=S.me.admin?channels().filter(m=>!staysBehind(m)):S.board.dms.map(m=>({...m,phase:phase(m)})),total=sum(moves,'total');
   if(!total)return S.me.admin?0:(3-steps().todo)*.3;
   return moves.every(m=>m.phase.key==='done')?1:Math.min(.97,1-sum(moves,'left')/total);
 }

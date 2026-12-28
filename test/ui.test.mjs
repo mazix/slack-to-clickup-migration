@@ -198,7 +198,7 @@ test('every state has its own colour, sign and words, and all of them can be rea
   const light=h=>{const [r,g,b]=h.slice(1).match(/../g).map(x=>parseInt(x,16)/255).map(v=>v<=.04045?v/12.92:((v+.055)/1.055)**2.4);return .2126*r+.7152*g+.0722*b};
   const long=c=>c.length===4?'#'+[...c.slice(1)].map(x=>x+x).join(''):c,ratio=(a,b)=>{const [x,y]=[light(long(a)),light(long(b))].sort((p,q)=>q-p);return (x+.05)/(y+.05)};
   const states=new Set([...js.matchAll(/say\('([a-z]+)'/g)].map(m=>m[1])),words=new Set([...js.match(/legendText=\(\)=>\(\{[\s\S]*?\}\)/)[0].matchAll(/([a-z]+):T\(/g)].map(m=>m[1]));
-  assert.deepEqual([...states].sort(),[...words].sort());assert.equal(states.size,9);
+  assert.deepEqual([...states].sort(),[...words].sort());assert.equal(states.size,10);
   const signs=new Set();
   for(const s of states){
     if(s==='out')continue;   // hollow, the default
@@ -209,7 +209,7 @@ test('every state has its own colour, sign and words, and all of them can be rea
     if(flat)assert.ok(ratio(v['--o'],flat)>=4.5,s+' sign on its colour');
     signs.add(v['--g']);assert.ok(css.includes(v['--g'].slice(4,-1)+':url('),s+' has a sign');
   }
-  assert.equal(signs.size,8);
+  assert.equal(signs.size,9);
   for(const ground of ['aubergine','berry','magenta','violet','azure'])assert.ok(ratio('#fff',named[ground])>=4.5,'white text on '+ground);
 });
 

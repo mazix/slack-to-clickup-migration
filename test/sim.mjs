@@ -46,8 +46,10 @@ export function world(users,vars={}){
   const clickUser=id=>Object.values(users).find(u=>u.cu===id);
   const st=id=>'slack-'+n+'-'+id,ct=id=>'cu-'+n+'-'+id;
   const plain=m=>m.format==='text/plain'?m.content:m.content.replace(/!?\[([^\]]*)\]\(#attachment#[^)]+\)/g,'$1').replace(/\\([!-/:-@[-`{-~])/g,'$1');
-  const show=(m,format)=>({id:m.id,type:'message',user_id:m.user_id,parent_channel:m.channel,...(m.parent?{parent_message:m.parent}:{}),date:m.date,content:format==='text/plain'?plain(m):m.content,replies_count:0});
+  const show=(m,format)=>({id:m.id,type:'message',user_id:m.user_id,parent_channel:m.channel,...(m.parent?{parent_message:m.parent}:{}),date:m.date,content:format==='text/plain'?plain(m):m.content,replies_count:Object.values(w.messages).filter(x=>x.parent===m.id).length});
   w.shown=()=>Object.values(w.messages).sort((a,b)=>a.n-b.n);
+  // Pages like ClickUp's: newest first, 50 to a page unless asked, never more than 100.
+  const listed=(rows,q)=>{const at=Number((q.get('cursor')||'c0').slice(1)),size=Math.min(100,Number(q.get('limit')||50)),next=at+size<rows.length?'c'+(at+size):'';return {data:rows.reverse().slice(at,at+size).map(x=>show(x,q.get('content_format'))),...(next?{next_cursor:next}:{})}};
   w.texts=channel=>w.shown().filter(m=>!channel||m.channel===channel).map(m=>m.content.split('\n').slice(1).join('\n'));
 
   globalThis.fetch=async(url,o={})=>{
@@ -147,14 +149,16 @@ export function world(users,vars={}){
     };
     if((m=p.match(/\/chat\/channels\/([^/]+)\/messages$/))){
       if(method==='POST')return add(m[1]);
-      return R({data:w.shown().filter(x=>x.channel===m[1]&&!x.parent).reverse().slice(0,Number(q.get('limit')||50)).map(x=>show(x,q.get('content_format')))});
+      const c=w.channels[m[1]];
+      if(!c||!visible(c))return R({err:'Channel not found'},404);
+      return R(listed(w.shown().filter(x=>x.channel===m[1]&&!x.parent),q));
     }
     if((m=p.match(/\/chat\/messages\/([^/]+)\/replies$/))){
       const parent=w.messages[m[1]];
       if(!parent)return R({err:'Message not found'},404);
       if(parent.parent)return R({err:'Replies cannot have replies'},400);
       if(method==='POST')return add(parent.channel,parent.id);
-      return R({data:w.shown().filter(x=>x.parent===parent.id).reverse().map(x=>show(x,q.get('content_format')))});
+      return R(listed(w.shown().filter(x=>x.parent===parent.id),q));
     }
     if((m=p.match(/\/chat\/channels\/([^/]+)$/))){const c=w.channels[m[1]];if(!c||!visible(c))return R({err:'no'},404);const {members,...x}=c;return R({data:x})}
     if((m=p.match(/\/chat\/messages\/([^/]+)$/)))return w.messages[m[1]]?R({data:show(w.messages[m[1]],q.get('content_format'))}):R({err:'no'},404);

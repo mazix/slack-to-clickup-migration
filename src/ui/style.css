@@ -31,6 +31,7 @@
 [data-s=move]{--c:linear-gradient(90deg,#1fa6da,var(--violet));--o:#fff;--t:#ebf0fe;--d:#3b33b4;--g:var(--g-move)}
 [data-s=done]{--c:var(--arrived);--o:#fff;--t:#efecfe;--d:#4a34c4;--g:var(--g-done)}
 [data-s=look]{--c:var(--glance);--o:#000;--t:#ffecf6;--d:#9b0f78;--g:var(--g-look)}
+[data-s=held]{--c:#5a6472;--o:#fff;--t:#eff1f4;--d:#434c59;--g:var(--g-held)}
 :root{
   --g-scan:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='%23000' stroke-width='2.6' stroke-linecap='round'%3E%3Ccircle cx='8.8' cy='8.8' r='4.9'/%3E%3Cpath d='m12.6 12.6 4 4'/%3E%3C/svg%3E");
   --g-ready:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath d='M6 4.6v10.8c0 1 1.1 1.6 2 1l8.2-5.4c.7-.5.7-1.5 0-2L8 3.6c-.9-.6-2 0-2 1Z'/%3E%3C/svg%3E");
@@ -40,6 +41,7 @@
   --g-move:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='%23000' stroke-width='2.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 10h13M11 4.5l5.5 5.5-5.5 5.5'/%3E%3C/svg%3E");
   --g-done:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='%23000' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m4 10.6 4 4 8-9'/%3E%3C/svg%3E");
   --g-look:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='%23000' stroke-width='2.2' stroke-linejoin='round'%3E%3Cpath d='M2.5 10S5.3 4.8 10 4.8 17.5 10 17.5 10 14.7 15.2 10 15.2 2.5 10 2.5 10Z'/%3E%3Ccircle cx='10' cy='10' r='2'/%3E%3C/svg%3E");
+  --g-held:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='%23000' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.4 4.6h13.2v3.6H3.4zM5 8.4v7.2h10V8.4M8.6 11.6h2.8'/%3E%3C/svg%3E");
   --g-out:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='%23000' stroke-width='2.6' stroke-linecap='round'%3E%3Cpath d='M5.5 10h9'/%3E%3C/svg%3E");
 }
 *{box-sizing:border-box}
@@ -110,7 +112,7 @@ main{flex:1;width:100%;padding:0 var(--gutter) 80px}
 section{margin-top:56px}
 section>h2+*{margin-top:14px}
 section>.hint{max-width:76ch}
-section>.hint+*{margin-top:16px}
+section>.hint+*,.rows+.hint{margin-top:16px}
 
 /* The stage every page opens on */
 .stage{position:relative;isolation:isolate;overflow-x:clip;--under:var(--bar);margin-inline:calc(var(--gutter)*-1);padding:34px var(--gutter) 48px;color:#fff}
@@ -313,6 +315,17 @@ li[data-ok=true] .box{border-radius:var(--ours);background:var(--arrived);box-sh
 [data-s=move] .bar i:first-child:after{content:"";position:absolute;inset:0;background:linear-gradient(90deg,transparent,#ffffffb3,transparent);animation:sheen 1.8s ease-in-out infinite}
 @keyframes sheen{from{transform:translateX(-100%)}to{transform:translateX(100%)}}
 .bar .fix{z-index:0;background:var(--orange)}
+/* What both sides have, each in its own colour. In a dialog the numbers are larger and the dates stand below. */
+.sides{display:grid;gap:3px;width:190px;flex:none;font-size:13.5px}
+.sides>div{--side:var(--aubergine);display:grid;grid-template-columns:auto 1fr;gap:0 10px;align-items:baseline}
+.sides>[data-side=click]{--side:var(--violet)}
+.sides dt{color:var(--soft)}
+.sides dd{text-align:right;font-weight:600;font-variant-numeric:tabular-nums}
+.sides>div:after{content:"";order:1;grid-column:1/-1;height:4px;border-radius:2px;background:linear-gradient(var(--side),var(--side)) 0/calc(var(--w)*100%) 100% no-repeat #4a154b1f}
+.sides[data-big]{gap:14px;width:auto;font-size:15px}
+.sides[data-big] dd:not(.dates){font:620 22px/1.2 var(--display)}
+.sides[data-big]>div:after{height:9px;border-radius:5px;margin:4px 0}
+.sides .dates{order:2;grid-column:1/-1;color:var(--soft);font-size:13.5px;font-weight:400;text-align:left}
 .count{color:var(--soft);font-size:13px;font-variant-numeric:tabular-nums}
 .line{display:grid;grid-template-columns:32px minmax(0,1fr) 190px 190px 36px;align-items:center;gap:16px;min-height:64px;padding:9px 10px 9px 14px}
 .line>.acts:empty{display:flex}
@@ -478,7 +491,7 @@ dialog::backdrop{background:#2a0a2bb3;animation:fade .25s}
   .tile span{font-size:13px}
   .line{grid-template-columns:32px minmax(0,1fr) auto;gap:8px 12px;padding:12px 10px 12px 12px}
   .line .x{grid-column:3;grid-row:1;justify-self:end}
-  .line .progress{grid-column:2;grid-row:2;width:auto}
+  .line :is(.progress,.sides){grid-column:2;grid-row:2;width:auto}
   .line>.acts{grid-column:3;grid-row:2}
   .line>.acts:empty{display:none}
   .more{padding:4px 14px 20px}
@@ -520,4 +533,4 @@ dialog::backdrop{background:#2a0a2bb3;animation:fade .25s}
 /* No motion for whoever asked their system for less of it, or stopped it at the foot of the page. */
 [data-still] *,[data-still] *:before,[data-still] *:after,[data-still] dialog::backdrop{animation:none!important;transition:none!important}
 @media(prefers-reduced-motion:reduce){*,*:before,*:after,dialog::backdrop{animation:none!important;transition:none!important}}
-@media(forced-colors:active){.mark,.bubble,.bar i,.wake,.box,.tile,.tide,.face{forced-color-adjust:none}}
+@media(forced-colors:active){.mark,.bubble,.bar i,.sides>div:after,.wake,.box,.tile,.tide,.face{forced-color-adjust:none}}

@@ -36,7 +36,7 @@ export async function init(db){
   const raw=db.raw??db;
   if(ready.has(raw))return;
   let known={};
-  const ask=()=>db.prepare("SELECT k,v FROM mc_meta WHERE k IN ('schema','reread','undm')").all();
+  const ask=()=>db.prepare("SELECT k,v FROM mc_meta WHERE k IN ('schema','reread','undm','weighed')").all();
   try{known=Object.fromEntries((await ask().catch(()=>sleep(250).then(ask))).results.map(r=>[r.k,r.v]))}
   // Only a database without this table is a new one. Whatever else went wrong, the next request looks again.
   catch(e){if(await db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE name='mc_meta'").first())throw e}
@@ -58,8 +58,18 @@ export async function init(db){
   // Up to 3.2.2 one failed read of that table set the database up again, and a permission to move conversations became
   // a channel called "DM" that nobody can read. The conversations themselves are rows of their own.
   if(!known.undm)await db.batch([db.prepare("DELETE FROM mc_moves WHERE kind='channel' AND source='dm'"),db.prepare("INSERT OR IGNORE INTO mc_meta(k,v) VALUES('undm','1')")]);
+  if(!known.weighed)await weighAgain(db);
   ready.add(raw);
 }
+// Up to 3.2.4 nobody looked into ClickUp before a transfer. Channels that are ready or waiting, and of which nothing has
+// arrived yet, get that look once. It takes a permission that can read them, so the others stay as they are until their
+// start. The two minutes are for the release before this one, which would call them ready again without a look.
+const weighAgain=db=>db.batch([
+  db.prepare(`UPDATE mc_moves AS m SET run=1,next=?,code=CASE code WHEN 'ready' THEN '' ELSE code END
+    WHERE NOT EXISTS(SELECT 1 FROM mc_meta WHERE k='weighed') AND kind='channel' AND stage='send' AND (code='ready' OR run=1) AND COALESCE(json_extract(stats,'$.ok'),0)=0
+    AND EXISTS(SELECT 1 FROM mc_jobs j WHERE j.space=m.space AND j.source=m.source AND j.secret IS NOT NULL AND j.expiry>? AND j.terms>=2)`).bind(now()+120,now()),
+  db.prepare("INSERT OR IGNORE INTO mc_meta(k,v) VALUES('weighed','1')")
+]);
 // Up to 3.2.0 a permission from 2.x could read a whole channel although it ends at its approval. What was written later is
 // missing there, and nothing says so. Those channels are read once more from the start. A finished one is only checked:
 // an administrator starts what turns up. The two minutes let a run of the release before this one end first.

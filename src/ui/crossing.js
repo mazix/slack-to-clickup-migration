@@ -6,17 +6,22 @@ function phase(m){
   const s=m.stats||{},say=(key,text)=>({key,text});
   if(m.stage==='out')return say('out',T('Kapsam dışı','Left out'));
   if(m.stage==='done'&&m.code!=='lost')return s.fix?say('look',T('Bitti, '+num(s.fix)+' mesaj kontrol bekliyor','Done, '+some(s.fix,'message')+' to check')):say('done',T('Bitti','Done'));
+  if(m.code==='decide')return say('held',T('Bekletiliyor','Held back'));
   if(decisions.has(m.code))return say('stop',T('Senden karar bekliyor','Needs your decision'));
   if(waits.has(m.code))return say('wait',T('İzin bekliyor','Waiting for permission'));
   if(m.code==='paused'||!m.run&&m.goal==='send')return say('paused',T('Duraklatıldı','Paused'));
-  if(m.code==='ready'||m.stage==='send'&&m.goal!=='send')return say('ready',T('Başlatmaya hazır','Ready to start'));
+  if(m.code==='ready'||m.stage==='send'&&m.goal!=='send'&&!m.run)return say('ready',T('Başlatmaya hazır','Ready to start'));
+  if(m.stage==='send'&&m.goal!=='send')return say('scan',T('ClickUp’taki mesajlar sayılıyor','Counting the messages in ClickUp'));
   if(m.code==='quota')return say('move',m.next?T('Kota doldu, '+hour(m.next)+' sularında sürecek','Rate limit reached, continues around '+hour(m.next)):T('Kota doldu, birazdan sürecek','Rate limit reached, continues shortly'));
   if(m.code==='retry')return say('move',T('Kısa bir aradan sonra sürecek','Continues after a short break'));
   if(m.stage!=='send')return say('scan',s.ok?T('Yeni mesajlar aranıyor','Looking for new messages'):T('Geçmiş taranıyor','Scanning the history'));
   return say('move',T('Taşınıyor','Moving'));
 }
+// Why a channel does not move by default. The numbers of both sides stand next to it.
+const whyHeld=({stats:{archived,there}})=>[archived&&T('Slack’te arşivlenmiş.','Archived in Slack.'),there?.n===null?T('ClickUp’taki mesajları sayılamadı.','Its messages in ClickUp could not be counted.'):there?.n>0&&(there.same?T('ClickUp’ta zaten mesajı var.','Has messages in ClickUp already.'):T('ClickUp’ta benzer adlı bir kanalda mesaj var.','ClickUp has messages in a channel with a similar name.'))].filter(Boolean).join(' ');
 // Where a person has to act, the server says why. Everything else is said by the state itself.
 function stateText(m){
+  if(m.phase.key==='held')return whyHeld(m);
   if(!['wait','stop'].includes(m.phase.key)||!m.flag)return m.phase.text;
   const why=m.flag.replace(' · ',': ');
   return m.code==='error'&&m.next?why.replace(/\.?$/,'. ')+T(hour(m.next)+' sularında yeniden denenecek.','Trying again around '+hour(m.next)+'.'):why;
@@ -101,7 +106,7 @@ function crossing(items,unit,open){
     tip&&h('span.tip',{css:{'--x':px(between(tip.x,110,W-110)),'--y':px(tip.y)}},tip.text));
 }
 const legendText=()=>({move:T('Taşınıyor','Moving'),ready:T('Hazır','Ready'),wait:T('İzin bekliyor','Waiting for permission'),stop:T('Karar bekliyor','Needs a decision'),scan:T('Taranıyor','Scanning'),paused:T('Duraklatıldı','Paused'),
-  look:T('Kontrol bekliyor','To check'),done:T('Bitti','Done'),out:T('Kapsam dışı','Left out')});
+  look:T('Kontrol bekliyor','To check'),done:T('Bitti','Done'),held:T('Bekletiliyor','Held back'),out:T('Kapsam dışı','Left out')});
 // The states as large bubbles with their counts. Each opens the list behind it.
 function legend(items,open){
   const n={};

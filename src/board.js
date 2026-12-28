@@ -5,7 +5,7 @@ import {stCall} from './http.js';
 import {admin,owner,ownerEmail,allowed} from './config.js';
 import {noteDetail} from './content.js';
 import {directory} from './directory.js';
-import {signEntries,listChannels,privateIndex,ownerOf} from './sources.js';
+import {signEntries,listChannels,privateIndex,ownerOf,chatChannels,plainName} from './sources.js';
 import {dmSource} from './grants.js';
 import {getMeta,audit} from './store.js';
 import {moveFor,requeue,tally} from './moves.js';
@@ -14,19 +14,24 @@ import {decide} from './deliver.js';
 // A channel permission covers an author when it is active, matches the channel's visibility and reaches the last message.
 const covered="EXISTS(SELECT 1 FROM mc_jobs g WHERE g.space=m.space AND g.source=m.source AND g.actor=a.actor AND g.priv=m.priv AND g.secret IS NOT NULL AND g.expiry>? AND (g.terms>=2 OR g.cutoff>a.last))";
 // Who is asked to allow a channel: authors whose waiting messages no permission covers and, once nobody's permission can
-// read the channel, everyone whose own ran out or was given under earlier terms. Whoever withdrew theirs is left alone.
+// read the channel, everyone whose own ran out or was given under earlier terms. Whoever withdrew theirs is left alone, and
+// nobody is asked for a channel that is held back until an administrator decides.
 const mustAllow=one=>`(SELECT a.actor,m.source,m.label,m.priv,a.pending FROM mc_authors a JOIN mc_moves m ON m.id=a.move
-    WHERE m.space=?${one?' AND a.actor=?':''} AND m.kind='channel' AND m.stage!='out' AND a.pending>0 AND a.why='' AND NOT ${covered}
+    WHERE m.space=?${one?' AND a.actor=?':''} AND m.kind='channel' AND m.stage!='out' AND COALESCE(json_extract(m.stats,'$.held'),0)=0 AND a.pending>0 AND a.why='' AND NOT ${covered}
   UNION ALL SELECT g.actor,m.source,m.label,m.priv,0 FROM mc_jobs g JOIN mc_moves m ON m.space=g.space AND m.source=g.source
     WHERE g.space=?${one?' AND g.actor=?':''} AND m.kind='channel' AND m.code='reader' AND (g.flag='expired' OR g.secret IS NOT NULL AND (g.terms<2 OR g.expiry<=?)))`;
+const known=({part,begun,held,...stats})=>stats;   // without notes the engine keeps for itself
 const view=m=>({id:m.id,kind:m.kind,source:m.source,label:m.label,priv:!!m.priv,target:m.target_name||'',stage:m.stage,goal:m.goal,run:!!m.run,busy:m.until>now(),code:m.code,flag:unpacked(m.flag),next:m.next,
-  stats:JSON.parse(m.stats),opts:JSON.parse(m.opts),started:m.started,updated:m.updated,finished:m.finished});
+  stats:known(JSON.parse(m.stats)),opts:JSON.parse(m.opts),started:m.started,updated:m.updated,finished:m.finished});
 // "full" adds the authors of every channel. An open page polls without them and keeps the last list.
 export async function board(env,s,full=true){
   const db=env.DB,space=scopeOf(s),isAdmin=admin(s,env),isOwner=owner(s,env),t=now();
+  // The name of a private channel that the owner added is known from a member who shared it with the owner. Other
+  // administrators see the channel once a member allowed it.
+  const allowedOnce="(m.priv=0 OR ?=1 OR json_extract(m.stats,'$.total')>0 OR EXISTS(SELECT 1 FROM mc_jobs g WHERE g.space=m.space AND g.source=m.source))";
   const [jobs,moves,needs,authors,index,hours]=(await db.batch([
     db.prepare('SELECT id,source,label,priv,expiry,terms,flag,updated,secret IS NOT NULL AND expiry>? AS active FROM mc_jobs WHERE space=? AND actor=? AND (secret IS NOT NULL OR updated>?) ORDER BY updated DESC').bind(t,space,s.uid,t-WEEK),
-    db.prepare("SELECT * FROM mc_moves m WHERE space=? AND (actor=? OR kind='channel' AND (?=1 OR EXISTS(SELECT 1 FROM mc_jobs g WHERE g.space=m.space AND g.source=m.source AND g.actor=? AND g.secret IS NOT NULL AND g.expiry>?))) ORDER BY label").bind(space,s.uid,Number(isAdmin),s.uid,t),
+    db.prepare("SELECT * FROM mc_moves m WHERE space=? AND (actor=? OR kind='channel' AND (?=1 AND "+allowedOnce+" OR EXISTS(SELECT 1 FROM mc_jobs g WHERE g.space=m.space AND g.source=m.source AND g.actor=? AND g.secret IS NOT NULL AND g.expiry>?))) ORDER BY label").bind(space,s.uid,Number(isAdmin),Number(isOwner),s.uid,t),
     db.prepare('SELECT source,label,priv,MAX(pending) pending FROM '+mustAllow(true)+' GROUP BY source ORDER BY label').bind(space,s.uid,t,space,s.uid,t),
     db.prepare("SELECT a.move,a.actor,a.label,a.why,a.pending,"+covered+" AS granted FROM mc_authors a JOIN mc_moves m ON m.id=a.move WHERE m.space=? AND m.kind='channel' AND a.pending>0 AND ?=1 ORDER BY a.pending DESC").bind(t,space,Number(isAdmin&&full)),
     db.prepare('SELECT items,seen FROM mc_index WHERE space=? AND actor=? AND seen>?').bind(space,s.uid,t-WEEK),
@@ -49,7 +54,7 @@ export async function board(env,s,full=true){
     hours:hours.map(r=>[r.hour,r.sent]),
     health:isAdmin?{cron:Number(await getMeta(db,'cron')||0),every:Number(await getMeta(db,'every')||0)}:null};
 }
-const brief=m=>({stage:m.stage,code:m.code,run:m.run,stats:{total:m.stats.total,ok:m.stats.ok,left:m.stats.left}});
+const brief=m=>({stage:m.stage,goal:m.goal,code:m.code,run:m.run,stats:{total:m.stats.total,ok:m.stats.ok,left:m.stats.left}});
 
 export async function people(env,s){
   const db=env.DB,space=scopeOf(s),t=now(),dir=await directory(env,s,true);
@@ -76,7 +81,7 @@ export async function events(env,s,input){
 // Slack channels nobody has allowed yet. Private ones appear only when the owner is a member or a member shared their list.
 export async function coverage(env,s){
   const db=env.DB,space=scopeOf(s),t=now();
-  const known=new Set((await db.prepare("SELECT source FROM mc_moves WHERE space=? AND kind='channel'").bind(space).all()).results.map(r=>r.source));
+  const listed=new Set((await db.prepare("SELECT source FROM mc_moves WHERE space=? AND kind='channel'").bind(space).all()).results.map(r=>r.source));
   const list=new Map((await listChannels(s)).map(c=>[c.id,{...c,mine:true,contacts:[]}]));
   for(const r of (await db.prepare('SELECT email,items FROM mc_index WHERE space=? AND seen>?').bind(space,t-WEEK).all()).results){
     if(!allowed(env,r.email))continue;
@@ -85,9 +90,10 @@ export async function coverage(env,s){
       list.get(c.id).contacts.push(r.email);
     }
   }
-  const open=[...list.values()].filter(c=>!known.has(c.id)).sort(byLabel);
-  const signed=await signEntries(s,open.filter(c=>c.mine).map(({mine,contacts,...c})=>c)),proofs=new Map(signed.map(x=>[x.entry.id,x]));
-  return {channels:open.map(c=>({label:c.label,private:c.private,archived:c.archived,shared:c.shared,contacts:c.contacts,source:proofs.get(c.id)||null}))};
+  const open=[...list.values()].filter(c=>!listed.has(c.id)).sort(byLabel),signed=await signEntries(s,open.map(({mine,contacts,...c})=>c));
+  // Some of them were moved another way. Without an answer from ClickUp the list simply does not say so.
+  const twins=new Set((await chatChannels(s).catch(()=>[])).map(c=>plainName(c.name)).filter(Boolean));
+  return {channels:open.map((c,i)=>({label:c.label,private:c.private,archived:c.archived,shared:c.shared,contacts:c.contacts,mine:c.mine,twin:twins.has(plainName(c.label)),source:signed[i]}))};
 }
 export async function shareIndex(env,s){
   const data=await privateIndex(s),body=JSON.stringify(data);

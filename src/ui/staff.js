@@ -62,6 +62,7 @@ async function allowChannels(sources){
   const n=sources.length,label=sources[0].entry.label;
   if(!await ask({title:n===1?T(label+' için izin ver','Allow '+label):allowText(n),ok:T('İzin ver','Allow'),
     body:()=>[n>1&&h('p.names',list(sources.map(x=>x.entry.label),12)),channelTerms(),
+      S.me.admin&&sources.some(x=>x.entry.archived)&&notice('warn',T('Seçtiklerin arasında Slack’te arşivlenmiş kanal var. Böyle kanallar varsayılan olarak taşınmaz, bunları sen eklemiş olursun.','Your choice includes a channel that is archived in Slack. Such channels do not move by default. This way you add them.')),
       sources.some(x=>x.entry.shared)&&notice('warn',T('Seçtiklerin arasında başka bir şirketle paylaşılan kanal var. O kişilerin mesajları da adlarıyla taşınır, ClickUp kanalına eklenmezler.','Your choice includes a channel shared with another company. The messages of those people are moved with their names, but they are not added to the ClickUp channel.'))]}))return;
   await each(sources,source=>patient('grant',{approved:true,consentVersion,allowCreate:true,source}),x=>x.entry.label,done=>T(num(done)+' kanala izin verildi',some(done,'channel')+' allowed'),T('İzin verildi','Channel allowed'));
   S.pick.clear();
@@ -93,7 +94,7 @@ async function dropPermit(id,name,text){
 }
 const verify=(id,name)=>link(T('Doğrula','Check'),async()=>{await api('verifyGrant',id?{id}:{});toast(T(name+' izni çalışıyor','The permission for '+name+' works'))},{key:'verify-'+(id||'dm')});
 async function catalog(){
-  S.channels??=(await patient('channels')).sources;
+  if(!S.channels){const {sources,kept}=await patient('channels');Object.assign(S,{channels:sources,kept})}
   draw();
   return S.channels;
 }
@@ -104,10 +105,10 @@ async function renew(...wanted){
   await allowChannels(hits);
 }
 // Progress of a channel this person allowed: only its state and how far it is.
-const progressOf=m=>phase({goal:m.code==='ready'?'scan':'send',next:0,...m});
+const progressOf=m=>phase({next:0,...m});
 const stateOf=m=>{
   const p=progressOf(m);
-  return p.key==='wait'?m.code==='reader'?T('Bir üyenin iznini yenilemesi bekleniyor','Waiting for a member to renew the permission'):T('Diğer yazarların izni bekleniyor','Waiting for the permission of other authors'):p.key==='stop'?T('Yöneticinin kararı bekleniyor','Waiting for an administrator’s decision')
+  return p.key==='wait'?m.code==='reader'?T('Bir üyenin iznini yenilemesi bekleniyor','Waiting for a member to renew the permission'):T('Diğer yazarların izni bekleniyor','Waiting for the permission of other authors'):['stop','held'].includes(p.key)?T('Yöneticinin kararı bekleniyor','Waiting for an administrator’s decision')
     :p.key==='ready'?T('Yönetici başlatacak','An administrator will start it'):p.key==='move'?T('Taşınıyor, ','Moving, ')+percent(share(m)):p.text;
 };
 const until=t=>T('Bitiş '+when(t)+', '+span(t-now())+' kaldı','Ends '+when(t)+', '+span(t-now())+' left');
@@ -117,6 +118,7 @@ function permitsView(){
   const row=(key,look,name,note,...acts)=>h('li',{key,...(typeof look==='boolean'?{'data-ok':String(look)}:{'data-s':look})},typeof look==='boolean'?ticked(look):mark(look),h('div',h('strong',name),h('span',note)),h('div.acts',acts));
   const allowed=new Set(active.filter(g=>!g.old).map(g=>g.source)),open=(S.channels||[]).filter(x=>!allowed.has(x.entry.id));
   const seen=open.filter(x=>matches(x.entry.label,S.find.catalog)&&(S.find.kind==='private'?x.entry.private:S.find.kind==='public'?!x.entry.private:true)),chosen=open.filter(x=>S.pick.has(x.entry.id));
+  const usual=seen.filter(x=>!x.entry.archived),every=usual.length>0&&usual.every(x=>S.pick.has(x.entry.id));   // archived ones are only ticked one by one
   const drop=T('Kaldır','Withdraw'),talks=T('Sohbet aktarımı','moving your conversations');
   return [stage(T('İzinlerin','Your permissions'),T('Her izin 7 gün sürer. Çıkış yapmak izni kapatmaz, buradan istediğin an kaldırabilirsin.','Each permission lasts 7 days. Signing out does not end it. You can withdraw it here at any time.')),
     needsBlock(),
@@ -133,10 +135,11 @@ function permitsView(){
       h('p.hint',T('Bir kanalın taşınabilmesi için en az bir üyesinin izin vermesi yeterli. Aktarımı yöneticiler başlatır.','A channel can move once one of its members allows it. Administrators start the transfer.')),
       !S.channels?h('p.quiet',T('Kanallar yükleniyor…','Loading channels…')):[
         h('div.tools',search('catalog',T('Kanal ara','Search channels')),segments(T('Kanal türü','Channel type'),S.find.kind||'',[['',T('Tümü','All'),open.length],['public',T('Herkese açık','Public')],['private',T('Özel','Private')]],v=>{S.find.kind=v}),
-          link(seen.length&&seen.every(x=>S.pick.has(x.entry.id))?T('Seçimi kaldır','Clear selection'):T('Görünenleri seç','Select all shown'),()=>{const all=seen.every(x=>S.pick.has(x.entry.id));for(const x of seen)S.pick[all?'delete':'add'](x.entry.id)},{key:'all-channels',disabled:!seen.length})),
+          link(every?T('Seçimi kaldır','Clear selection'):T('Görünenleri seç','Select all shown'),()=>{for(const x of usual)S.pick[every?'delete':'add'](x.entry.id)},{key:'all-channels',disabled:!usual.length})),
         h('ul.rows.picks',seen.slice(0,400).map(x=>h('li',{key:x.entry.id},tick(x.entry.label,S.pick.has(x.entry.id),v=>{S.pick[v?'add':'delete'](x.entry.id);draw()},
-          {note:[x.entry.private?T('Özel kanal','Private channel'):'',x.entry.archived?T('arşivde','archived'):'',x.entry.shared?T('başka bir şirketle paylaşılıyor','shared with another company'):''].filter(Boolean).join(', ')})))),
-        !seen.length&&h('p.quiet',S.channels.length?open.length?noChannel():T('Erişebildiğin bütün kanallara izin verdin.','You have allowed every channel you can access.'):T('Erişebildiğin bir kanal bulunamadı.','There is no channel you can access.'))],
+          {note:[x.entry.private?T('Özel kanal','Private channel'):'',x.entry.archived?T('Slack’te arşivlenmiş','archived in Slack'):'',x.entry.shared?T('başka bir şirketle paylaşılıyor','shared with another company'):''].filter(Boolean).join(', ')})))),
+        !seen.length&&h('p.quiet',S.channels.length?open.length?noChannel():T('Erişebildiğin bütün kanallara izin verdin.','You have allowed every channel you can access.'):T('Erişebildiğin bir kanal bulunamadı.','There is no channel you can access.')),
+        S.kept>0&&h('p.hint',T('Slack’te arşivlenmiş '+num(S.kept)+' kanal bu listede yok, varsayılan olarak taşınmazlar. Taşınması gereken varsa geçiş yöneticisine söyle.',some(S.kept,'channel')+' archived in Slack '+(S.kept===1?'is':'are')+' not on this list and '+(S.kept===1?'does':'do')+' not move by default. If one has to move, tell a migration administrator.'))],
       chosen.length>0&&h('div.sticky',h('span',T(num(chosen.length)+' kanal seçildi',some(chosen.length,'channel')+' selected')),btn(allowText(chosen.length),()=>allowChannels(chosen),{kind:'main',key:'allow-chosen'}))),
     h('section',h('h2',T('Özel kanallarının adları','Names of your private channels')),
       h('p.hint',b.index?!b.index.count?T('Özel kanalın olmadığı için paylaşılan bir ad yok.','You have no private channels, so there are no names to share.')

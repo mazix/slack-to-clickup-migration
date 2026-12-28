@@ -1,7 +1,7 @@
 // Slack conversations a person may pick, and the ClickUp conversation each of them goes to.
 // Isolation rule: nobody can end up in the ClickUp conversation who was not in the Slack one.
 import {Stop,check,enc,hash,slackUID,clickID,cleanName,byLabel,scopeOf,T} from './core.js';
-import {stCall,cuCall,slackPages,rowsOf,nextCursor} from './http.js';
+import {stCall,cuCall,slackPages,clickPages,rowsOf,nextCursor} from './http.js';
 import {groupAccess} from './config.js';
 import {wordsOf} from './content.js';
 import {directory,whyArchive} from './directory.js';
@@ -29,8 +29,12 @@ export async function verifiedEntry(s,source){
 export const chatRoot=s=>'v3/workspaces/'+s.workspace+'/chat/channels';
 export const sameName=(a,b)=>normalize(a)===normalize(b);
 const normalize=n=>String(n||'').normalize('NFC').trim().replace(/^#/,'').toLowerCase();
+// Names people take for the same channel although they are spelled differently, such as "Satış Ekibi" and "#satis-ekibi".
+export const plainName=n=>normalize(n).replaceAll('ı','i').normalize('NFD').replace(/[^\p{L}\p{N}]/gu,'');
 export const isChannel=c=>!!c&&c.type==='CHANNEL'&&clickID(c.id)&&['PUBLIC','PRIVATE'].includes(c.visibility)&&!c.archived&&!c.is_archived;
 export const memberID=m=>String(m?.user_id??m?.user?.id??m?.id??m);
+// Every channel this person can see in ClickUp.
+export const chatChannels=s=>clickPages(s.ct,chatRoot(s),'channels','&channel_types=CHANNEL');
 export async function listChannels(s){
   const list=await slackPages(s.st,'conversations.list',{types:'public_channel,private_channel',exclude_archived:'false'},'channels');
   const entries=list.filter(c=>/^[CG][A-Z0-9]+$/.test(c.id)&&c.name&&!c.is_mpim&&!c.is_im&&typeof c.is_private==='boolean'&&(!c.is_private||c.is_member))

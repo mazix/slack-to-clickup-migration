@@ -56,7 +56,7 @@ Worker'da **Settings → Variables and Secrets** bölümünü açın. Aşağıda
 | `CLICKUP_WORKSPACE_ID` | ClickUp çalışma alanının sayısal kimliği |
 | `ALLOWED_EMAIL_DOMAIN` | İki platformda da kullanılan tek e-posta alan adı, örneğin `example.org` |
 | `EMAIL_ALIASES` | İsteğe bağlı. Slack'te kişisel adresiyle kayıtlı olanların şirket adresi: `ad@mail.example.com=ad@example.org`. Birden fazlaysa virgülle ayırın. |
-| `MIGRATION_ADMINS` | Virgülle ayrılmış yönetici e-postaları. Kanal aktarımlarını başlatır ve izlerler. Boşsa yönetici yoktur. |
+| `MIGRATION_ADMINS` | Virgülle ayrılmış yönetici e-postaları. Kanal aktarımlarını başlatır ve izler, bekletilen kanallar için karar verirler. Boşsa yönetici yoktur. |
 | `MIGRATION_OWNER` | Geçiş sorumlusunun e-postası. Yönetici listesinde de olmalıdır. |
 | `SLACK_CLIENT_ID`, `CLICKUP_CLIENT_ID` | İlgili uygulamanın Client ID değeri |
 | `ENABLE_GROUP_DMS` | Yukarıdaki tablodan seçtiğiniz değer |
@@ -88,12 +88,28 @@ Worker'da **Edit code** ile [worker.js](../worker.js) içeriğini yerleştirip *
 ## 5. Geçişi yürütme
 
 1. **Duyurun.** Genel bakış ve Kişiler sekmelerindeki hatırlatma metinlerini kopyalayıp paylaşabilirsiniz. Metin, sayfanın açık olduğu dilde kopyalanır. Taşınan her mesaj ClickUp'ta yeni mesaj sayılır. Çalışanlardan geçiş boyunca sohbet bildirimlerini sessize almalarını isteyin. ClickUp bağlanırken **DM izni ver** ve **Özel kanallarımın adlarını geçiş sorumlusuyla paylaş** kutuları seçili gelir. İşareti kaldıran o izin olmadan bağlanır, ikisi de sonradan **İzinler** sekmesinden verilip kaldırılabilir. Duyurunuzda bunu yazın. Kanal izni ayrıca verilir.
-2. **Kapsamı tamamlayın.** Kanallar sekmesinin altındaki **Henüz izin verilmemiş kanallar** listesi, Slack'te kalacak kanalları gösterir. Üyesi olduğunuz kanallara kendiniz izin verebilirsiniz. Üyesi olmadığınız özel kanallar, bir üye kanal adlarını paylaşırsa görünür.
+2. **Kapsamı tamamlayın.** Kanallar sekmesinin altındaki **Henüz izin verilmemiş kanallar** listesi, Slack'te kalacak kanalları gösterir. Üyesi olduğunuz kanallara kendiniz izin verebilirsiniz. Üyesi olmadığınız özel kanallar, bir üye kanal adlarını paylaşırsa görünür. ClickUp'ta aynı adlı kanalı olanlar listede işaretlidir. Slack'te arşivlenmiş kanalları yalnızca yönetici ekler: **Arşivdekileri göster** deyip kanalın yanındaki **Ekle** düğmesine basın. Üyesi olmadığınız özel bir kanalsa eklediğinizde üyelerinin **İzinler** sekmesinde görünür.
 3. **Başlatın.** Taraması biten kanallar **Hazır** görünür. Topluca başlatabilirsiniz. İzni eksik yazarı olan kanal bekler, izin gelince kendiliğinden sürer. Beklemek istemezseniz kanalın ayrıntılarında **İzin vermeyenleri bekleme** seçeneğini açın. Aktarım bitmeden önce geçmiş bir kez daha okunur, beklerken veya taşınırken yazılanlar da gelir.
-4. **Karar bekleyenleri çözün.** Panel, kendi çözemediği durumları ayrı bir listede ve ne yapılacağıyla birlikte gösterir.
-5. **Slack'i yazmaya kapatın**, ardından Genel bakış'taki **Son eşitleme** ile biten kanallarda yeni mesajları alın. Yalnızca eksikler taşınır. İzinler 7 gün sürdüğü için kapanış tarihini buna göre seçin, süresi dolan izinler yeniden istenir.
-6. **Slack'i kapatmaya hazır mıyız?** listesindeki satırlar tamamlanınca Slack'ten yönetici olarak bir dışa aktarım da alıp saklayın, sonra planı kapatın. Slack planını geçiş bitmeden düşürmeyin, eski mesaj ve dosyalar gizlenir.
-7. **Temizleyin.** Slack uygulamasını ve ClickUp OAuth uygulamasını silin, Worker'ın secret değerlerini kaldırın. D1 veritabanını yeniden aktarım ihtimali bitene kadar saklayın, içindeki teslim kayıtları kopya oluşmasını önler. Sonra onu da silin.
+4. **Bekletilenler için karar verin.** Slack'te arşivlenmiş veya ClickUp'ta zaten mesajı olan kanallar varsayılan olarak taşınmaz. [Ayrıntısı aşağıda](#varsayılan-olarak-taşınmayan-kanallar).
+5. **Karar bekleyenleri çözün.** Panel, kendi çözemediği durumları ayrı bir listede ve ne yapılacağıyla birlikte gösterir.
+6. **Slack'i yazmaya kapatın**, ardından Genel bakış'taki **Son eşitleme** ile biten kanallarda yeni mesajları alın. Yalnızca eksikler taşınır. İzinler 7 gün sürdüğü için kapanış tarihini buna göre seçin, süresi dolan izinler yeniden istenir.
+7. **Slack'i kapatmaya hazır mıyız?** listesindeki satırlar tamamlanınca Slack'ten yönetici olarak bir dışa aktarım da alıp saklayın, sonra planı kapatın. Slack planını geçiş bitmeden düşürmeyin, eski mesaj ve dosyalar gizlenir.
+8. **Temizleyin.** Slack uygulamasını ve ClickUp OAuth uygulamasını silin, Worker'ın secret değerlerini kaldırın. D1 veritabanını yeniden aktarım ihtimali bitene kadar saklayın, içindeki teslim kayıtları kopya oluşmasını önler. Sonra onu da silin.
+
+## Varsayılan olarak taşınmayan kanallar
+
+Henüz hiçbir mesajı taşınmamış bir kanal iki durumda **Bekletilen** listesine düşer.
+
+- Kanal Slack'te arşivlenmiştir.
+- ClickUp'ta aynı adlı veya adı çok benzeyen bir kanal vardır ve içinde mesaj bulunur. Kanal daha önce başka bir araçla taşınmış olabilir.
+
+Satırda iki taraftaki mesaj sayısı yan yana durur. ClickUp'taki sayıya yanıtlar dahildir, Slack'teki sayıya sistem kayıtları dahil değildir. **Karar ver** penceresi iki tarafın ilk ve son mesaj tarihini de gösterir. Sayılar birbirine yakınsa kanal büyük olasılıkla zaten taşınmıştır.
+
+- **Yine de taşı** aktarımı başlatır. Slack'teki mesajlar ClickUp'taki aynı adlı kanala, oradakilerin altına eklenir. Başka bir yere gitmelerini istiyorsanız önce ayrıntılardan **Hedefi seç** deyin.
+- **Kapsam dışına al** kanalı Slack'te bırakır. Hiçbir şey seçmezseniz de kanal Slack'te kalır, geçişin tamamlanmasını engellemez.
+- **Sayıları yenile** ayrıntılardadır ve iki tarafı baştan sayar.
+
+Karar verilene kadar kimseden bu kanal için izin istenmez. Daha önce verilmiş izinler geçerli kalır. Arşivdeki bir kanalı yönetici listeye kendisi eklediyse arşivde olması yeniden sorulmaz. Aktarımı başlamış kanallar etkilenmez, bu yüzden kanalları Slack'te taşındıktan sonra arşivleyin.
 
 ## Bir kanalı baştan taşıma
 
@@ -115,6 +131,7 @@ Eksik veya yanlış taşınan bir kanalı baştan taşıyabilirsiniz.
 - Şirketten ayrılan, ClickUp hesabı olmayan veya kanalın üyesi olmayan yazarların mesajları, kanala izin veren bir üyenin hesabından **Slack arşivi** başlığıyla gönderilir.
 - Yanıtlar ClickUp'ta da yanıt olarak kalır. İletilen mesajlar alıntı, Drive gibi dış dosyalar bağlantı olarak gelir.
 - Dosya başına 500 MiB, mesaj başına 10 ek sınırı vardır. ClickUp planınızın dosya ve depolama sınırı daha düşükse o geçerlidir. Taşınamayan dosya aktarımı durdurmaz, kontrol listesine düşer.
+- Slack'te arşivlenmiş veya ClickUp'ta zaten mesajı olan kanallar, yönetici karar vermeden taşınmaz.
 - Uygulama mesajları varsayılan olarak taşınmaz, yanıt almış olanlar taşınır. Kanal ayrıntılarından hepsini açabilirsiniz.
 - Emoji tepkileri, sabitlenenler, düzenleme geçmişi ve Slack sistem kayıtları taşınmaz.
 - Hız ClickUp planına bağlıdır. Free, Unlimited ve Business planlarında hesap başına dakikada 100 istek kabul edilir. Aktarım kota dolunca bekler ve kendiliğinden sürer.
@@ -146,11 +163,15 @@ Yeni `worker.js` içeriğini **Edit code** ile yerleştirip **Deploy** seçin. A
 
 3.2.2'den itibaren DM izni ve özel kanal adlarının paylaşımı bağlanırken seçili gelir. Daha önce bağlanmış olanlar bunları **İzinler** sekmesinden verebilir veya çıkış yapıp yeniden bağlanabilir.
 
+3.3.0, hazır olan veya izin bekleyen ve henüz hiçbir mesajı gitmemiş kanalları birkaç dakika içinde bir kez kontrol eder. Slack'te arşivlenmiş veya ClickUp'ta zaten mesajı olanlar **Bekletilen** listesine geçer, daha önce başlatmış olsanız da. Verilmiş izinler, oturumlar ve mesajı gitmeye başlamış aktarımlar etkilenmez.
+
 ## Sorun giderme
 
 - **redirect_uri hatası:** İki uygulamanın adreslerini `APP_ORIGIN` ve doğru `/callback/...` yoluyla birebir karşılaştırın.
 - **Slack [S6], şirket hesabınla giriş yap:** Kişi Slack'te başka bir adresle kayıtlıdır. [Slack'teki adresini düzeltin](https://slack.com/help/articles/360002069588-Fix-and-prevent-duplicate-accounts) veya `EMAIL_ALIASES` değişkenine iki adresini yazın. Verilmiş izinler etkilenmez. Kişinin mesajı olan kanallar artık arşivden göndermek yerine onun iznini bekler.
 - **İzin bekleniyor:** Kanalın ayrıntılarında kimin beklendiği yazar. Giriş yapmak kanal izni vermez.
+- **Bekletiliyor:** Kanal Slack'te arşivlenmiştir veya ClickUp'ta zaten mesajı vardır. [İki sayıya bakıp karar verin](#varsayılan-olarak-taşınmayan-kanallar).
+- **Bir çalışan, kanalını İzinler sekmesinde bulamıyor:** Kanal Slack'te arşivlenmiştir. Kanallar sekmesinin altındaki listeden siz ekleyin, sayfasını yenileyince görür.
 - **İzni eski koşullarla verilmiş:** 2.x'te verilen izin onaydan sonra yazılanları kapsamaz, bu yüzden kanal okunmaz. Kanala erişiminiz varsa satırdaki **Kanala izin ver** yeterlidir. Yoksa daha önce izin vermiş bir üyesi yenilemelidir, **Kişiler** sekmesinden hatırlatabilirsiniz.
 - **Listede "DM" adlı bir kanal var:** Gerçek bir kanal değildir, özel sohbet aktarımlarını etkilemez. 3.2.2 ve öncesinde veritabanına bir an ulaşılamayınca oluşabiliyordu. 3.2.3 onu kendiliğinden kaldırır, daha eski sürümde **Kapsam dışına al** yeterlidir.
 - **Hedefi seç:** ClickUp'ta aynı adda birden fazla kanal, farklı gizlilikte bir kanal veya göremediğiniz bir kanal vardır. Doğru hedefi ayrıntılardan seçin.
