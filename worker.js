@@ -1,4 +1,4 @@
-// Slack → ClickUp Migration Center • Cloudflare Worker (ES module) • 3.2.3
+// Slack → ClickUp Migration Center • Cloudflare Worker (ES module) • 3.2.4
 // Built from src/ by build.mjs. Change the sources, not this file.
 
 // ── core ──────────────────────────────────────────────────────────────────
@@ -190,11 +190,21 @@ async function clickPages(token,path,key,params=''){
 
 // Appearance is independent of the list of identities allowed into the workspace.
 const defaults={"name": "Migration Center", "domain": "", "team": "", "workspace": "", "admins": "", "logo": "", "color": "#5941ce", "language": "tr"};
-const version='3.2.3';
+const version='3.2.4';
 const companyDomain=env=>mail(env.ALLOWED_EMAIL_DOMAIN??defaults.domain);
 const matchesDomain=(email,domain)=>/^[^@\s]+@[^@\s]+$/.test(mail(email))&&mail(email).split('@')[1]===domain;
 const allowed=(env,email)=>matchesDomain(email,companyDomain(env));
 const colleague=(email,s)=>matchesDomain(email,mail(s.email).split('@')[1]);
+// Somebody who joined Slack with a private address goes by the company address that EMAIL_ALIASES gives for it:
+// "name@mail.example.com=name@example.org, …". It only says which ClickUp account is theirs. Signing in still takes both accounts.
+function slackMail(env,email){
+  const own=mail(email);
+  for(const pair of String(env.EMAIL_ALIASES||'').split(/[,;\n]+/)){
+    const [from,to]=pair.split('=').map(mail);
+    if(from&&to&&from===own)return to;
+  }
+  return own;
+}
 const spaces=env=>({team:env.SLACK_TEAM_ID??defaults.team,workspace:env.CLICKUP_WORKSPACE_ID??defaults.workspace});
 // The line above every moved message is read by the whole company, so it has one language. The interface follows each reader.
 const messageLanguage=env=>String(env.MESSAGE_LANGUAGE||defaults.language).trim().toLowerCase()==='en'?'en':'tr';
@@ -429,7 +439,7 @@ async function exchange(env,s,provider,q){
     check(j.team?.id===team,T('Slack [S2] • Şirket çalışma alanıyla giriş yap.','Slack [S2] • Sign in with the company workspace.'));
     check(uid&&token,T('Slack [S3] • Kullanıcı erişimi alınamadı. User Token Scopes ayarlarını kontrol et.','Slack [S3] • No user access was returned. Check the User Token Scopes.'));
     const profile=(await stCall(token,'users.info',{user:uid})).user;
-    const email=mail(profile?.profile?.email);
+    const email=slackMail(env,profile?.profile?.email);
     check(profile?.id===uid&&!profile.is_bot&&!profile.is_app_user&&!profile.is_stranger&&!profile.deleted,T('Slack [S4] • Kullanıcı hesabı doğrulanamadı.','Slack [S4] • The user account could not be verified.'));
     check(email,T('Slack [S5] • E-posta okunamadı. users:read.email iznini kontrol et.','Slack [S5] • The email address could not be read. Check the users:read.email scope.'));
     check(allowed(env,email),T('Slack [S6] • @'+companyDomain(env)+' uzantılı şirket hesabınla giriş yap.','Slack [S6] • Sign in with your @'+companyDomain(env)+' company account.'));
@@ -1432,7 +1442,7 @@ async function directory(env,s,fresh=false){
   for(const u of users){
     if(!slackUID(u.id))continue;
     if(u.is_bot||u.is_app_user||u.id==='USLACKBOT')bots.add(u.id);
-    const email=mail(u.profile?.email),name=cleanName(u.profile?.real_name||u.real_name||u.profile?.display_name||u.name)||u.id;
+    const email=slackMail(env,u.profile?.email),name=cleanName(u.profile?.real_name||u.real_name||u.profile?.display_name||u.name)||u.id;
     names[u.id]=name;
     const outside=!!u.is_stranger||!!u.team_id&&u.team_id!==s.team||!u.deleted&&!colleague(email,s);
     people.set(u.id,{uid:u.id,name,email,active:!u.deleted,bot:bots.has(u.id),outside,click:!u.deleted&&!outside&&clickBy.get(email)||''});

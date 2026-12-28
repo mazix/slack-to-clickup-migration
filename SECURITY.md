@@ -1,6 +1,6 @@
 # Data handling and reporting
 
-Run a separate Worker and D1 database for each organisation. Restrict access to the Worker code, secrets, database, logs and backups to trusted operators. The email domain, workspace IDs, administrators and owner control access. Display names and logos have no role in authorisation.
+Run a separate Worker and D1 database for each organisation. Restrict access to the Worker code, secrets, database, logs and backups to trusted operators. The email domain, the address aliases, workspace IDs, administrators and owner control access. An alias gives a Slack account with another address the company address of its owner, who still has to sign in to the ClickUp account with that address. Display names and logos have no role in authorisation.
 
 ## What the service handles
 

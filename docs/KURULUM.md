@@ -55,6 +55,7 @@ Worker'da **Settings → Variables and Secrets** bölümünü açın. Aşağıda
 | `SLACK_TEAM_ID` | Slack çalışma alanının T ile başlayan kimliği |
 | `CLICKUP_WORKSPACE_ID` | ClickUp çalışma alanının sayısal kimliği |
 | `ALLOWED_EMAIL_DOMAIN` | İki platformda da kullanılan tek e-posta alan adı, örneğin `example.org` |
+| `EMAIL_ALIASES` | İsteğe bağlı. Slack'te kişisel adresiyle kayıtlı olanların şirket adresi: `ad@mail.example.com=ad@example.org`. Birden fazlaysa virgülle ayırın. |
 | `MIGRATION_ADMINS` | Virgülle ayrılmış yönetici e-postaları. Kanal aktarımlarını başlatır ve izlerler. Boşsa yönetici yoktur. |
 | `MIGRATION_OWNER` | Geçiş sorumlusunun e-postası. Yönetici listesinde de olmalıdır. |
 | `SLACK_CLIENT_ID`, `CLICKUP_CLIENT_ID` | İlgili uygulamanın Client ID değeri |
@@ -148,6 +149,7 @@ Yeni `worker.js` içeriğini **Edit code** ile yerleştirip **Deploy** seçin. A
 ## Sorun giderme
 
 - **redirect_uri hatası:** İki uygulamanın adreslerini `APP_ORIGIN` ve doğru `/callback/...` yoluyla birebir karşılaştırın.
+- **Slack [S6], şirket hesabınla giriş yap:** Kişi Slack'te başka bir adresle kayıtlıdır. [Slack'teki adresini düzeltin](https://slack.com/help/articles/360002069588-Fix-and-prevent-duplicate-accounts) veya `EMAIL_ALIASES` değişkenine iki adresini yazın. Verilmiş izinler etkilenmez. Kişinin mesajı olan kanallar artık arşivden göndermek yerine onun iznini bekler.
 - **İzin bekleniyor:** Kanalın ayrıntılarında kimin beklendiği yazar. Giriş yapmak kanal izni vermez.
 - **İzni eski koşullarla verilmiş:** 2.x'te verilen izin onaydan sonra yazılanları kapsamaz, bu yüzden kanal okunmaz. Kanala erişiminiz varsa satırdaki **Kanala izin ver** yeterlidir. Yoksa daha önce izin vermiş bir üyesi yenilemelidir, **Kişiler** sekmesinden hatırlatabilirsiniz.
 - **Listede "DM" adlı bir kanal var:** Gerçek bir kanal değildir, özel sohbet aktarımlarını etkilemez. 3.2.2 ve öncesinde veritabanına bir an ulaşılamayınca oluşabiliyordu. 3.2.3 onu kendiliğinden kaldırır, daha eski sürümde **Kapsam dışına al** yeterlidir.

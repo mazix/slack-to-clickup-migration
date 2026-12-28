@@ -42,7 +42,7 @@ export function world(users,vars={}){
     SLACK_CLIENT_ID:'s',SLACK_CLIENT_SECRET:'ss',CLICKUP_CLIENT_ID:'c',CLICKUP_CLIENT_SECRET:'cc',MIGRATION_ADMINS:'u1@example.org',ENABLE_GROUP_DMS:'true',...vars};
 
   const J=(o,status=200,h={})=>new Response(JSON.stringify(o),{status,headers:{'Content-Type':'application/json',...h}});
-  const slackUser=id=>{const u=users[id];return {id,team_id:u.team||team,deleted:!!u.deleted,is_bot:!!u.bot,is_stranger:!!u.team,profile:{email:u.email,real_name:u.name||id}}};
+  const slackUser=id=>{const u=users[id];return {id,team_id:u.team||team,deleted:!!u.deleted,is_bot:!!u.bot,is_stranger:!!u.team,profile:{email:u.slackEmail??u.email,real_name:u.name||id}}};
   const clickUser=id=>Object.values(users).find(u=>u.cu===id);
   const st=id=>'slack-'+n+'-'+id,ct=id=>'cu-'+n+'-'+id;
   const plain=m=>m.format==='text/plain'?m.content:m.content.replace(/!?\[([^\]]*)\]\(#attachment#[^)]+\)/g,'$1').replace(/\\([!-/:-@[-`{-~])/g,'$1');

@@ -1,7 +1,7 @@
 // Sign-in with Slack and ClickUp, the encrypted session cookie and Slack token rotation.
 import {Stop,check,now,rand,mail,WEEK,scopeOf,lockValue,openValue,T,J} from './core.js';
 import {requestJSON,stCall,cuCall} from './http.js';
-import {allowed,companyDomain,spaces,vaultReady,groupMode} from './config.js';
+import {allowed,companyDomain,slackMail,spaces,vaultReady,groupMode} from './config.js';
 
 const cookieName='__Host-migration';
 const sessionSeconds=WEEK;
@@ -57,7 +57,7 @@ export async function exchange(env,s,provider,q){
     check(j.team?.id===team,T('Slack [S2] • Şirket çalışma alanıyla giriş yap.','Slack [S2] • Sign in with the company workspace.'));
     check(uid&&token,T('Slack [S3] • Kullanıcı erişimi alınamadı. User Token Scopes ayarlarını kontrol et.','Slack [S3] • No user access was returned. Check the User Token Scopes.'));
     const profile=(await stCall(token,'users.info',{user:uid})).user;
-    const email=mail(profile?.profile?.email);
+    const email=slackMail(env,profile?.profile?.email);
     check(profile?.id===uid&&!profile.is_bot&&!profile.is_app_user&&!profile.is_stranger&&!profile.deleted,T('Slack [S4] • Kullanıcı hesabı doğrulanamadı.','Slack [S4] • The user account could not be verified.'));
     check(email,T('Slack [S5] • E-posta okunamadı. users:read.email iznini kontrol et.','Slack [S5] • The email address could not be read. Check the users:read.email scope.'));
     check(allowed(env,email),T('Slack [S6] • @'+companyDomain(env)+' uzantılı şirket hesabınla giriş yap.','Slack [S6] • Sign in with your @'+companyDomain(env)+' company account.'));
