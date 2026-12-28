@@ -11,7 +11,7 @@ const channel=(w,id,name,history,extra={})=>{w.slack[id]={id,name,members:['U1',
 function there(w,name,n,replies=0,extra={}){
   const id='there'+w.seq++;
   w.channels[id]={id,type:'CHANNEL',name,visibility:'PUBLIC',members:['1','2','3'],...extra};
-  const put=(k,parent)=>{const m='x'+w.seq++;w.messages[m]={id:m,channel:id,parent,user_id:'3',content:'önceden '+k,format:'text/plain',date:(1700000000+k)*1000,n:-1e6+w.seq};return m};
+  const put=(k,parent)=>{const m='x'+w.seq++;w.messages[m]={id:m,channel:id,parent,user_id:'3',content:'önceden '+k,format:'text/plain',date:(1700040000+k)*1000,n:-1e6+w.seq};return m};
   for(let i=0;i<n;i++){const m=put(i);if(!i)for(let r=0;r<replies;r++)put(1000+r,m)}
   return id;
 }
@@ -30,7 +30,7 @@ test('an archived channel and one that ClickUp has already wait for an administr
   assert.deepEqual(['#eski','#satış','#yeni','#boş'].map(l=>state(w,l)),['send decide 0','send decide 0','send ready 0','send ready 0']);
   assert.deepEqual(['#eski','#satış','#yeni','#boş'].map(l=>both(w,l)),[[true,0,0,true],[false,270,1,true],[false,0,0,true],[false,0,1,true]],'messages and replies, over several pages');
   const seen=await row(a,'#satış');assert.equal(seen.flag,'Slack’te 3 mesaj, ClickUp’ta 270 mesaj. Yönetici karar verene kadar bekletiliyor.');assert.equal((await row(a,'#eski')).flag,'Slack’te arşivlenmiş. Slack’te 2 mesaj, ClickUp’ta 0 mesaj. Yönetici karar verene kadar bekletiliyor.');
-  assert.deepEqual([seen.stats.there.name,seen.stats.there.first,seen.stats.there.last,seen.stats.first,seen.stats.last],['satış',1700000000,1700000229,1797000001,1797000004]);
+  assert.deepEqual([seen.stats.there.name,seen.stats.there.first,seen.stats.there.last,seen.stats.first,seen.stats.last],['satış',1700040000,1700040229,1797000001,1797000004]);
   assert.ok(!('part' in seen.stats)&&!('begun' in seen.stats));assert.deepEqual(seen.authors.map(x=>[x.name,x.state]).sort(),[['Ada','ok'],['Baran','wait']]);
   // Nobody is asked for a channel that may never move, and no button starts it in passing.
   assert.deepEqual(await asked(b),['#boş','#yeni']);assert.deepEqual((await a.api('people')).people.find(p=>p.label==='Baran').needs.sort(),['#boş','#yeni']);
