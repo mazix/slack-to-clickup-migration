@@ -25,9 +25,24 @@ const people=n=>num(n)+(n===1?' person':' people');
 // What both sides have. Two bars of about the same length say that a channel was probably moved before.
 const inSlack=m=>m.stats.total-(m.stats.why?.['skip:system']||0),fullDay=format({day:'numeric',month:'short',year:'numeric'}),stretch=t=>[...new Set([t.first,t.last].map(fullDay))].join(' – ');
 function sides(m,dates){
-  const s=m.stats,at=s.there,rows=[['slack',T('Slack’te','In Slack'),inSlack(m),s],['click',T('ClickUp’ta','In ClickUp'),at?.n??null,at]],top=Math.max(1,...rows.map(r=>r[2]));
+  const s=m.stats,at=s.there,rows=[['slack',T('Slack’te','In Slack'),inSlack(m),{first:s.first,last:m.recent[0]?.at||s.last}],['click',T('ClickUp’ta','In ClickUp'),at?.n??null,at]],top=Math.max(1,...rows.map(r=>r[2]));
   return h('dl.sides',{'data-big':dates||null},rows.map(([side,name,n,t])=>h('div',{key:side,'data-side':side,css:{'--w':String((n||0)/top)}},h('dt',name),h('dd',n===null?T('bilinmiyor','unknown'):num(n)),dates&&n>0&&t.last>0&&h('dd.dates',stretch(t)))));
 }
+// The last messages in Slack, newest first: when, and by whom. They tell whether anybody still uses a channel, or only an app.
+const sender=x=>x.app?T(x.name+' (uygulama)',x.name+' (app)'):x.name,lastOne=x=>fullDay(x.at)+' · '+sender(x);
+function latest({recent,stats}){
+  const n=recent.length;
+  return n>0&&h('div.latest',h('p',h('b',n===1?T('Son mesaj','Last message'):T('Son '+n+' mesaj','Last '+n+' messages')),stats.read>0&&h('span',T(when(stats.read)+' taramasına göre','as of the scan on '+when(stats.read)))),
+    h('ol',recent.map((x,i)=>h('li',{key:i,'data-app':x.app||null},h('time',moment(x.at)),face(x.name),h('span',sender(x))))));
+}
+// Before several channels start at once: the ones that have been quiet for the longest time come first.
+function quietest(moves,max=12){
+  const rows=[...moves].sort((a,b)=>(a.recent[0]?.at||0)-(b.recent[0]?.at||0)),rest=rows.length-max;
+  return h('div.latest',h('p',h('b',T('Son mesajları','Their last messages')),h('span',T('en eskisi üstte','oldest first'))),
+    h('ul',rows.slice(0,max).map(m=>h('li',{key:m.id},h('b',m.label),h('span',m.recent.length?lastOne(m.recent[0]):T('Kayıt yok','No records'))))),
+    rest>0&&h('p.quiet',T('Son mesajı daha yeni olan '+num(rest)+' kanal daha var.','And '+some(rest,'channel')+' with newer messages.')));
+}
+const leaveOut=(m,key)=>link(T('Kapsam dışına al','Leave out'),async()=>{closeBox();await op(m,'out',T('Kapsam dışına alındı','Left out'))()},{key});
 // Where the messages go, as far as the last count knows.
 const goesTo=m=>{const at=m.stats.there;return m.target?'#'+m.target.replace(/^#/,''):!at?T('Aynı adlı kanal, yoksa açılır','Channel of the same name, created if missing'):at.of&&at.same?'#'+at.name.replace(/^#/,''):T('Yeni kanal açılır','A new channel is created')};
 const whatGoes=moves=>h('li',T(num(sum(moves,'left'))+' mesaj, yazanların ClickUp hesaplarından yeni mesaj olarak gönderilir. Slack’ten hiçbir şey silinmez.',some(sum(moves,'left'),'message')+' will be sent as new messages from the ClickUp accounts of their authors. Nothing is deleted from Slack.'));
@@ -35,19 +50,19 @@ const mayNotify=()=>h('li',T('Kanal üyelerine ClickUp bildirimi gidebilir. Baş
 const startAll=n=>T(num(n)+' hazır kanalı başlat','Start '+some(n,'ready channel'));
 async function startMoves(moves){
   const n=moves.length,waiting=waitingAuthors(moves).size,counted=moves.every(m=>!m.stats.ok&&m.stats.there?.n===0);   // once something has moved, the first count says nothing any more
-  if(!await ask({title:n===1?T(moves[0].label+' aktarımını başlat','Start the transfer of '+moves[0].label):T(num(n)+' kanalın aktarımını başlat','Start the transfer of '+some(n,'channel')),ok:startText(),body:()=>[
-    n>1?h('p.names',list(moves.map(m=>m.label),14)):counted&&sides(moves[0],true),
+  if(!await ask({title:n===1?T(moves[0].label+' aktarımını başlat','Start the transfer of '+moves[0].label):T(num(n)+' kanalın aktarımını başlat','Start the transfer of '+some(n,'channel')),ok:startText(),other:n===1&&!moves[0].stats.ok&&(()=>leaveOut(moves[0],'start-out')),body:()=>[
+    n>1?quietest(moves):[counted&&sides(moves[0],true),latest(moves[0])],
     h('ul.terms',counted&&h('li',n>1?T('ClickUp’ta hiçbirinin mesajı yok.','None of them has messages in ClickUp.'):T('ClickUp’taki yeri: ','Place in ClickUp: ')+goesTo(moves[0])+'.'),whatGoes(moves),
       h('li',T('Aktarım arka planda sürer. Kota dolarsa bekleyip kendiliğinden devam eder.','The transfer runs in the background. When a rate limit is reached, it waits and continues by itself.')),
       waiting>0&&h('li',T(num(waiting)+' kişi henüz izin vermedi. Onların olduğu kanallar izin gelene kadar bekler.',people(waiting)+(waiting===1?' has':' have')+' not given permission yet. Their channels wait until then.')),
-      mayNotify())]}))return;
+      mayNotify(),n>1&&h('li',T('Taşımak istemediğin bir kanal varsa önce onu kapsam dışına al.','If you do not want to move one of them, leave it out first.')))]}))return;
   await each(moves,m=>api('move',{id:m.id,op:'start',confirmed:true}),m=>m.label,done=>T(num(done)+' kanalın aktarımı başladı','Transfer of '+some(done,'channel')+' started'),T('Aktarım başladı','Transfer started'));
   await refresh();
 }
 // Archived in Slack, or already in ClickUp: such a channel only moves when an administrator has seen both numbers.
 function decideMove(m){
   const at=m.stats.there||{n:0},name=at.name?'#'+at.name.replace(/^#/,''):'',missing=m.authors.filter(a=>a.state==='wait').length,again=T('Kanal daha önce taşındıysa aynı mesajlar iki kez görünür.','If the channel was moved before, the same messages will appear twice.');
-  S.box={title:T(m.label+' taşınsın mı?','Move '+m.label+'?'),body:()=>[sides(m,true),h('ul.terms',
+  S.box={title:T(m.label+' taşınsın mı?','Move '+m.label+'?'),body:()=>[sides(m,true),latest(m),h('ul.terms',
       m.stats.archived&&h('li',T('Kanal Slack’te arşivlenmiş. Arşivdeki kanallar sen istemedikçe taşınmaz.','The channel is archived in Slack. Archived channels do not move unless you want them to.')),
       h('li',at.n===null?T('ClickUp’taki '+name+' kanalının mesajları sayılamadı. Taşımadan önce ClickUp’ta içine bak. ','The messages in the ClickUp channel '+name+' could not be counted. Have a look into it before you move this one. ')+again
         :!at.n?T('ClickUp’taki yeri: ','Place in ClickUp: ')+goesTo(m)+'.'
@@ -55,7 +70,7 @@ function decideMove(m){
         :T('ClickUp’ta adı çok benzeyen '+name+' kanalında mesaj var. Taşırsan ClickUp’ta '+m.label+' adıyla ayrı bir kanal açılır. Mesajlar oraya değil '+name+' kanalına gitsin istiyorsan önce ayrıntılardan hedefi seç. ','ClickUp has messages in '+name+', a channel with nearly the same name. If you move this one, a separate channel '+m.label+' is created. To send the messages to '+name+' instead, choose it as the target in the details first. ')+again),
       missing>0&&h('li',T(num(missing)+' yazarın izni yok. Taşımaya karar verirsen onlardan istenir, kanal izinleri gelene kadar bekler.',some(missing,'author')+(missing===1?' has':' have')+' not given permission. If you decide to move the channel, they are asked, and it waits for them.')),
       whatGoes([m]),mayNotify())],
-    foot:()=>[h('span',link(T('Kapsam dışına al','Leave out'),async()=>{closeBox();await op(m,'out',T('Kapsam dışına alındı','Left out'))()},{key:'held-out'})),h('button.btn',{type:'button',onclick:()=>closeBox()},T('Vazgeç','Cancel')),
+    foot:()=>[h('span',leaveOut(m,'held-out')),h('button.btn',{type:'button',onclick:()=>closeBox()},T('Vazgeç','Cancel')),
       btn(T('Yine de taşı','Move it anyway'),async()=>{closeBox();await op(m,'start',T('Aktarım başladı','Transfer started'),{anyway:true})()},{kind:'main',key:'held-go'})]};
   draw();
 }
@@ -137,7 +152,8 @@ function channelRow(m,i){
   const open=S.open.has(m.id),toggle=()=>{S.open[open?'delete':'add'](m.id);draw()};
   return h('li.channel',{key:m.id,id:'c-'+m.id,'data-s':m.phase.key,css:{'--i':String(i)}},
     h('div.line',mark(m.phase.key),
-      h('button.title',{type:'button','aria-expanded':String(open),onclick:toggle},h('strong',m.label,m.priv&&icon(icons.lock)),h('span',stateText(m))),
+      h('button.title',{type:'button','aria-expanded':String(open),onclick:toggle},h('strong',m.label,m.priv&&icon(icons.lock)),h('span',stateText(m)),
+        !m.stats.ok&&m.recent.length>0&&h('span.lately',T('Son mesaj ','Last message ')+lastOne(m.recent[0]))),
       m.phase.key==='held'?sides(m):progress(m),h('div.acts',nextStep(m)),
       h('button.x',{type:'button','aria-label':T(m.label+' ayrıntıları','Details of '+m.label),'aria-expanded':String(open),onclick:toggle},icon(icons.more,open?'up':''))),
     open&&channelMore(m));
@@ -150,9 +166,10 @@ function channelMore(m){
   return h('div.more',
     facts(...both,[T('Taşınan','Moved'),messages(s.ok)],[T('Sırada','To go'),messages(s.left)],[T('Atlanan','Skipped'),T(num(s.skip)+' kayıt',some(s.skip,'record'))],[T('Kontrol bekleyen','To check'),messages(s.fix)],
       [T('ClickUp hedefi','Target in ClickUp'),lost?T('Silinmiş','Deleted'):goesTo(m)],s.archived&&[T('Slack’teki durumu','State in Slack'),T('Arşivlenmiş','Archived')],m.started&&[T('Başladı','Started'),when(m.started)],m.finished&&k==='done'&&[T('Bitti','Finished'),when(m.finished)]),
+    latest(m),
     why&&h('p.hint',T('Ayrıntı: ','Details: ')+why+'.'),
     forOwner(m)&&h('p.hint',T('Buna geçiş sorumlusu karar verir.','This is for the migration owner to decide.')),
-    m.authors.length>0&&h('div.authors',h('h3',T('Mesajı sırada olanlar','Authors with messages to go')),h('ul',m.authors.slice(0,60).map(a=>h('li',{key:a.name+a.state,'data-a':a.state},face(a.name,a.state==='ok'),h('div',h('b',a.name),h('span',states[a.state])),h('span',messages(a.n))))),
+    m.authors.length>0&&h('div.authors',h('b',T('Mesajı sırada olanlar','Authors with messages to go')),h('ul',m.authors.slice(0,60).map(a=>h('li',{key:a.name+a.state,'data-a':a.state},face(a.name,a.state==='ok'),h('div',h('b',a.name),h('span',states[a.state])),h('span',messages(a.n))))),
       m.authors.length>60&&h('p.quiet',T(num(m.authors.length-60)+' kişi daha var.','And '+num(m.authors.length-60)+' more.'))),
     k!=='out'&&h('div.options',
       tick(T('İzin vermeyenleri bekleme','Do not wait for missing permissions'),!!m.opts.archive,v=>run('opt-'+m.id,()=>setOption(m,'archive',v)),{note:T('Mesajları, başında adı ve tarihiyle izin veren bir üyenin hesabından gider.','Their messages are sent from the account of a member who gave permission, with name and date.')}),

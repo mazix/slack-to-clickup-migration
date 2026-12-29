@@ -18,11 +18,11 @@ const rows=[
   ['ofis','office',2890,2890],['kitap-kulübü','book-club',410,410],['satın-alma','purchasing',1330,1330],['basın','press',290,290],['etkinlikler','events',860,860],['bölge-ege','region-west',1490,1490],['bölge-marmara','region-north',2210,2210],['eğitim','training',720,720],
   ['arge','research',4480,4480],['prototip','prototype',1970,1970],['depo','warehouse',930,930],
   ['yazılım','engineering',12640,9310,'move'],['satış','sales',9870,6120,'move'],['destek','support',11250,4390,'move'],['pazarlama','marketing',4310,1240,'move'],['üretim','production',6120,690,'move'],
-  ['finans','finance',2380,0,'perm',{priv:true,who:[['Onur Kılıç',412],['Lale Sezer',96]]}],['lojistik','logistics',1870,0,'perm',{who:[['Umut Eren',233]]}],['saha-ekibi','field-team',2640,0,'perm',{who:[['Kerem Doğan',540],['Pınar Güneş',75]]}],
-  ['yönetim','management',980,0,'ready',{priv:true}],['insan-kaynakları','human-resources',1240,0,'ready',{priv:true}],['sunucu-anahtarları','server-keys',360,0,'ready',{priv:true}],['mobil-uygulama','mobile-app',3050,0,'ready'],
+  ['finans','finance',2380,0,'perm',{priv:true,who:[['Onur Kılıç',412],['Lale Sezer',96]]}],['lojistik','logistics',1870,0,'perm',{who:[['Umut Eren',233]]}],['saha-ekibi','field-team',2640,0,'perm',{quiet:160,who:[['Kerem Doğan',540],['Pınar Güneş',75]]}],
+  ['yönetim','management',980,0,'ready',{priv:true}],['insan-kaynakları','human-resources',1240,0,'ready',{priv:true}],['sunucu-anahtarları','server-keys',360,0,'ready',{priv:true,quiet:430}],['mobil-uygulama','mobile-app',3050,0,'ready',{app:true}],
   ['bayi-destek','dealer-support',1420,310,'guests'],['proje-anka','project-phoenix',2190,0,'target'],['web-sitesi','website',1680,1677,'look'],['yemekhane','canteen',1510,0,'scan'],['test','test',44,0,'out'],
   ['fuar','trade-fair',830,512,'lost'],['staj','internship',640,640,'lost'],
-  ['ihracat','export',1413,0,'held',{there:1380,since:5*year}],['servis','service',2260,0,'held',{there:18,since:12*DAY}],['eski-projeler','old-projects',1320,0,'held',{archived:true}]
+  ['ihracat','export',1413,0,'held',{there:1380,since:5*year}],['servis','service',2260,0,'held',{there:18,since:12*DAY}],['eski-projeler','old-projects',1320,0,'held',{archived:true,quiet:880}]
 ];
 const moves=rows.map(([tr,en,total,ok,state='done',more={}],i)=>{
   const s={id:id(),kind:'channel',source:'C'+(1000+i),label:T('#'+tr,'#'+en),priv:!!more.priv,target:ok?T(tr,en):'',stage:'done',goal:'send',run:false,busy:false,code:'',flag:'',next:0,stats:stats(total,ok,{skip:0}),opts:{},
@@ -40,7 +40,10 @@ const moves=rows.map(([tr,en,total,ok,state='done',more={}],i)=>{
   if(state==='held')Object.assign(s,{stage:'send',goal:'scan',code:'decide',flag:'',started:null,authors:[{name:'Ada Yılmaz',n:Math.round(total*.6),why:'',state:'ok'},{name:'Umut Eren',n:Math.round(total*.4),why:'',state:'wait'}]});
   // What the last count found on both sides. A channel that moved had nothing in ClickUp before.
   const n=more.there||0;
-  Object.assign(s.stats,{archived:!!more.archived,there:{n,of:n?1:0,name:n?T(tr,en):'',same:true,first:n?t0-more.since:0,last:n?t0-DAY:0,at:t0-3600}});
+  Object.assign(s.stats,{read:t0-2*3600,archived:!!more.archived,there:{n,of:n?1:0,name:n?T(tr,en):'',same:true,first:n?t0-more.since:0,last:n?t0-DAY:0,at:t0-3600}});
+  // Who wrote last. Some channels have been quiet for a long time, and in one of them only an app still writes.
+  const quiet=more.quiet||0,last=t0-3*3600-quiet*DAY;
+  s.stats.last=last;s.recent=[0,1.4,5,21,26].map((hours,k)=>({at:Math.round(last-hours*3600*(quiet?9:1)),name:more.app?T('Stok Botu','Stock Bot'):crew[(i+[0,3,0,7,12][k])%18],app:!!more.app}));
   return s;
 });
 const named=tr=>moves.find(m=>m.label.tr==='#'+tr).label;
@@ -110,7 +113,7 @@ const ops={
   retry(m){const s=m.stats;s.left+=s.fix;s.fix=0;s.why={};Object.assign(m,{run:true,code:'',stage:'send',flag:''})},
   options(m,x){for(const k of ['archive','bots','guests'])if(typeof x[k]==='boolean')m.opts[k]=x[k];if(x.guests&&m.code==='guests'||x.archive&&m.code==='perm')Object.assign(m,{code:'',flag:''})},
   target(m,x){Object.assign(m,{target:x.name,code:'',flag:''})},
-  again(m){Object.assign(m,{stage:'scan',goal:'send',run:true,code:'',flag:'',target:'',started:now(),finished:null,authors:[],stats:stats(0,0)})},
+  again(m){Object.assign(m,{stage:'scan',goal:'send',run:true,code:'',flag:'',target:'',started:now(),finished:null,authors:[],recent:[],stats:stats(0,0)})},
   out(m){Object.assign(m,{stage:'out',run:false,code:'',flag:''})},
   in(m){Object.assign(m,{stage:'scan',goal:'scan',run:true,code:'',flag:''})}
 };

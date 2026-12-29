@@ -23,21 +23,27 @@ const mustAllow=one=>`(SELECT a.actor,m.source,m.label,m.priv,a.pending FROM mc_
 const known=({part,begun,held,...stats})=>stats;   // without notes the engine keeps for itself
 const view=m=>({id:m.id,kind:m.kind,source:m.source,label:m.label,priv:!!m.priv,target:m.target_name||'',stage:m.stage,goal:m.goal,run:!!m.run,busy:m.until>now(),code:m.code,flag:unpacked(m.flag),next:m.next,
   stats:known(JSON.parse(m.stats)),opts:JSON.parse(m.opts),started:m.started,updated:m.updated,finished:m.finished});
-// "full" adds the authors of every channel. An open page polls without them and keeps the last list.
+// Who wrote the last messages of a channel, and when. The scan recorded both, so nothing is read from Slack for this.
+const lastFive=`(SELECT json_group_array(json_array(ts,name,app)) FROM (SELECT i.ts ts,COALESCE(a.label,i.actor) name,COALESCE(a.why='bot',0) app
+    FROM mc_items i LEFT JOIN mc_authors a ON a.move=i.move AND a.actor=i.actor
+    WHERE i.move=m.id AND NOT(i.state='skip' AND i.note='system') ORDER BY i.ts DESC LIMIT 5))`;
+const newestFirst=rows=>JSON.parse(rows).sort((a,b)=>a[0]<b[0]?1:-1).map(([ts,name,app])=>({at:Math.floor(ts),name,app:!!app}));
+// "full" adds the authors and the last messages of every channel. An open page polls without them and keeps the last ones.
 export async function board(env,s,full=true){
   const db=env.DB,space=scopeOf(s),isAdmin=admin(s,env),isOwner=owner(s,env),t=now();
   // The name of a private channel that the owner added is known from a member who shared it with the owner. Other
   // administrators see the channel once a member allowed it.
   const allowedOnce="(m.priv=0 OR ?=1 OR json_extract(m.stats,'$.total')>0 OR EXISTS(SELECT 1 FROM mc_jobs g WHERE g.space=m.space AND g.source=m.source))";
-  const [jobs,moves,needs,authors,index,hours]=(await db.batch([
+  const [jobs,moves,needs,authors,recent,index,hours]=(await db.batch([
     db.prepare('SELECT id,source,label,priv,expiry,terms,flag,updated,secret IS NOT NULL AND expiry>? AS active FROM mc_jobs WHERE space=? AND actor=? AND (secret IS NOT NULL OR updated>?) ORDER BY updated DESC').bind(t,space,s.uid,t-WEEK),
     db.prepare("SELECT * FROM mc_moves m WHERE space=? AND (actor=? OR kind='channel' AND (?=1 AND "+allowedOnce+" OR EXISTS(SELECT 1 FROM mc_jobs g WHERE g.space=m.space AND g.source=m.source AND g.actor=? AND g.secret IS NOT NULL AND g.expiry>?))) ORDER BY label").bind(space,s.uid,Number(isAdmin),Number(isOwner),s.uid,t),
     db.prepare('SELECT source,label,priv,MAX(pending) pending FROM '+mustAllow(true)+' GROUP BY source ORDER BY label').bind(space,s.uid,t,space,s.uid,t),
     db.prepare("SELECT a.move,a.actor,a.label,a.why,a.pending,"+covered+" AS granted FROM mc_authors a JOIN mc_moves m ON m.id=a.move WHERE m.space=? AND m.kind='channel' AND a.pending>0 AND ?=1 ORDER BY a.pending DESC").bind(t,space,Number(isAdmin&&full)),
+    db.prepare('SELECT m.id move,'+lastFive+" list FROM mc_moves m WHERE m.space=? AND m.kind='channel' AND ?=1").bind(space,Number(isAdmin&&full)),
     db.prepare('SELECT items,seen FROM mc_index WHERE space=? AND actor=? AND seen>?').bind(space,s.uid,t-WEEK),
     db.prepare('SELECT hour,sent FROM mc_hours WHERE space=? AND hour>? AND ?=1 ORDER BY hour').bind(space,Math.floor(t/3600)-48,Number(isAdmin))
   ])).map(r=>r.results);
-  const by=new Map();
+  const by=new Map(),last=new Map(recent.map(r=>[r.move,newestFirst(r.list)]));
   for(const a of authors){
     if(!by.has(a.move))by.set(a.move,[]);
     by.get(a.move).push({name:a.label,n:a.pending,why:a.why,state:a.why==='bot'?'bot':a.why?'archive':a.granted?'ok':'wait'});
@@ -49,7 +55,7 @@ export async function board(env,s,full=true){
     needs:wanted.map((x,i)=>({...x,n:needs[i].pending})),
     dm:jobs.find(j=>j.source===dmSource&&j.active)||null,
     dms:moves.filter(m=>m.kind!=='channel').map(m=>({...view(m),vault:!!JSON.parse(m.roster||'{}').vault})),
-    channels:isAdmin?moves.filter(m=>m.kind==='channel').map(m=>({...view(m),authors:by.get(m.id)||[]})):[],
+    channels:isAdmin?moves.filter(m=>m.kind==='channel').map(m=>({...view(m),authors:by.get(m.id)||[],recent:last.get(m.id)||[]})):[],
     index:index[0]?{count:JSON.parse(index[0].items).length,until:index[0].seen+WEEK}:null,
     hours:hours.map(r=>[r.hour,r.sent]),
     health:isAdmin?{cron:Number(await getMeta(db,'cron')||0),every:Number(await getMeta(db,'every')||0)}:null};

@@ -180,7 +180,7 @@ async function copy(text,done){
 }
 
 // ── Dialogs ────────────────────────────────────────────────────────────────
-// ask() resolves with the answers, or with null when the person changed their mind.
+// ask() resolves with the answers, or with null when the person changed their mind. "other" is a link for a third way out.
 const ask=({form={},...box})=>new Promise(done=>{S.box={...box,form,done};draw()});
 function closeBox(answer=null){
   const box=S.box;
@@ -192,7 +192,7 @@ function dialog(){
   if(!box)return [];
   return [h('div.boxhead',h('h2',{id:'boxTitle'},box.title),h('button.x',{type:'button','aria-label':T('Kapat','Close'),onclick:()=>closeBox()},icon(icons.close))),
     h('div.boxbody',box.body(box.form)),
-    box.foot?h('div.boxfoot',box.foot(box.form)):box.ok&&h('div.boxfoot',
+    box.foot?h('div.boxfoot',box.foot(box.form)):box.ok&&h('div.boxfoot',box.other&&h('span',box.other()),
       h('button.btn',{type:'button',onclick:()=>closeBox()},T('Vazgeç','Cancel')),
       h('button.btn.main',{type:'button',disabled:box.ready&&!box.ready(box.form),onclick:()=>closeBox(box.form)},box.ok))];
 }

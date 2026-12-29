@@ -170,8 +170,11 @@ function render(){
   // Each dialog is opened once. The browser reports a closed one a moment later, and it must not come back until then.
   if(!S.box){if(box.open)box.close()}else if(S.box!==opened&&!box.open)box.showModal();
   opened=S.box;
+  // What does not fit into the window can be scrolled with the keyboard as well.
+  const body=box.querySelector('.boxbody');
+  if(body)body.tabIndex=body.scrollHeight>body.clientHeight?0:-1;
 }
-// Once a minute, and after every action of this person, the answer includes the authors of each channel.
+// Once a minute, and after every action of this person, the answer includes the authors and last messages of each channel.
 let fullAt=0;
 async function refresh(me){
   if(me)S.me=await api('status');
@@ -180,7 +183,7 @@ async function refresh(me){
 function take(b){
   if(S.board&&b.now<S.board.now)return;   // an older answer that arrived late
   if(b.full)fullAt=Date.now();
-  else{const old=new Map((S.board?.channels||[]).map(m=>[m.id,m.authors]));for(const m of b.channels)m.authors=old.get(m.id)||[]}
+  else{const old=new Map((S.board?.channels||[]).map(m=>[m.id,m]));for(const m of b.channels){const {authors=[],recent=[]}=old.get(m.id)||{};Object.assign(m,{authors,recent})}}
   for(const m of b.dms)if(m.kind==='self')m.label=ownNotes();
   S.board=b;S.drift=b.now-Math.floor(Date.now()/1000);S.fault='';draw();
 }

@@ -30,7 +30,7 @@ test('an archived channel and one that ClickUp has already wait for an administr
   assert.deepEqual(['#eski','#satış','#yeni','#boş'].map(l=>state(w,l)),['send decide 0','send decide 0','send ready 0','send ready 0']);
   assert.deepEqual(['#eski','#satış','#yeni','#boş'].map(l=>both(w,l)),[[true,0,0,true],[false,270,1,true],[false,0,0,true],[false,0,1,true]],'messages and replies, over several pages');
   const seen=await row(a,'#satış');assert.equal(seen.flag,'Slack’te 3 mesaj, ClickUp’ta 270 mesaj. Yönetici karar verene kadar bekletiliyor.');assert.equal((await row(a,'#eski')).flag,'Slack’te arşivlenmiş. Slack’te 2 mesaj, ClickUp’ta 0 mesaj. Yönetici karar verene kadar bekletiliyor.');
-  assert.deepEqual([seen.stats.there.name,seen.stats.there.first,seen.stats.there.last,seen.stats.first,seen.stats.last],['satış',1700040000,1700040229,1797000001,1797000004]);
+  assert.deepEqual([seen.stats.there.name,seen.stats.there.first,seen.stats.there.last,seen.stats.first,seen.stats.last],['satış',1700040000,1700040229,1797000001,1797000003]);
   assert.ok(!('part' in seen.stats)&&!('begun' in seen.stats));assert.deepEqual(seen.authors.map(x=>[x.name,x.state]).sort(),[['Ada','ok'],['Baran','wait']]);
   // Nobody is asked for a channel that may never move, and no button starts it in passing.
   assert.deepEqual(await asked(b),['#boş','#yeni']);assert.deepEqual((await a.api('people')).people.find(p=>p.label==='Baran').needs.sort(),['#boş','#yeni']);
@@ -190,15 +190,15 @@ test('the panel: both numbers in the row, a decision with everything in view, an
   const ui=await visit(a);assert.match(ui.text(),/2 kanal varsayılan olarak taşınmıyor, kararı sende/);assert.match(ui.text(),/Slack’te1mesaj/,'only what is going to move');assert.match(ui.text(),/2Bekletiliyor/);
   assert.match(ui.text(),/Bekletilen kanallar2 kanal, Slack’te arşivlendiği veya ClickUp’ta zaten mesajı olduğu için bekletiliyor\. Karar vermezsen Slack’te kalır\./);
   assert.equal(ui.find('button',/^#yeni kanalını başlat$/).length,1,'the others are not part of it');
-  await ui.click(/^2Bekletiliyor$/);assert.match(ui.text(),/#gelenSlack’te arşivlenmiş\.Slack’te1ClickUp’ta0Karar ver/);assert.match(ui.text(),/#satışClickUp’ta zaten mesajı var\.Slack’te2ClickUp’ta35Karar ver/);
+  await ui.click(/^2Bekletiliyor$/);assert.match(ui.text(),/#gelenSlack’te arşivlenmiş\.Son mesaj 11 Ara 2026 · AdaSlack’te1ClickUp’ta0Karar ver/);assert.match(ui.text(),/#satışClickUp’ta zaten mesajı var\.Son mesaj 11 Ara 2026 · BaranSlack’te2ClickUp’ta35Karar ver/);
   await ui.click(/^#satış/);assert.match(ui.text(),/Slack’te2 mesajClickUp’ta35 mesajTaşınan0 mesaj/);assert.match(ui.text(),/İzni yok, karar verince istenir/);
   const open=label=>{ui.find('li',new RegExp('^'+label))[0].all().find(n=>n.tag==='button'&&n.textContent==='Karar ver').fire('click');return ui.settle()};
-  await open('#satış');assert.match(ui.text('box'),/#satış taşınsın mı\?Slack’te211 Ara 2026ClickUp’ta3515 Kas 2023ClickUp’taki #satış kanalında zaten mesaj var/);assert.match(ui.text('box'),/Slack’tekiler bunların altına eklenir\. Kanal daha önce taşındıysa aynı mesajlar iki kez görünür/);assert.match(ui.text('box'),/1 yazarın izni yok/);
+  await open('#satış');assert.match(ui.text('box'),/#satış taşınsın mı\?Slack’te211 Ara 2026ClickUp’ta3515 Kas 2023Son 2 mesaj\d+ \S+ \d\d:\d\d taramasına göre11 Ara 2026 \d\d:\d\dBaran11 Ara 2026 \d\d:\d\dAdaClickUp’taki #satış kanalında zaten mesaj var/);assert.match(ui.text('box'),/Slack’tekiler bunların altına eklenir\. Kanal daha önce taşındıysa aynı mesajlar iki kez görünür/);assert.match(ui.text('box'),/1 yazarın izni yok/);
   await ui.click(/^Vazgeç$/,'box');assert.equal(state(w,'#satış'),'send decide 0');
   await open('#satış');await ui.click(/^Yine de taşı$/,'box');assert.match(ui.text('toasts'),/Aktarım başladı/);assert.equal(JSON.parse(w.move('#satış').opts).anyway,true);await w.cron(1);assert.equal(w.move('#satış').code,'perm');
   await open('#gelen');assert.match(ui.text('box'),/Kanal Slack’te arşivlenmiş.*ClickUp’taki yeri: Yeni kanal açılır/);await ui.click(/^Kapsam dışına al$/,'box');assert.equal(w.move('#gelen').stage,'out');assert.match(ui.text(),/Bu aramaya uyan kanal yok/);
   // The start dialog of a channel without anything to decide shows both sides too.
-  await ui.click(/^Tümü/);await ui.click(/^Başlat$/);assert.match(ui.text('box'),/#yeni aktarımını başlat.*Slack’te1.*ClickUp’ta0ClickUp’taki yeri: Yeni kanal açılır/);await ui.click(/^Vazgeç$/,'box');
+  await ui.click(/^Tümü/);await ui.click(/^Başlat$/);assert.match(ui.text('box'),/#yeni aktarımını başlat.*Slack’te1.*ClickUp’ta0.*ClickUp’taki yeri: Yeni kanal açılır/);await ui.click(/^Vazgeç$/,'box');
   // Channels nobody allowed: the archived ones appear on request and are added one by one.
   assert.match(ui.text(),/#ikizClickUp’ta aynı adlı bir kanal var/);await ui.go('ozet');assert.match(ui.text(),/1 kanala henüz kimse izin vermedi\. 1 tanesinin ClickUp’ta aynı adlı kanalı var/);await ui.go('kanallar');assert.doesNotMatch(ui.text(),/#eski/);await ui.check(/Arşivdekileri göster \(2\)/);assert.match(ui.text(),/#eskiSlack’te arşivlenmişEkle/);assert.equal(ui.find('button',/kanala kendi hesabımla izin ver/).length,0,'one of three is left for the button, so there is none');
   const add=label=>{ui.find('li',new RegExp('^'+label))[0].all().find(n=>n.tag==='button'&&n.textContent==='Ekle').fire('click');return ui.settle()};

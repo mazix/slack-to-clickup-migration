@@ -90,7 +90,9 @@ async function count(db,id){
   const rows=(await db.prepare("SELECT state,CASE WHEN instr(note,'|')>0 THEN substr(note,1,instr(note,'|')-1) ELSE note END code,COUNT(*) n,MIN(ts) first,MAX(ts) last FROM mc_items WHERE move=? GROUP BY 1,2").bind(id).all()).results;
   const sum={total:0,left:0,ok:0,skip:0,fix:0,look:0,why:{},first:0,last:0};
   for(const r of rows){
-    sum.total+=r.n;sum.first=Math.min(sum.first||Infinity,Math.floor(r.first));sum.last=Math.max(sum.last,Math.floor(r.last));
+    sum.total+=r.n;
+    // Slack's own notices, about somebody joining or about the archive, say nothing about when people wrote.
+    if(r.state!=='skip'||r.code!=='system'){sum.first=Math.min(sum.first||Infinity,Math.floor(r.first));sum.last=Math.max(sum.last,Math.floor(r.last))}
     if(r.state==='new')sum.left+=r.n;
     else{sum[r.state]+=r.n;if(r.state==='ok'&&r.code)sum.look+=r.n;if(r.code)sum.why[r.state+':'+r.code]=(sum.why[r.state+':'+r.code]||0)+r.n}
   }
