@@ -68,10 +68,10 @@ function health(){
 }
 // What this person still has to do, for employees and administrators alike.
 function steps(){
-  const b=S.board,me=S.me,dms=b.dms,finished=dms.filter(m=>m.stage==='done').length,ended=dms.filter(m=>m.code==='reader').length;
-  return {todo:[b.needs.length>0,!me.dmPermission&&!me.dmUnknown,!dms.length||ended>0].filter(Boolean).length,rows:h('ul.rows',
-    step('needs',!b.needs.length,T('Kanallarına izin ver','Allow your channels'),b.needs.length?T(num(b.needs.length)+' kanal senin iznini bekliyor: ',some(b.needs.length,'channel')+(b.needs.length===1?' waits':' wait')+' for your permission: ')+list(b.needs.map(n=>n.entry.label)):b.spoken.length?[T('Geçiş sorumlusu '+num(b.spoken.length)+' kanala senin adına izin verdi. ','The migration owner allowed '+some(b.spoken.length,'channel')+' on your behalf. '),h('a',{href:'#izinler'},T('Gör','See them'))]:T('Şu anda senden izin bekleyen kanal yok.','No channel is waiting for your permission.'),
-      btn(b.needs.length===1?T('İzin ver','Allow'):allowText(b.needs.length),()=>allowChannels(b.needs),{kind:'main',key:'need-overview'}),'stop'),
+  const b=S.board,needs=askedFor(),me=S.me,dms=b.dms,finished=dms.filter(m=>m.stage==='done').length,ended=dms.filter(m=>m.code==='reader').length;
+  return {todo:[needs.length>0,!me.dmPermission&&!me.dmUnknown,!dms.length||ended>0].filter(Boolean).length,rows:h('ul.rows',
+    step('needs',!needs.length,T('Kanallarına izin ver','Allow your channels'),needs.length?T(num(needs.length)+' kanal senin iznini bekliyor: ',some(needs.length,'channel')+(needs.length===1?' waits':' wait')+' for your permission: ')+list(needs.map(n=>n.entry.label)):b.spoken.length?[T('Geçiş sorumlusu '+num(b.spoken.length)+' kanala senin adına izin verdi. ','The migration owner allowed '+some(b.spoken.length,'channel')+' on your behalf. '),h('a',{href:'#izinler'},T('Gör','See them'))]:T('Şu anda senden izin bekleyen kanal yok.','No channel is waiting for your permission.'),
+      btn(needs.length===1?T('İzin ver','Allow'):allowText(needs.length),()=>allowChannels(needs),{kind:'main',key:'need-overview'}),'stop'),
     step('dm',me.dmPermission,giveDM(),me.dmPermission?until(me.dmExpires):T('İsteğe bağlı. Sohbet arkadaşların, senin yazdıklarını senin hesabından taşıyabilir.','Optional. People you talk to can then move the messages you wrote, sent from your own account.'),btn(giveDM(),allowDM,{disabled:!me.vault,key:'dm-overview'}),'ready'),
     step('dms',dms.length>0&&!ended,T('Sohbetlerini taşı','Move your conversations'),ended?T(num(ended)+' sohbetin aktarımı durdu, iznini yenilemen gerekiyor.','The transfer of '+some(ended,'conversation')+' stopped. Your permission has to be renewed.'):dms.length?finishedTalks(finished,dms.length):T('Birebir ve grup sohbetlerini, kendine yazdığın notları seç.','Choose direct and group conversations and the notes you wrote to yourself.'),
       h('a.btn',{href:'#sohbetler'},ended?T('İzni yenile','Renew permission'):T('Sohbetleri seç','Choose conversations')),ended?'stop':'ready'))};
@@ -151,7 +151,7 @@ let opened=null;
 function render(){
   const ready=S.me?.ready&&S.board,other=T('en','tr'),again=()=>link(T('Yeniden dene','Try again'),boot,{key:'again'});
   el('nav').setAttribute('aria-label',T('Bölümler','Sections'));
-  paint(el('nav'),ready?allowedTabs().map(t=>h('a',{key:t[0],href:'#'+t[0],'aria-current':S.tab===t[0]?'page':null},t[1](),t[0]==='ozet'&&S.board.needs.length>0&&h('b.dot',{title:T('İznin bekleniyor','Waiting for your permission')},num(S.board.needs.length)))):[]);
+  paint(el('nav'),ready?allowedTabs().map(t=>h('a',{key:t[0],href:'#'+t[0],'aria-current':S.tab===t[0]?'page':null},t[1](),t[0]==='ozet'&&askedFor().length>0&&h('b.dot',{title:T('İznin bekleniyor','Waiting for your permission')},num(askedFor().length)))):[]);
   paint(el('account'),[link(other==='en'?'English':'Türkçe',()=>speak(other),{key:'language',lang:other}),S.me?.slack&&h('span',S.me.email),S.me?.slack&&btn(T('Çıkış','Sign out'),leave,{key:'leave'})].filter(Boolean));
   const here=el('nav').querySelector('[aria-current]');   // the white pill slides behind the open tab
   if(here)for(const [name,to] of [['--at',here.offsetLeft],['--wide',here.offsetWidth]])el('nav').style.setProperty(name,to+'px');

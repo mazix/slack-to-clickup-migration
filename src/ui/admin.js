@@ -109,13 +109,13 @@ async function answerForAll(){
     h('p',T('Hesabını bağlamış ve izni süren herkesin kanal iznini sen vermiş olursun. Kanallar onları ayrıca beklemez, yazdıkları yine kendi ClickUp hesaplarından gider.','You give the channel permission for everyone who is connected and has a valid permission. Channels no longer wait for them, and what they wrote still goes out from their own ClickUp accounts.')),
     able.length>0&&h('p',T('Şu anda '+num(n)+' kanalda '+num(able.length)+' kişi: ','Right now '+people(able.length)+' in '+some(n,'channel')+': '),h('b',list(able,14))),
     off.length>0&&h('p',T('Süren izni olmayan şu kişileri kapsamaz: ','Not covered, because they have no valid permission: '),h('b',list(off,14))),
-    no.length>0&&h('p',T('İznini kaldırdıkları kanallarda şu kişiler yine beklenir: ','Still waited for in the channels where they withdrew their permission: '),h('b',list(no,14))),
+    no.length>0&&h('p',T('Reddettikleri kanallarda şu kişiler yine beklenir: ','Still waited for in the channels they refused: '),h('b',list(no,14))),
     h('ul.terms',
       h('li',T('Bir kanalın okunabilmesi için en az bir üyesinin kendi izni yine gerekir.','To be read, a channel still needs the permission of at least one of its members.')),
       h('li',T('Yeni kanallar ve sonradan bağlananlar için de geçerlidir. Bir kanalı ayrıntılarından hariç tutabilirsin.','It also counts for new channels and for people who connect later. You can leave out single channels in their details.')),
-      h('li',T('Herkes, adına izin verilen kanalları “İzinler” sekmesinde görür ve istemediğini kaldırabilir.','Everyone sees the channels allowed on their behalf under “Permissions” and can withdraw any of them.')),
+      h('li',T('Herkes, adına izin verilen kanalları “İzinler” sekmesinde görür ve istemediğini reddedebilir.','Everyone sees the channels allowed on their behalf under “Permissions” and can refuse any of them.')),
       h('li',T('Kimsenin izni uzamaz. Her izin, verildiği günden 7 gün sonra biter.','Nobody’s permission gets longer. Each one ends 7 days after it was given.'))),
-    notice('warn',T('Önce ekibine haber ver. Bağlanırken neyin taşınacağını kendilerinin seçeceğini okudular.','Tell your team first. When they connected, they read that they would choose what moves.'))]}))return;
+    notice('warn',T('Önce ekibine haber ver. Bağlanırken neyin taşınacağını kendilerinin seçeceğini okudular. İstemeyen, kendisinden istenen kanalı “İzinler” sekmesinde şimdiden reddedebilir.','Tell your team first. When they connected, they read that they would choose what moves. Whoever does not want this can refuse a channel they are asked for under “Permissions” beforehand.'))]}))return;
   await api('behalf',{on:true,confirmed:true});
   await refresh();toast(T('Bağlı üyeler adına izin verildi','Allowed on behalf of connected members'));
 }
@@ -137,7 +137,7 @@ async function moveWithout(moves){
 }
 async function setOption(m,name,on){
   const texts={archive:[T('İzin vermeyenleri beklemeden taşı','Move without waiting for missing permissions'),withoutText()],
-    behalf:[T('Bağlı üyeler adına izin ver','Allow on behalf of connected members'),T(m.label+' kanalı, hesabını bağlamış yazarları ayrıca beklemez. Yazdıkları kendi ClickUp hesaplarından gider. Bunu “İzinler” sekmesinde görür ve kaldırabilirler.',m.label+' no longer waits for authors who are connected. What they wrote is sent from their own ClickUp accounts. They see this under “Permissions” and can withdraw it.')],
+    behalf:[T('Bağlı üyeler adına izin ver','Allow on behalf of connected members'),T(m.label+' kanalı, hesabını bağlamış yazarları ayrıca beklemez. Yazdıkları kendi ClickUp hesaplarından gider. Bunu “İzinler” sekmesinde görür ve reddedebilirler.',m.label+' no longer waits for authors who are connected. What they wrote is sent from their own ClickUp accounts. They see this under “Permissions” and can refuse it.')],
     guests:[T('Harici üyelere rağmen taşı','Move despite outside members'),T('Hedef ClickUp kanalında şirket dışından hesaplar var. Taşınan bütün mesajları ve dosyaları görebilirler.','The target channel in ClickUp has accounts from outside the company. They will be able to see every message and file that is moved.')]};
   if(on&&texts[name]&&!await ask({title:texts[name][0],ok:T('Onayla','Approve'),body:()=>[h('p',texts[name][1]),name==='guests'&&notice('warn',m.flag)]}))return;
   await api('move',{id:m.id,op:'options',confirmed:true,[name]:on});
@@ -205,7 +205,7 @@ function channelMore(m){
     latest(m),
     why&&h('p.hint',T('Ayrıntı: ','Details: ')+why+'.'),
     forOwner(m)&&h('p.hint',T('Buna geçiş sorumlusu karar verir.','This is for the migration owner to decide.')),
-    m.authors.length>0&&h('div.authors',h('b',T('Mesajı sırada olanlar','Authors with messages to go')),h('ul',m.authors.slice(0,60).map(a=>h('li',{key:a.name+a.state,'data-a':a.state},face(a.name,['ok','lent'].includes(a.state)),h('div',h('b',a.name),h('span',states[a.state]+(a.state==='wait'&&k!=='held'&&{on:T(', hesabı bağlı',', connected'),no:T(', iznini kaldırdı',', withdrew it')}[a.tie]||''))),h('span',messages(a.n))))),
+    m.authors.length>0&&h('div.authors',h('b',T('Mesajı sırada olanlar','Authors with messages to go')),h('ul',m.authors.slice(0,60).map(a=>h('li',{key:a.name+a.state,'data-a':a.state},face(a.name,['ok','lent'].includes(a.state)),h('div',h('b',a.name),h('span',states[a.state]+(a.state==='wait'&&k!=='held'&&{on:T(', hesabı bağlı',', connected'),no:T(', reddetti',', refused')}[a.tie]||''))),h('span',messages(a.n))))),
       m.authors.length>60&&h('p.quiet',T(num(m.authors.length-60)+' kişi daha var.','And '+num(m.authors.length-60)+' more.'))),
     k!=='out'&&h('div.options',
       tick(T('Bağlı üyeler adına izin ver','Allow on behalf of connected members'),m.opts.behalf??S.board.behalf,v=>run('opt-'+m.id,()=>setOption(m,'behalf',v)),{note:T('Hesabını bağlamış yazarlar ayrıca beklenmez, yazdıkları kendi ClickUp hesaplarından gider.','Authors who are connected are not waited for. What they wrote is sent from their own ClickUp accounts.'),disabled:!S.me.owner}),

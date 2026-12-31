@@ -1569,17 +1569,17 @@ const setBehalf=(db,space,on)=>db.batch(on?[
   db.prepare("DELETE FROM mc_meta WHERE k='behalf'"),
   db.prepare("UPDATE mc_moves SET opts=json_remove(opts,'$.behalf') WHERE space=? AND kind='channel' AND json_extract(opts,'$.behalf')=1").bind(space)
 ]);
-// Somebody takes back what was allowed on their behalf. One channel is kept as a withdrawn permission of theirs.
+// Somebody refuses a permission on their behalf, before or after it was given. One channel is kept as a withdrawn one of theirs.
 async function decline(db,s,{source,all}){
   const space=scopeOf(s),t=now();
   if(typeof all==='boolean'){
     await db.prepare(all?"INSERT OR REPLACE INTO mc_meta(k,v) VALUES(?,'1')":'DELETE FROM mc_meta WHERE k=?').bind('apart-'+s.uid).run();
-    return all?T('Adına kanal izni verilmesini kapattı','Does not want channels to be allowed on their behalf'):T('Adına kanal izni verilmesini yeniden açtı','Lets channels be allowed on their behalf again');
+    return all?T('Adına kanal izni verilmesini bütünüyle reddetti','Refused all permissions on their behalf'):T('Adına kanal izni verilmesini yeniden kabul etti','Accepts permissions on their behalf again');
   }
   const mv=typeof source==='string'?await db.prepare("SELECT m.label,m.priv FROM mc_moves m JOIN mc_authors a ON a.move=m.id WHERE m.space=? AND m.kind='channel' AND m.source=? AND a.actor=?").bind(space,source,s.uid).first():null;
   check(mv,T('Kanal bulunamadı.','The channel was not found.'));
   await db.prepare("INSERT INTO mc_jobs(id,space,actor,source,label,priv,expiry,stage,marker,flag,until,updated,terms) VALUES(?,?,?,?,?,?,?,'closed','','withdrawn',0,?,?)").bind(rand(),space,s.uid,source,mv.label,mv.priv,t,t,currentTerms).run();
-  return J`${mv.label} · ${T('Adına verilen izni kaldırdı','Withdrew the permission given on their behalf')}`;
+  return J`${mv.label} · ${T('Adına izin verilmesini reddetti','Refused a permission on their behalf')}`;
 }
 // The ClickUp access of somebody who is connected, whichever valid permission of theirs it came with.
 async function anyAccess(env,space,account){
@@ -2702,7 +2702,7 @@ async function board(env,s,full=true){
   // administrators see the channel once a member allowed it.
   const allowedOnce="(m.priv=0 OR ?=1 OR json_extract(m.stats,'$.total')>0 OR EXISTS(SELECT 1 FROM mc_jobs g WHERE g.space=m.space AND g.source=m.source))";
   const [jobs,moves,needs,spoken,rules,authors,recent,index,hours]=(await db.batch([
-    db.prepare('SELECT id,source,label,priv,expiry,terms,flag,updated,secret IS NOT NULL AND expiry>? AS active FROM mc_jobs WHERE space=? AND actor=? AND (secret IS NOT NULL OR updated>?) ORDER BY updated DESC').bind(t,space,s.uid,t-WEEK),
+    db.prepare('SELECT id,source,label,priv,expiry,terms,flag,updated,secret IS NOT NULL AND expiry>? AS active FROM mc_jobs WHERE space=? AND actor=? AND (secret IS NOT NULL OR updated>?) ORDER BY updated DESC,rowid DESC').bind(t,space,s.uid,t-WEEK),
     db.prepare("SELECT * FROM mc_moves m WHERE space=? AND (actor=? OR kind='channel' AND (?=1 AND "+allowedOnce+" OR EXISTS(SELECT 1 FROM mc_jobs g WHERE g.space=m.space AND g.source=m.source AND g.actor=? AND g.secret IS NOT NULL AND g.expiry>?))) ORDER BY label").bind(space,s.uid,Number(isAdmin),Number(isOwner),s.uid,t),
     db.prepare('SELECT source,label,priv,MAX(pending) pending FROM '+mustAllow(true)+' GROUP BY source ORDER BY label').bind(space,s.uid,t,t,t,space,s.uid,t),
     db.prepare(`SELECT m.* FROM mc_authors a JOIN mc_moves m ON m.id=a.move WHERE m.space=? AND a.actor=? AND a.why='' AND m.kind='channel' AND m.stage!='out' AND ${notHeld} AND NOT ${covered} AND ${answered} ORDER BY m.label`).bind(space,s.uid,t,t,t),
@@ -3207,7 +3207,7 @@ li[data-ok=true] .box{border-radius:var(--ours);background:var(--arrived);box-sh
 .more>.acts{justify-content:flex-start;padding-left:9px}
 .sticky{position:sticky;bottom:16px;z-index:3;display:flex;align-items:center;justify-content:space-between;gap:16px;margin-top:18px;padding:10px 10px 10px 20px;border-radius:20px 20px 5px 20px;background:linear-gradient(90deg,var(--aubergine),var(--violet));color:#fff;box-shadow:0 14px 34px #4a154b4d;animation:pop .4s var(--spring)}
 .sticky .btn.main,.sticky .btn.main:hover:not(:disabled){border-color:#fff;background:#fff;color:var(--aubergine)}
-.asked .btn.main{margin-top:16px}
+.asked .bulk{align-items:center;margin-bottom:0}
 .scroll{overflow-x:auto}
 table{width:100%;border-collapse:collapse;text-align:left}
 th,td{padding:12px 16px 12px 0;border-bottom:1px solid var(--line);font-weight:400;vertical-align:middle}
@@ -3725,7 +3725,7 @@ const dmPurpose=()=>T('Seninle birebir veya grup sohbeti olan iş arkadaşların
 const dmTerms=()=>h('ul.terms',
   h('li',seven()),
   h('li',T('İzin süresince yazdığın yeni mesajlar da kapsama girer.','It also covers new messages you write during that time.')),
-  answers()&&h('li',T('Geçiş sorumlusu, tek tek beklenmesin diye kanallara bağlı üyeler adına izin veriyor. İstemediğin kanalı “İzinler” sekmesinden kaldırabilirsin.','So that nobody has to wait for single permissions, the migration owner allows channels on behalf of connected members. You can withdraw any channel under “Permissions”.')),
+  answers()&&h('li',T('Geçiş sorumlusu, tek tek beklenmesin diye kanallara bağlı üyeler adına izin veriyor. İstemediğin kanalı “İzinler” sekmesinden reddedebilirsin.','So that nobody has to wait for single permissions, the migration owner allows channels on behalf of connected members. You can refuse any channel under “Permissions”.')),
   h('li',T('Mesajları yalnızca o sohbette olanlar görür. Yöneticiler özel sohbetlerin adını ve içeriğini göremez.','Only the people in a conversation see its messages. Administrators cannot see the names or the content of private conversations.')),
   h('li',T('ClickUp erişimin bu süre boyunca şifreli saklanır. Slack erişimin bu izinle saklanmaz.','Your ClickUp access is stored encrypted for that time. Your Slack access is not stored with this permission.')));
 // Three messages cross the line in turn. Each has two sides: how it looks in Slack and how it arrives.
@@ -3866,30 +3866,38 @@ function permitsView(){
         :btn(T('Kanal adlarını paylaş','Share channel names'),async()=>{const {count}=await patient('shareIndex',{approved:true});await refresh();toast(T(num(count)+' kanal adı paylaşıldı',some(count,'channel name')+' shared'))})),
     h('section',h('h2',T('Oturum','Session')),h('p.hint',T(me.email+' olarak bağlısın. Oturum '+when(me.sessionExpires)+' tarihinde kapanır.','You are signed in as '+me.email+'. The session ends on '+when(me.sessionExpires)+'.')),btn(T('Çıkış yap','Sign out'),leave,{key:'leave-2'}))];
 }
-// What the migration owner allowed in this person's name. It works until they take it back.
+// The migration owner may allow channels on behalf of connected members. Whoever does not want that says so here, before or
+// after it happens, for one channel or for all of them. It is their last word until they allow the channel themselves.
+const refuse=()=>T('Reddet','Refuse'),refuseAll=()=>T('Hepsini reddet','Refuse all');
+// Whoever refused a channel, or withdrew their permission for it, is not asked again. They can still allow it.
+const saidNo=n=>S.board.apart||S.board.grants.find(g=>g.source===n.entry.id)?.flag==='withdrawn';   // the latest comes first
+const askedFor=()=>S.board.needs.filter(n=>!saidNo(n));
+async function sayNo(x){
+  const [title,ok,text]=x?[T(x.label+' için izni reddet','Refuse the permission for '+x.label),refuse(),T('Bu kanalda yazdıkların senin hesabından gönderilmez. Geçiş sorumlusu da senin adına izin veremez. Fikrini değiştirirsen kendin izin verebilirsin.','What you wrote in this channel is not sent from your account, and the migration owner cannot allow it on your behalf. If you change your mind, you can allow it yourself.')]
+    :[refuseAll(),refuseAll(),T('Geçiş sorumlusu senin adına hiçbir kanala izin veremez, sonradan eklenenlere de. Kanallar senin kendi iznini bekler.','The migration owner cannot allow any channel on your behalf, including ones that are added later. Channels wait for your own permission.')];
+  if(!await ask({title,ok,body:()=>[h('p',text),h('p',T('Yöneticiler beklemeden taşımaya karar verirse mesajların, başında adın ve tarihiyle başka bir üyenin hesabından gider. ','If administrators decide not to wait, your messages are sent from another member’s account with your name and date. ')+stays())]}))return;
+  await api('decline',x?{source:x.source}:{all:true});
+  await refresh();toast(x?T('İzin reddedildi','Permission refused'):T('Hepsi reddedildi','All refused'));
+}
 function spokenBlock(){
   const {spoken,apart}=S.board;
   if(!spoken.length&&!apart)return null;
-  const put=async(title,ok,text,change,said)=>{
-    if(!await ask({title,ok,body:()=>[h('p',text)]}))return;
-    await api('decline',change);await refresh();toast(said);
-  };
   return h('section',{key:'spoken',id:'adina'},h('h2',T('Senin adına izin verilen kanallar','Channels allowed on your behalf')),
     h('p.hint',apart?T('Bunu kapattın. Kanallar senin kendi iznini bekliyor.','You turned this off. Channels wait for your own permission.')
-      :T('Tek tek beklenmesin diye geçiş sorumlusu bu kanallara senin adına izin verdi. Yazdıkların senin ClickUp hesabından gider. İstemediğini kaldırabilirsin.','So that nobody has to wait for single permissions, the migration owner allowed these channels on your behalf. What you wrote is sent from your ClickUp account. You can withdraw any of them.')),
+      :T('Tek tek beklenmesin diye geçiş sorumlusu bu kanallara senin adına izin verdi. Yazdıkların senin ClickUp hesabından gider. İstemediğini reddedebilirsin.','So that nobody has to wait for single permissions, the migration owner allowed these channels on your behalf. What you wrote is sent from your ClickUp account. You can refuse any of them.')),
     spoken.length>0&&h('ul.rows',spoken.map(x=>h('li',{key:x.source,'data-s':progressOf(x.move).key},mark(progressOf(x.move).key),h('div',h('strong',x.label),h('span',stateOf(x.move))),
-      h('div.acts',link(T('Kaldır','Withdraw'),()=>put(T(x.label+' iznini kaldır','Withdraw the permission for '+x.label),T('İzni kaldır','Withdraw'),T('Bu kanalda yazdıkların artık senin hesabından taşınmaz, kanal senin kendi iznini bekler. ','What you wrote in this channel is no longer moved from your account. The channel waits for your own permission. ')+stays(),{source:x.source},T('İzin kaldırıldı','Permission withdrawn')),{key:'decline-'+x.source}))))),
+      h('div.acts',link(refuse(),()=>sayNo(x),{key:'decline-'+x.source}))))),
     apart?btn(T('Yeniden aç','Turn it on again'),async()=>{await api('decline',{all:false});await refresh();toast(T('Yeniden açıldı','Turned on again'))},{key:'decline-off'})
-      :link(T('Hepsini kaldır','Withdraw all'),()=>put(T('Hepsini kaldır','Withdraw all'),T('Hepsini kaldır','Withdraw all'),T('Geçiş sorumlusu artık senin adına hiçbir kanala izin veremez. Kanallar senin kendi iznini bekler. ','The migration owner can no longer allow any channel on your behalf. Channels wait for your own permission. ')+stays(),{all:true},T('Hepsi kaldırıldı','All withdrawn')),{key:'decline-all'}));
+      :link(refuseAll(),()=>sayNo(),{key:'decline-all'}));
 }
 const noChannel=()=>T('Bu aramaya uyan kanal yok.','No channel matches this search.');
 function needsBlock(){
-  const needs=S.board.needs;
+  const {needs,spoken}=S.board,open=askedFor();
   if(!needs.length)return null;
   return h('section.asked',{key:'needs'},h('h2',T('Senden izin bekleyen kanallar','Channels waiting for your permission')),
-    h('ul.rows',needs.map(n=>h('li',{key:n.entry.id,'data-s':'wait'},mark('wait'),h('div',h('strong',n.entry.label),h('span',n.n?T(num(n.n)+' mesajın bu izni bekliyor',num(n.n)+' of your messages '+(n.n===1?'needs':'need')+' this permission'):T('Kanalın okunması için senin veya başka bir üyesinin izni gerekiyor','The channel can be read once you or another member allow it again'))),
-      h('div.acts',btn(T('İzin ver','Allow'),()=>allowChannels([n]),{key:'need-'+n.entry.id}))))),
-    needs.length>1&&btn(T(num(needs.length)+' kanalın hepsine izin ver','Allow all '+num(needs.length)+' channels'),()=>allowChannels(needs),{kind:'main',key:'need-all'}));
+    h('ul.rows',needs.map(n=>h('li',{key:n.entry.id,'data-s':saidNo(n)?'out':'wait'},mark(saidNo(n)?'out':'wait'),h('div',h('strong',n.entry.label),h('span',saidNo(n)?T('Buna izin vermiyorsun. Fikrini değiştirirsen izin verebilirsin.','You do not allow this one. You can still change your mind.'):n.n?T(num(n.n)+' mesajın bu izni bekliyor',num(n.n)+' of your messages '+(n.n===1?'needs':'need')+' this permission'):T('Kanalın okunması için senin veya başka bir üyesinin izni gerekiyor','The channel can be read once you or another member allow it again'))),
+      h('div.acts',n.n>0&&!saidNo(n)&&link(refuse(),()=>sayNo({source:n.entry.id,label:n.entry.label}),{key:'no-'+n.entry.id}),btn(T('İzin ver','Allow'),()=>allowChannels([n]),{key:'need-'+n.entry.id}))))),
+    open.length>1&&h('div.bulk',btn(T(num(open.length)+' kanalın hepsine izin ver','Allow all '+num(open.length)+' channels'),()=>allowChannels(open),{kind:'main',key:'need-all'}),!spoken.length&&link(refuseAll(),()=>sayNo(),{key:'no-all'})));
 }
 
 // ── Conversations ──────────────────────────────────────────────────────────
@@ -4146,13 +4154,13 @@ async function answerForAll(){
     h('p',T('Hesabını bağlamış ve izni süren herkesin kanal iznini sen vermiş olursun. Kanallar onları ayrıca beklemez, yazdıkları yine kendi ClickUp hesaplarından gider.','You give the channel permission for everyone who is connected and has a valid permission. Channels no longer wait for them, and what they wrote still goes out from their own ClickUp accounts.')),
     able.length>0&&h('p',T('Şu anda '+num(n)+' kanalda '+num(able.length)+' kişi: ','Right now '+people(able.length)+' in '+some(n,'channel')+': '),h('b',list(able,14))),
     off.length>0&&h('p',T('Süren izni olmayan şu kişileri kapsamaz: ','Not covered, because they have no valid permission: '),h('b',list(off,14))),
-    no.length>0&&h('p',T('İznini kaldırdıkları kanallarda şu kişiler yine beklenir: ','Still waited for in the channels where they withdrew their permission: '),h('b',list(no,14))),
+    no.length>0&&h('p',T('Reddettikleri kanallarda şu kişiler yine beklenir: ','Still waited for in the channels they refused: '),h('b',list(no,14))),
     h('ul.terms',
       h('li',T('Bir kanalın okunabilmesi için en az bir üyesinin kendi izni yine gerekir.','To be read, a channel still needs the permission of at least one of its members.')),
       h('li',T('Yeni kanallar ve sonradan bağlananlar için de geçerlidir. Bir kanalı ayrıntılarından hariç tutabilirsin.','It also counts for new channels and for people who connect later. You can leave out single channels in their details.')),
-      h('li',T('Herkes, adına izin verilen kanalları “İzinler” sekmesinde görür ve istemediğini kaldırabilir.','Everyone sees the channels allowed on their behalf under “Permissions” and can withdraw any of them.')),
+      h('li',T('Herkes, adına izin verilen kanalları “İzinler” sekmesinde görür ve istemediğini reddedebilir.','Everyone sees the channels allowed on their behalf under “Permissions” and can refuse any of them.')),
       h('li',T('Kimsenin izni uzamaz. Her izin, verildiği günden 7 gün sonra biter.','Nobody’s permission gets longer. Each one ends 7 days after it was given.'))),
-    notice('warn',T('Önce ekibine haber ver. Bağlanırken neyin taşınacağını kendilerinin seçeceğini okudular.','Tell your team first. When they connected, they read that they would choose what moves.'))]}))return;
+    notice('warn',T('Önce ekibine haber ver. Bağlanırken neyin taşınacağını kendilerinin seçeceğini okudular. İstemeyen, kendisinden istenen kanalı “İzinler” sekmesinde şimdiden reddedebilir.','Tell your team first. When they connected, they read that they would choose what moves. Whoever does not want this can refuse a channel they are asked for under “Permissions” beforehand.'))]}))return;
   await api('behalf',{on:true,confirmed:true});
   await refresh();toast(T('Bağlı üyeler adına izin verildi','Allowed on behalf of connected members'));
 }
@@ -4174,7 +4182,7 @@ async function moveWithout(moves){
 }
 async function setOption(m,name,on){
   const texts={archive:[T('İzin vermeyenleri beklemeden taşı','Move without waiting for missing permissions'),withoutText()],
-    behalf:[T('Bağlı üyeler adına izin ver','Allow on behalf of connected members'),T(m.label+' kanalı, hesabını bağlamış yazarları ayrıca beklemez. Yazdıkları kendi ClickUp hesaplarından gider. Bunu “İzinler” sekmesinde görür ve kaldırabilirler.',m.label+' no longer waits for authors who are connected. What they wrote is sent from their own ClickUp accounts. They see this under “Permissions” and can withdraw it.')],
+    behalf:[T('Bağlı üyeler adına izin ver','Allow on behalf of connected members'),T(m.label+' kanalı, hesabını bağlamış yazarları ayrıca beklemez. Yazdıkları kendi ClickUp hesaplarından gider. Bunu “İzinler” sekmesinde görür ve reddedebilirler.',m.label+' no longer waits for authors who are connected. What they wrote is sent from their own ClickUp accounts. They see this under “Permissions” and can refuse it.')],
     guests:[T('Harici üyelere rağmen taşı','Move despite outside members'),T('Hedef ClickUp kanalında şirket dışından hesaplar var. Taşınan bütün mesajları ve dosyaları görebilirler.','The target channel in ClickUp has accounts from outside the company. They will be able to see every message and file that is moved.')]};
   if(on&&texts[name]&&!await ask({title:texts[name][0],ok:T('Onayla','Approve'),body:()=>[h('p',texts[name][1]),name==='guests'&&notice('warn',m.flag)]}))return;
   await api('move',{id:m.id,op:'options',confirmed:true,[name]:on});
@@ -4242,7 +4250,7 @@ function channelMore(m){
     latest(m),
     why&&h('p.hint',T('Ayrıntı: ','Details: ')+why+'.'),
     forOwner(m)&&h('p.hint',T('Buna geçiş sorumlusu karar verir.','This is for the migration owner to decide.')),
-    m.authors.length>0&&h('div.authors',h('b',T('Mesajı sırada olanlar','Authors with messages to go')),h('ul',m.authors.slice(0,60).map(a=>h('li',{key:a.name+a.state,'data-a':a.state},face(a.name,['ok','lent'].includes(a.state)),h('div',h('b',a.name),h('span',states[a.state]+(a.state==='wait'&&k!=='held'&&{on:T(', hesabı bağlı',', connected'),no:T(', iznini kaldırdı',', withdrew it')}[a.tie]||''))),h('span',messages(a.n))))),
+    m.authors.length>0&&h('div.authors',h('b',T('Mesajı sırada olanlar','Authors with messages to go')),h('ul',m.authors.slice(0,60).map(a=>h('li',{key:a.name+a.state,'data-a':a.state},face(a.name,['ok','lent'].includes(a.state)),h('div',h('b',a.name),h('span',states[a.state]+(a.state==='wait'&&k!=='held'&&{on:T(', hesabı bağlı',', connected'),no:T(', reddetti',', refused')}[a.tie]||''))),h('span',messages(a.n))))),
       m.authors.length>60&&h('p.quiet',T(num(m.authors.length-60)+' kişi daha var.','And '+num(m.authors.length-60)+' more.'))),
     k!=='out'&&h('div.options',
       tick(T('Bağlı üyeler adına izin ver','Allow on behalf of connected members'),m.opts.behalf??S.board.behalf,v=>run('opt-'+m.id,()=>setOption(m,'behalf',v)),{note:T('Hesabını bağlamış yazarlar ayrıca beklenmez, yazdıkları kendi ClickUp hesaplarından gider.','Authors who are connected are not waited for. What they wrote is sent from their own ClickUp accounts.'),disabled:!S.me.owner}),
@@ -4464,10 +4472,10 @@ function health(){
 }
 // What this person still has to do, for employees and administrators alike.
 function steps(){
-  const b=S.board,me=S.me,dms=b.dms,finished=dms.filter(m=>m.stage==='done').length,ended=dms.filter(m=>m.code==='reader').length;
-  return {todo:[b.needs.length>0,!me.dmPermission&&!me.dmUnknown,!dms.length||ended>0].filter(Boolean).length,rows:h('ul.rows',
-    step('needs',!b.needs.length,T('Kanallarına izin ver','Allow your channels'),b.needs.length?T(num(b.needs.length)+' kanal senin iznini bekliyor: ',some(b.needs.length,'channel')+(b.needs.length===1?' waits':' wait')+' for your permission: ')+list(b.needs.map(n=>n.entry.label)):b.spoken.length?[T('Geçiş sorumlusu '+num(b.spoken.length)+' kanala senin adına izin verdi. ','The migration owner allowed '+some(b.spoken.length,'channel')+' on your behalf. '),h('a',{href:'#izinler'},T('Gör','See them'))]:T('Şu anda senden izin bekleyen kanal yok.','No channel is waiting for your permission.'),
-      btn(b.needs.length===1?T('İzin ver','Allow'):allowText(b.needs.length),()=>allowChannels(b.needs),{kind:'main',key:'need-overview'}),'stop'),
+  const b=S.board,needs=askedFor(),me=S.me,dms=b.dms,finished=dms.filter(m=>m.stage==='done').length,ended=dms.filter(m=>m.code==='reader').length;
+  return {todo:[needs.length>0,!me.dmPermission&&!me.dmUnknown,!dms.length||ended>0].filter(Boolean).length,rows:h('ul.rows',
+    step('needs',!needs.length,T('Kanallarına izin ver','Allow your channels'),needs.length?T(num(needs.length)+' kanal senin iznini bekliyor: ',some(needs.length,'channel')+(needs.length===1?' waits':' wait')+' for your permission: ')+list(needs.map(n=>n.entry.label)):b.spoken.length?[T('Geçiş sorumlusu '+num(b.spoken.length)+' kanala senin adına izin verdi. ','The migration owner allowed '+some(b.spoken.length,'channel')+' on your behalf. '),h('a',{href:'#izinler'},T('Gör','See them'))]:T('Şu anda senden izin bekleyen kanal yok.','No channel is waiting for your permission.'),
+      btn(needs.length===1?T('İzin ver','Allow'):allowText(needs.length),()=>allowChannels(needs),{kind:'main',key:'need-overview'}),'stop'),
     step('dm',me.dmPermission,giveDM(),me.dmPermission?until(me.dmExpires):T('İsteğe bağlı. Sohbet arkadaşların, senin yazdıklarını senin hesabından taşıyabilir.','Optional. People you talk to can then move the messages you wrote, sent from your own account.'),btn(giveDM(),allowDM,{disabled:!me.vault,key:'dm-overview'}),'ready'),
     step('dms',dms.length>0&&!ended,T('Sohbetlerini taşı','Move your conversations'),ended?T(num(ended)+' sohbetin aktarımı durdu, iznini yenilemen gerekiyor.','The transfer of '+some(ended,'conversation')+' stopped. Your permission has to be renewed.'):dms.length?finishedTalks(finished,dms.length):T('Birebir ve grup sohbetlerini, kendine yazdığın notları seç.','Choose direct and group conversations and the notes you wrote to yourself.'),
       h('a.btn',{href:'#sohbetler'},ended?T('İzni yenile','Renew permission'):T('Sohbetleri seç','Choose conversations')),ended?'stop':'ready'))};
@@ -4547,7 +4555,7 @@ let opened=null;
 function render(){
   const ready=S.me?.ready&&S.board,other=T('en','tr'),again=()=>link(T('Yeniden dene','Try again'),boot,{key:'again'});
   el('nav').setAttribute('aria-label',T('Bölümler','Sections'));
-  paint(el('nav'),ready?allowedTabs().map(t=>h('a',{key:t[0],href:'#'+t[0],'aria-current':S.tab===t[0]?'page':null},t[1](),t[0]==='ozet'&&S.board.needs.length>0&&h('b.dot',{title:T('İznin bekleniyor','Waiting for your permission')},num(S.board.needs.length)))):[]);
+  paint(el('nav'),ready?allowedTabs().map(t=>h('a',{key:t[0],href:'#'+t[0],'aria-current':S.tab===t[0]?'page':null},t[1](),t[0]==='ozet'&&askedFor().length>0&&h('b.dot',{title:T('İznin bekleniyor','Waiting for your permission')},num(askedFor().length)))):[]);
   paint(el('account'),[link(other==='en'?'English':'Türkçe',()=>speak(other),{key:'language',lang:other}),S.me?.slack&&h('span',S.me.email),S.me?.slack&&btn(T('Çıkış','Sign out'),leave,{key:'leave'})].filter(Boolean));
   const here=el('nav').querySelector('[aria-current]');   // the white pill slides behind the open tab
   if(here)for(const [name,to] of [['--at',here.offsetLeft],['--wide',here.offsetWidth]])el('nav').style.setProperty(name,to+'px');

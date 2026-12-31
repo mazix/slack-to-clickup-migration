@@ -99,17 +99,17 @@ export const setBehalf=(db,space,on)=>db.batch(on?[
   db.prepare("DELETE FROM mc_meta WHERE k='behalf'"),
   db.prepare("UPDATE mc_moves SET opts=json_remove(opts,'$.behalf') WHERE space=? AND kind='channel' AND json_extract(opts,'$.behalf')=1").bind(space)
 ]);
-// Somebody takes back what was allowed on their behalf. One channel is kept as a withdrawn permission of theirs.
+// Somebody refuses a permission on their behalf, before or after it was given. One channel is kept as a withdrawn one of theirs.
 export async function decline(db,s,{source,all}){
   const space=scopeOf(s),t=now();
   if(typeof all==='boolean'){
     await db.prepare(all?"INSERT OR REPLACE INTO mc_meta(k,v) VALUES(?,'1')":'DELETE FROM mc_meta WHERE k=?').bind('apart-'+s.uid).run();
-    return all?T('Adına kanal izni verilmesini kapattı','Does not want channels to be allowed on their behalf'):T('Adına kanal izni verilmesini yeniden açtı','Lets channels be allowed on their behalf again');
+    return all?T('Adına kanal izni verilmesini bütünüyle reddetti','Refused all permissions on their behalf'):T('Adına kanal izni verilmesini yeniden kabul etti','Accepts permissions on their behalf again');
   }
   const mv=typeof source==='string'?await db.prepare("SELECT m.label,m.priv FROM mc_moves m JOIN mc_authors a ON a.move=m.id WHERE m.space=? AND m.kind='channel' AND m.source=? AND a.actor=?").bind(space,source,s.uid).first():null;
   check(mv,T('Kanal bulunamadı.','The channel was not found.'));
   await db.prepare("INSERT INTO mc_jobs(id,space,actor,source,label,priv,expiry,stage,marker,flag,until,updated,terms) VALUES(?,?,?,?,?,?,?,'closed','','withdrawn',0,?,?)").bind(rand(),space,s.uid,source,mv.label,mv.priv,t,t,currentTerms).run();
-  return J`${mv.label} · ${T('Adına verilen izni kaldırdı','Withdrew the permission given on their behalf')}`;
+  return J`${mv.label} · ${T('Adına izin verilmesini reddetti','Refused a permission on their behalf')}`;
 }
 // The ClickUp access of somebody who is connected, whichever valid permission of theirs it came with.
 async function anyAccess(env,space,account){

@@ -361,7 +361,7 @@ li[data-ok=true] .box{border-radius:var(--ours);background:var(--arrived);box-sh
 .more>.acts{justify-content:flex-start;padding-left:9px}
 .sticky{position:sticky;bottom:16px;z-index:3;display:flex;align-items:center;justify-content:space-between;gap:16px;margin-top:18px;padding:10px 10px 10px 20px;border-radius:20px 20px 5px 20px;background:linear-gradient(90deg,var(--aubergine),var(--violet));color:#fff;box-shadow:0 14px 34px #4a154b4d;animation:pop .4s var(--spring)}
 .sticky .btn.main,.sticky .btn.main:hover:not(:disabled){border-color:#fff;background:#fff;color:var(--aubergine)}
-.asked .btn.main{margin-top:16px}
+.asked .bulk{align-items:center;margin-bottom:0}
 .scroll{overflow-x:auto}
 table{width:100%;border-collapse:collapse;text-align:left}
 th,td{padding:12px 16px 12px 0;border-bottom:1px solid var(--line);font-weight:400;vertical-align:middle}

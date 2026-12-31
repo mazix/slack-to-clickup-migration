@@ -164,7 +164,11 @@ const act={
     note(on?T('Bütün kanallarda bağlı üyeler adına izin verildi','All channels allowed on behalf of connected members'):T('Bağlı üyeler adına verilen kanal izni kaldırıldı','Permission on behalf of connected members withdrawn'));
     return {ok:true};
   },
-  decline({source,all}){if(typeof all==='boolean')solo[role]=all;else declined.add(source);return {ok:true}},
+  decline({source,all}){
+    if(typeof all==='boolean')solo[role]=all;
+    else{const m=moves.find(m=>m.source===source);declined.add(source);grants[role].unshift({...permit(m,0),active:false,flag:'withdrawn'})}
+    return {ok:true};
+  },
   revoke(x){const g=grants[role].find(g=>g.id===x.id);if(g)Object.assign(g,{active:false,flag:'withdrawn'});return {ok:true}},
   shareIndex(){shared=true;return {count:4}},dropIndex(){shared=false;return {ok:true}},
   listDMs(){

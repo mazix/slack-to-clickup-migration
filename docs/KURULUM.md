@@ -105,10 +105,10 @@ Slack ve ClickUp kanal bazında izin istemez, bu kuralı araç koyar. Geçiş so
 - Bütün kanallar, yeni eklenenler ve sonradan bağlananlar için geçerlidir. Bir kanalı ayrıntılarındaki aynı adlı seçenekle hariç tutabilir veya yalnızca tek kanalda açabilirsiniz.
 - Kanalın okunabilmesi için en az bir üyesinin kendi izni yine gerekir. Özel sohbetleri etkilemez.
 - Hiçbir iznin süresi uzamaz. Süresi dolan veya hiç bağlanmamış kişi adına izin verilemez, çünkü ClickUp mesajı yalnızca gönderen hesaptan kabul eder.
-- Herkes adına izin verilen kanalları **İzinler** sekmesinde görür, birini veya hepsini kaldırabilir. Kaldırılan izin bir sonraki mesajdan itibaren geçmez. Birinin daha önce iznini kaldırdığı kanala onun adına izin verilmez.
+- Herkes adına izin verilen kanalları **İzinler** sekmesinde görür, birini veya hepsini reddedebilir. Kendisinden istenen kanalları siz açmadan önce de aynı yerden reddedebilir. Ret bir sonraki mesajdan itibaren geçerlidir. Birinin reddettiği veya iznini kaldırdığı kanala onun adına izin verilmez.
 - Açtığınızda giriş ekranı bunu yeni bağlananlara yazar, kayıtlar hangi kanalda kimin için kullanıldığını gösterir.
 
-**Önce ekibinize haber verin.** Çalışanlar bağlanırken neyin taşınacağını kendilerinin seçeceğini okudu. Bilgilendirmenin yeterli olup olmadığını, çalışanlarınızın bulunduğu ülkelerin veri koruma kuralları açısından sorumlu kişiye sorun.
+**Önce ekibinize haber verin** ve reddetmek isteyenlere zaman tanıyın, açtığınızda bekleyen kanallar bir dakika içinde sürer. Çalışanlar bağlanırken neyin taşınacağını kendilerinin seçeceğini okudu. Bilgilendirmenin yeterli olup olmadığını, çalışanlarınızın bulunduğu ülkelerin veri koruma kuralları açısından sorumlu kişiye sorun.
 
 ## Varsayılan olarak taşınmayan kanallar
 

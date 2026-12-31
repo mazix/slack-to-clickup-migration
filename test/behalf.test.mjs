@@ -52,7 +52,7 @@ test('everybody has the last word on their own messages, down to the next one',a
   let hit=0;w.afterPost=async row=>{if(/ ekip /.test(row.content)&&++hit===5)assert.equal((await b.api('decline',{source:'C1'})).ok,true)};
   await w.cron(3);assert.equal(sent(w,'ekip').filter(x=>/^U2 2/.test(x)).length,2,'not one more after he said no');assert.deepEqual([waits(w,'#ekip'),waits(w,'#eski'),w.move('#proje').stage],['Baran','Baran','done']);assert.equal(sent(w,'proje').length,12);
   assert.deepEqual(await mine(b),[['#ekip','#eski'],['#proje']]);const gone=(await b.api('board')).grants.filter(g=>g.label==='#ekip');assert.deepEqual(gone.map(g=>[g.active,g.flag]),[[false,'withdrawn']]);
-  assert.ok((await a.api('events')).events.some(e=>/#ekip · Adına verilen izni kaldırdı/.test(e.text)&&e.who==='Baran'));
+  assert.ok((await a.api('events')).events.some(e=>/#ekip · Adına izin verilmesini reddetti/.test(e.text)&&e.who==='Baran'));
   // His own permission counts as always.
   await b.allow('#ekip');await w.cron(3);assert.equal(w.move('#ekip').stage,'done');assert.equal(sent(w,'ekip').length,12);
   // No channel at all, also none that comes later.
@@ -120,7 +120,7 @@ test('the owner reads who is left out, other administrators only see the choice'
   await w.cron(1);for(const l of ['#ekip','#proje','#ikili'])await a.op(l,'start');await w.cron(1);const ui=await visit(a),box=page=>{const n=page.find('label',/^Bağlı üyeler adına izin ver/)[0].all().find(n=>n.tag==='input');return [n.checked,n.disabled]};
   // Moving without waiting would hand Baran's messages to somebody else's account, although he is connected.
   await ui.go('kanallar');await ui.click(/^İzin bekleyen/);await ui.click(/^İzin beklemeden taşı$/);assert.match(ui.text('box'),/Bunların 2 tanesi hesabını bağlamış/);await ui.click(/^Vazgeç$/,'box');
-  await ui.click(/^Bağlı üyeler adına izin ver$/);assert.match(ui.text('box'),/Şu anda 3 kanalda 2 kişi: Baran, Ece/);assert.match(ui.text('box'),/İznini kaldırdıkları kanallarda şu kişiler yine beklenir: Ece/);await ui.click(/^Vazgeç$/,'box');
+  await ui.click(/^Bağlı üyeler adına izin ver$/);assert.match(ui.text('box'),/Şu anda 3 kanalda 2 kişi: Baran, Ece/);assert.match(ui.text('box'),/Reddettikleri kanallarda şu kişiler yine beklenir: Ece/);await ui.click(/^Vazgeç$/,'box');
   await ui.click(/^#ekip/);assert.deepEqual(box(ui),[false,false]);assert.match(ui.text(),/#ekipİzin bekleniyor: Baran, Ece/);assert.match(ui.text(),/#ikiliİzin bekleniyor: Baran/);
   // The rows follow at once, although the server looks at the channels a little later.
   await a.api('behalf',yes);await ui.advance(70000);assert.deepEqual(box(ui),[true,false]);assert.match(ui.text(),/#ekipİzin bekleniyor: Ece/);assert.match(ui.text(),/İzin bekleyen1/);await ui.click(/^Tümü/);for(const l of ['#ikili','#proje'])assert.match(ui.text(),new RegExp(l+'İzinler tamam, birazdan sürecek'));assert.equal(ui.find('button',/hatırlatma kopyala$/).length,0);
@@ -129,6 +129,25 @@ test('the owner reads who is left out, other administrators only see the choice'
   w.users.U2.cuRevoked=false;clock.t+=1800;await w.cron(1);await ui.advance(70000);assert.match(ui.text(),/#ikiliBitti/);assert.match(ui.text(),/#ekipİzin bekleniyor: Ece/);
   const page=await visit(other);await page.go('kanallar');assert.match(page.text(),/Bağlı üyeler adına kanal iznini geçiş sorumlusu veriyor/);assert.equal(page.find('button',/^İzin vermeyi kapat$/).length,0);await page.click(/^#ekip/);assert.deepEqual(box(page),[true,true]);assert.match(page.text(),/BaranAdına izin verildi/);
   assert.match((await b.api('behalf',no)).error,/yalnızca geçiş sorumlusu/);
+});
+
+test('a no counts before the owner has answered for anybody',async()=>{
+  const w=only();for(const [id,name] of [['C1','ekip'],['C2','proje'],['C3','plan']])channel(w,id,name,['U1','U2','U3']);
+  const a=await w.client('U1').login(),b=await w.client('U2').login(true),c=await w.client('U3').login(true);await a.allow('#ekip','#proje','#plan');await w.cron(1);for(const l of ['#ekip','#proje','#plan'])await a.op(l,'start');await w.cron(1);
+  // Told in time, Baran refuses one of the channels he is asked for, and Ece all of them. Allowing stays possible.
+  const his=await visit(b),hers=await visit(c),press=async(ui,row,label)=>{ui.find('li',row)[0].all().find(n=>n.tag==='button'&&n.textContent===label).fire('click');await ui.settle()};
+  await his.go('izinler');assert.doesNotMatch(his.text(),/Senin adına izin verilen/);await press(his,/^#ekip/,'Reddet');assert.match(his.text('box'),/#ekip için izni reddet.*Geçiş sorumlusu da senin adına izin veremez/);await his.click(/^Vazgeç$/,'box');assert.equal((await b.api('board')).grants.length,0);
+  await press(his,/^#ekip/,'Reddet');await his.click(/^Reddet$/,'box');assert.match(his.text('toasts'),/İzin reddedildi/);assert.match(his.text(),/#ekipBuna izin vermiyorsun\. Fikrini değiştirirsen izin verebilirsin\.İzin ver#plan1 mesajın bu izni bekliyorReddetİzin ver/);
+  // Nobody is reminded of what they refused, and it is not among those that are allowed in one go.
+  await his.click(/^2 kanalın hepsine izin ver$/);assert.match(his.text('box'),/#plan, #proje/);assert.doesNotMatch(his.text('box'),/#ekip/);await his.click(/^Vazgeç$/,'box');
+  await his.go('ozet');assert.match(his.text(),/2 kanal senin iznini bekliyor: #plan, #proje/);assert.match(his.text('nav'),/Genel bakış2/);
+  await a.op('#proje','options',{behalf:true});await hers.go('izinler');await hers.advance(70000);assert.match(hers.text(),/2 kanalın hepsine izin ver.*Senin adına izin verilen kanallar.*#proje/);assert.equal(hers.find('button',/^Hepsini reddet$/).length,1,'offered once');
+  await hers.click(/^Hepsini reddet$/);await hers.click(/^Hepsini reddet$/,'box');assert.match(hers.text(),/Bunu kapattın.*Yeniden aç/);assert.equal(hers.find('button',/^(Hepsini reddet|Reddet)$/).length,0);assert.equal(hers.find('button',/hepsine izin ver$/).length,0);await hers.go('ozet');assert.match(hers.text(),/Şu anda senden izin bekleyen kanal yok/);assert.doesNotMatch(hers.text('nav'),/Genel bakış\d/);await his.go('izinler');
+  await a.api('behalf',yes);await w.cron(2);assert.deepEqual([waits(w,'#ekip'),waits(w,'#proje'),waits(w,'#plan')],['Baran, Ece','Ece','Ece']);assert.deepEqual([await mine(b),await mine(c)],[[['#ekip'],['#plan','#proje']],[['#ekip','#plan','#proje'],[]]]);assert.equal(w.shown().filter(m=>/^U[23] /m.test(m.content)).length,0);
+  await his.advance(70000);await press(his,/^#plan/,'Reddet');await his.click(/^Reddet$/,'box');assert.deepEqual(await mine(b),[['#ekip','#plan'],['#proje']]);
+  await press(his,/^#ekip/,'İzin ver');await his.click(/^İzin ver$/,'box');await w.cron(1);assert.equal(waits(w,'#ekip'),'Ece');
+  // Whoever is only asked to open a channel for reading has nothing in it to refuse.
+  channel(w,'C4','sessiz',['U1']);await b.allow('#sessiz');w.db.exec("UPDATE mc_jobs SET expiry=1 WHERE label='#sessiz'");await w.cron(2);await his.advance(70000);assert.match(his.text(),/#sessizKanalın okunması için senin veya başka bir üyesinin izni gerekiyorİzin ver/);
 });
 
 test('the pages say it to the owner, to the person and to whoever connects next',async()=>{
@@ -143,12 +162,12 @@ test('the pages say it to the owner, to the person and to whoever connects next'
   await ui.check(/^Bağlı üyeler adına izin ver/);assert.match(ui.text('box'),/#ekip kanalı, hesabını bağlamış yazarları ayrıca beklemez/);await ui.click(/^Onayla$/,'box');assert.equal(JSON.parse(w.move('#ekip').opts).behalf,true);
   // Baran finds it on his first page and can take back one channel or all of them.
   const his=await visit(b);assert.match(his.text(),/Geçiş sorumlusu 2 kanala senin adına izin verdi\. Gör/);await his.go('izinler');assert.match(his.text(),/Senin adına izin verilen kanallar.*senin ClickUp hesabından gider.*#ekip.*#proje/);
-  await his.find('li',/^#proje/)[0].all().find(n=>n.tag==='button').fire('click');await his.settle();assert.match(his.text('box'),/#proje iznini kaldır.*senin hesabından taşınmaz/);await his.click(/^İzni kaldır$/,'box');assert.deepEqual(await mine(b),[['#proje'],['#ekip']]);assert.match(his.text(),/#projeİzin kaldırıldıYeniden izin ver/);
-  await his.click(/^Hepsini kaldır$/);assert.match(his.text('box'),/artık senin adına hiçbir kanala izin veremez/);await his.click(/^Hepsini kaldır$/,'box');assert.match(his.text(),/Bunu kapattın/);await ui.advance(70000);assert.match(ui.text(),/Baranİzni bekleniyor, iznini kaldırdı/);
+  await his.find('li',/^#proje/)[0].all().find(n=>n.tag==='button').fire('click');await his.settle();assert.match(his.text('box'),/#proje için izni reddet.*senin hesabından gönderilmez.*başka bir üyenin hesabından gider\. Taşınmış mesajlar ClickUp’ta kalır/);await his.click(/^Reddet$/,'box');assert.deepEqual(await mine(b),[['#proje'],['#ekip']]);assert.match(his.text(),/#projeBuna izin vermiyorsun\. Fikrini değiştirirsen izin verebilirsin\.İzin ver/);
+  await his.click(/^Hepsini reddet$/);assert.match(his.text('box'),/senin adına hiçbir kanala izin veremez, sonradan eklenenlere de/);await his.click(/^Hepsini reddet$/,'box');assert.match(his.text(),/Bunu kapattın/);await ui.advance(70000);assert.match(ui.text(),/Baranİzni bekleniyor, reddetti/);
   await his.click(/^Yeniden aç$/);assert.deepEqual(await mine(b),[['#proje'],['#ekip']]);
   // Ece connects now and reads it beforehand.
   const next=w.client('U3');await next.request('/callback/slack?code=U3&state='+new URL((await next.api('slack',{})).url).searchParams.get('state'));const page=await visit(next);
-  assert.match(page.text(),/sohbetlerinden hangilerinin taşınacağını sen seç/);assert.match(page.text(),/Kanallarda yazdıkların da bu erişimle, senin hesabından taşınır\./);assert.match(page.text(),/İstemediğin kanalı “İzinler” sekmesinden kaldırabilirsin/);
+  assert.match(page.text(),/sohbetlerinden hangilerinin taşınacağını sen seç/);assert.match(page.text(),/Kanallarda yazdıkların da bu erişimle, senin hesabından taşınır\./);assert.match(page.text(),/İstemediğin kanalı “İzinler” sekmesinden reddedebilirsin/);
   // A reminder asks for the one step that is left, and lists channels only for somebody who has to allow them one by one.
   await w.cron(1);await ui.advance(70000);await ui.go('kisiler');const remind=async who=>{ui.find('tr',who)[0].all().find(n=>n.tag==='button'&&n.textContent==='Hatırlat').fire('click');await ui.settle();return ui.copied.at(-1)};
   assert.match(await remind(/Ece/),/\n1\. Slack ve ClickUp hesaplarını bağla\.\n2\. DM izni ver, kanallarda yazdıkların da onunla taşınır\..*\n3\. “Sohbetler”/);assert.match(await remind(/Baran/),/\n1\. Şu kanallara izin ver: #proje\.\n/);
