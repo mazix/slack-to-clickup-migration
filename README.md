@@ -8,7 +8,7 @@ Move Slack channels, direct messages, group DMs and notes to yourself into Click
 
 | Source | Who starts the transfer | What it needs |
 | --- | --- | --- |
-| Channels | A migration administrator | One member allows the channel. Every other author allows their own messages, or the administrator decides not to wait. Channels that are archived in Slack or have messages in ClickUp already also need the administrator's decision. |
+| Channels | A migration administrator | One member allows the channel. Every other author allows their own messages, or the migration owner does it for those who are connected, or the administrator decides not to wait. Channels that are archived in Slack or have messages in ClickUp already also need the administrator's decision. |
 | Direct and group messages | A participant | Each other author's DM permission, or the choice to post their messages from one's own account with their name. |
 | Notes to yourself | Their owner | Nothing else |
 
@@ -21,6 +21,7 @@ Move Slack channels, direct messages, group DMs and notes to yourself into Click
 - **Nothing is sent twice.** Every message is claimed in D1 before it is sent. If an answer gets lost, the Worker looks the message up in ClickUp before trying again.
 - **Nothing is moved into a full channel by accident.** A channel that is archived in Slack, or whose ClickUp channel already has messages, is held back by default. The panel shows the number of messages on both sides, with their first and last dates, and an administrator decides. Nobody is asked for a permission before that. Only administrators can put an archived channel on the list.
 - **Unused channels stand out.** Before a channel moves, the panel shows when its last five messages were written and by whom, newest first, with apps marked as such. An administrator can leave out what nobody needs any more. The text is never shown.
+- **Nobody has to be chased for every channel.** The migration owner can allow channels on behalf of everyone who is connected. Their messages still go out from their own ClickUp accounts, and each of them sees it and can take it back.
 - **A transfer can start over.** When a channel was deleted in ClickUp, the panel notices and offers to move its whole history once more, one channel or all of them at a time. If the channel is still there, it warns first, because messages would appear twice.
 - **Everything is visible.** The owner sees progress per channel, who still has to act, what needs a decision, messages per hour, an exportable event log and a checklist for closing Slack. No view contains message text.
 - **Conversations stay as separate as in Slack.** A private channel moves only if everyone in the ClickUp channel is in the Slack channel. A direct message goes only to the same people. An account from outside the company in a public target stops the transfer until the owner approves it.
@@ -45,7 +46,9 @@ Administrators run channel transfers. The person list, the event log, uncovered 
 
 A permission lasts seven days from approval. It covers existing messages and those written while it is valid. It can be withdrawn at any time, which takes effect before the next message is sent. Signing out does not end it, and signing in again does not extend it. Permissions given in 2.x keep their original terms and let their author’s messages go up to the approval. They no longer read a channel, because everything written later would be missing without notice. A channel without any other permission waits until one member renews.
 
-Connecting ClickUp asks for two permissions with boxes that are ticked beforehand: the DM permission, and sharing the names of one’s private channels with the migration owner, so that no channel is forgotten. Whoever clears a box connects without that permission. Both can be given or withdrawn later under **Permissions**. Channels are always allowed one by one or in a selection, never by signing in.
+Connecting ClickUp asks for two permissions with boxes that are ticked beforehand: the DM permission, and sharing the names of one’s private channels with the migration owner, so that no channel is forgotten. Whoever clears a box connects without that permission. Both can be given or withdrawn later under **Permissions**. Channels are allowed one by one or in a selection, not by signing in.
+
+The migration owner can turn on **Allow on behalf of connected members**, for all channels or for a single one. Authors who hold any permission that is still valid are then not asked again: what they wrote in a channel goes out from their own ClickUp account with the access stored for that permission. It is off by default. No permission gets longer by it, a channel still has to be allowed by one of its members before it is read, and nobody can be answered for who never connected, because ClickUp only accepts messages from the account that sends them. Everyone finds the channels allowed on their behalf under **Permissions** and can withdraw one of them or all, also for the future. A channel that somebody withdrew before is left alone. While it is on, the sign-in page says so. Tell your team before you turn it on.
 
 ### Languages
 

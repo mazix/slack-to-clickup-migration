@@ -1,6 +1,7 @@
 // Permissions. A channel permission covers one channel, a DM permission covers the author's own
 // messages in shared conversations. Both last seven days from approval and can be withdrawn at any time.
-import {Stop,check,now,rand,mail,recordID,WEEK,scopeOf,lockValue,openValue,T} from './core.js';
+// The migration owner can answer for people who are connected, see "On behalf of the authors".
+import {Stop,check,now,rand,mail,recordID,WEEK,scopeOf,lockValue,openValue,T,J} from './core.js';
 import {cuCall} from './http.js';
 import {allowed,spaces,vaultReady} from './config.js';
 import {hydrateSlack} from './session.js';
@@ -78,6 +79,57 @@ export async function dmWriter(env,space,account){
   if(x.uid!==account.uid||x.click!==account.click||x.email!==account.email||!x.ct)return null;
   return {uid:x.uid,ct:x.ct,click:x.click,email:x.email,grant:g.login,
     live:()=>({sql:'EXISTS(SELECT 1 FROM mc_dm_grants WHERE space=? AND actor=? AND login=? AND expires>?)',args:[g.space,g.actor,g.login,now()]})};
+}
+// --- On behalf of the authors ----------------------------------------------
+// The migration owner may allow channels on behalf of everyone who is connected: all channels, or a single one through its
+// options. What these people wrote still goes out from their own ClickUp account, with the access of another permission of
+// theirs that is valid. No permission gets longer by this, and everybody can take it back, for one channel or for all.
+// In these conditions m is a row of mc_moves and a one of mc_authors.
+const onBehalf="COALESCE(json_extract(m.opts,'$.behalf'),(SELECT CAST(v AS INTEGER) FROM mc_meta WHERE k='behalf'),0)=1";
+// Whoever withdrew a channel last has the last word on it, no matter who had allowed it.
+export const refused="(EXISTS(SELECT 1 FROM mc_meta WHERE k='apart-'||a.actor) OR COALESCE((SELECT r.flag FROM mc_jobs r WHERE r.space=m.space AND r.source=m.source AND r.actor=a.actor ORDER BY r.updated DESC,r.rowid DESC LIMIT 1),'')='withdrawn')";
+export const connected="(EXISTS(SELECT 1 FROM mc_dm_grants d WHERE d.space=m.space AND d.actor=a.actor AND d.expires>?) OR EXISTS(SELECT 1 FROM mc_jobs c WHERE c.space=m.space AND c.actor=a.actor AND c.terms>=2 AND c.secret IS NOT NULL AND c.expiry>?))";
+export const mayAnswer=`(${onBehalf} AND NOT ${refused})`;
+export const behalfOn=async db=>(await db.prepare("SELECT v FROM mc_meta WHERE k='behalf'").first())?.v==='1';
+export const setBehalf=(db,space,on)=>db.batch(on?[
+  db.prepare("INSERT OR REPLACE INTO mc_meta(k,v) VALUES('behalf','1')"),
+  db.prepare("UPDATE mc_moves SET next=0 WHERE space=? AND kind='channel' AND run=1 AND code='perm'").bind(space)
+]:[
+  // Switched off, it is off everywhere. A channel that was left out of it stays left out.
+  db.prepare("DELETE FROM mc_meta WHERE k='behalf'"),
+  db.prepare("UPDATE mc_moves SET opts=json_remove(opts,'$.behalf') WHERE space=? AND kind='channel' AND json_extract(opts,'$.behalf')=1").bind(space)
+]);
+// Somebody takes back what was allowed on their behalf. One channel is kept as a withdrawn permission of theirs.
+export async function decline(db,s,{source,all}){
+  const space=scopeOf(s),t=now();
+  if(typeof all==='boolean'){
+    await db.prepare(all?"INSERT OR REPLACE INTO mc_meta(k,v) VALUES(?,'1')":'DELETE FROM mc_meta WHERE k=?').bind('apart-'+s.uid).run();
+    return all?T('Adına kanal izni verilmesini kapattı','Does not want channels to be allowed on their behalf'):T('Adına kanal izni verilmesini yeniden açtı','Lets channels be allowed on their behalf again');
+  }
+  const mv=typeof source==='string'?await db.prepare("SELECT m.label,m.priv FROM mc_moves m JOIN mc_authors a ON a.move=m.id WHERE m.space=? AND m.kind='channel' AND m.source=? AND a.actor=?").bind(space,source,s.uid).first():null;
+  check(mv,T('Kanal bulunamadı.','The channel was not found.'));
+  await db.prepare("INSERT INTO mc_jobs(id,space,actor,source,label,priv,expiry,stage,marker,flag,until,updated,terms) VALUES(?,?,?,?,?,?,?,'closed','','withdrawn',0,?,?)").bind(rand(),space,s.uid,source,mv.label,mv.priv,t,t,currentTerms).run();
+  return J`${mv.label} · ${T('Adına verilen izni kaldırdı','Withdrew the permission given on their behalf')}`;
+}
+// The ClickUp access of somebody who is connected, whichever valid permission of theirs it came with.
+async function anyAccess(env,space,account){
+  const dm=await dmWriter(env,space,account);
+  if(dm)return dm;
+  const rows=(await env.DB.prepare('SELECT * FROM mc_jobs WHERE space=? AND actor=? AND terms>=2 AND secret IS NOT NULL AND expiry>? ORDER BY expiry DESC LIMIT 4').bind(space,account.uid,now()).all()).results;
+  for(const j of rows){
+    let x;
+    try{x=await openGrant(env,j)}catch{continue}
+    if(x.click===account.click&&x.email===account.email)return {uid:x.uid,ct:x.ct,click:x.click,email:x.email,grant:j.id,
+      live:()=>({sql:'EXISTS(SELECT 1 FROM mc_jobs WHERE id=? AND secret IS NOT NULL AND expiry>?)',args:[j.id,now()]})};
+  }
+  return null;
+}
+export async function answeredFor(env,move,space,account){
+  const asked=`EXISTS(SELECT 1 FROM mc_authors a JOIN mc_moves m ON m.id=a.move WHERE a.move=? AND a.actor=? AND ${mayAnswer})`,args=[move,account.uid];
+  if(!await env.DB.prepare('SELECT 1 AS ok WHERE '+asked).bind(...args).first())return null;
+  const w=await anyAccess(env,space,account);
+  // Asked again with every message, so taking it back counts from the next one on.
+  return w&&{...w,answered:true,live:()=>{const l=w.live();return {sql:l.sql+' AND '+asked,args:[...l.args,...args]}}};
 }
 // Read-only check for the person who gave the permission. Does not touch the deadline.
 export async function verifyOwnGrant(env,s,id,readable){

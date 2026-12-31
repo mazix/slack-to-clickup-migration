@@ -18,7 +18,7 @@ const rows=[
   ['ofis','office',2890,2890],['kitap-kulübü','book-club',410,410],['satın-alma','purchasing',1330,1330],['basın','press',290,290],['etkinlikler','events',860,860],['bölge-ege','region-west',1490,1490],['bölge-marmara','region-north',2210,2210],['eğitim','training',720,720],
   ['arge','research',4480,4480],['prototip','prototype',1970,1970],['depo','warehouse',930,930],
   ['yazılım','engineering',12640,9310,'move'],['satış','sales',9870,6120,'move'],['destek','support',11250,4390,'move'],['pazarlama','marketing',4310,1240,'move'],['üretim','production',6120,690,'move'],
-  ['finans','finance',2380,0,'perm',{priv:true,who:[['Onur Kılıç',412],['Lale Sezer',96]]}],['lojistik','logistics',1870,0,'perm',{who:[['Umut Eren',233]]}],['saha-ekibi','field-team',2640,0,'perm',{quiet:160,who:[['Kerem Doğan',540],['Pınar Güneş',75]]}],
+  ['finans','finance',2380,0,'perm',{priv:true,who:[['Onur Kılıç',412],['Lale Sezer',96]]}],['lojistik','logistics',1870,0,'perm',{who:[['Zeynep Şahin',233,'on']]}],['saha-ekibi','field-team',2640,0,'perm',{quiet:160,who:[['Kerem Doğan',540,'on'],['Pınar Güneş',75]]}],
   ['yönetim','management',980,0,'ready',{priv:true}],['insan-kaynakları','human-resources',1240,0,'ready',{priv:true}],['sunucu-anahtarları','server-keys',360,0,'ready',{priv:true,quiet:430}],['mobil-uygulama','mobile-app',3050,0,'ready',{app:true}],
   ['bayi-destek','dealer-support',1420,310,'guests'],['proje-anka','project-phoenix',2190,0,'target'],['web-sitesi','website',1680,1677,'look'],['yemekhane','canteen',1510,0,'scan'],['test','test',44,0,'out'],
   ['fuar','trade-fair',830,512,'lost'],['staj','internship',640,640,'lost'],
@@ -28,16 +28,16 @@ const moves=rows.map(([tr,en,total,ok,state='done',more={}],i)=>{
   const s={id:id(),kind:'channel',source:'C'+(1000+i),label:T('#'+tr,'#'+en),priv:!!more.priv,target:ok?T(tr,en):'',stage:'done',goal:'send',run:false,busy:false,code:'',flag:'',next:0,stats:stats(total,ok,{skip:0}),opts:{},
     started:t0-DAY*2+i*900,updated:t0-60*i,finished:null,authors:[]};
   if(state==='done'){const skip=Math.round(total*.012);s.stats=stats(total,total-skip,{skip,why:{'skip:system':Math.ceil(skip*.7),'skip:bot':Math.floor(skip*.3)}});s.finished=t0-DAY+i*1500}
-  if(state==='move')Object.assign(s,{stage:'send',run:true,stats:stats(total,ok,{skip:40,rate:92,why:{'skip:system':40}}),authors:[[1,.4],[2,.35],[5,.25]].map(([k,p])=>({name:crew[(i+k)%18],n:Math.round((total-ok)*p),why:'',state:'ok'}))});
-  if(state==='perm')Object.assign(s,{stage:'send',run:true,code:'perm',next:t0+40,flag:J`${T('İzin bekleniyor','Waiting for permission')} · ${more.who.map(w=>w[0]).join(', ')}`,authors:[...more.who.map(([name,n])=>({name,n,why:'',state:'wait'})),{name:'Ada Yılmaz',n:310,why:'',state:'ok'},{name:'Cem Polat',n:188,why:'left',state:'archive'}]});
-  if(state==='ready')Object.assign(s,{stage:'send',goal:'scan',code:'ready',started:null,authors:[{name:'Ada Yılmaz',n:Math.round(total*.5),why:'',state:'ok'},{name:'Baran Koç',n:Math.round(total*.3),why:'',state:'ok'},{name:'Cem Polat',n:Math.round(total*.2),why:'left',state:'archive'}]});
+  if(state==='move')Object.assign(s,{stage:'send',run:true,stats:stats(total,ok,{skip:40,rate:92,why:{'skip:system':40}}),authors:[[1,.4],[2,.35],[5,.25]].map(([k,p])=>({name:crew[(i+k)%18],n:Math.round((total-ok)*p),why:'',tie:'on',state:'ok'}))});
+  if(state==='perm')Object.assign(s,{stage:'send',run:true,code:'perm',next:t0+40,flag:J`${T('İzin bekleniyor','Waiting for permission')} · ${more.who.map(w=>w[0]).join(', ')}`,authors:[...more.who.map(([name,n,tie='off'])=>({name,n,why:'',tie,state:'wait'})),{name:'Ada Yılmaz',n:310,why:'',tie:'on',state:'ok'},{name:'Cem Polat',n:188,why:'left',tie:'off',state:'archive'}]});
+  if(state==='ready')Object.assign(s,{stage:'send',goal:'scan',code:'ready',started:null,authors:[{name:'Ada Yılmaz',n:Math.round(total*.5),why:'',tie:'on',state:'ok'},{name:'Baran Koç',n:Math.round(total*.3),why:'',tie:'on',state:'ok'},{name:'Cem Polat',n:Math.round(total*.2),why:'left',tie:'off',state:'archive'}]});
   if(state==='guests')Object.assign(s,{stage:'send',run:true,code:'guests',next:t0+200,flag:T('Hedef kanalda şirket dışından hesap var · bayi@example.com. Çıkarılınca veya geçiş sorumlusu onaylayınca sürer.','The target channel has accounts from outside the company · dealer@example.com. It continues once they are removed or the migration owner approves.')});
   if(state==='target')Object.assign(s,{stage:'send',run:true,code:'target',next:t0+200,flag:T('ClickUp’ta #'+tr+' adında birden fazla kanal var. Hedefi seç.','ClickUp has more than one channel named #'+en+'. Choose the target.')});
   if(state==='lost')Object.assign(s,{stage:ok<total?'send':'done',code:'lost',flag:T('ClickUp’taki kanalı silinmiş. Baştan taşı veya kapsam dışına al.','Its ClickUp channel was deleted. Start over or leave it out.')});
   if(state==='look')s.stats=stats(total,ok,{fix:3,why:{'fix:file':2,'fix:unsure':1}});
   if(state==='scan')Object.assign(s,{stage:'scan',goal:'scan',run:true,started:null,stats:stats(total,0)});
   if(state==='out')Object.assign(s,{stage:'out',started:null});
-  if(state==='held')Object.assign(s,{stage:'send',goal:'scan',code:'decide',flag:'',started:null,authors:[{name:'Ada Yılmaz',n:Math.round(total*.6),why:'',state:'ok'},{name:'Umut Eren',n:Math.round(total*.4),why:'',state:'wait'}]});
+  if(state==='held')Object.assign(s,{stage:'send',goal:'scan',code:'decide',flag:'',started:null,authors:[{name:'Ada Yılmaz',n:Math.round(total*.6),why:'',tie:'on',state:'ok'},{name:'Umut Eren',n:Math.round(total*.4),why:'',tie:'off',state:'wait'}]});
   // What the last count found on both sides. A channel that moved had nothing in ClickUp before.
   const n=more.there||0;
   Object.assign(s.stats,{read:t0-2*3600,archived:!!more.archived,there:{n,of:n?1:0,name:n?T(tr,en):'',same:true,first:n?t0-more.since:0,last:n?t0-DAY:0,at:t0-3600}});
@@ -55,11 +55,19 @@ const roles={
       talk('dm','Cem Polat',148,148,'done',{vault:true}),talk('dm','Mert Aydın',310,0,'perm',{code:'perm',next:t0+60,flag:T('İzin bekleniyor · Mert Aydın','Waiting for permission · Mert Aydın')}),talk('group','Ada Yılmaz, Selin Öztürk',455,120,'move')]}
 };
 let role='owner',step=2,shared=false,over=false;
+// The owner may answer for connected authors, in all channels or in single ones. Each of them can take it back.
+let behalf=false;
+const solo={owner:false,staff:false},declined=new Set(),answered=m=>m.opts.behalf??behalf;
+function speak(m){
+  for(const a of m.authors)if(a.tie==='on'&&['wait','lent'].includes(a.state))a.state=answered(m)?'lent':'wait';
+  const left=m.authors.filter(a=>a.state==='wait').map(a=>a.name);
+  if(m.code==='perm')Object.assign(m,left.length&&!m.opts.archive?{flag:J`${T('İzin bekleniyor','Waiting for permission')} · ${left.join(', ')}`}:{code:'',flag:''});
+}
 const start=clone(moves);
 // Shows the last day: every channel and every conversation has arrived.
 function finish(on){
   if(on===over)return;
-  over=on;moves.splice(0,moves.length,...clone(start));
+  over=on;moves.splice(0,moves.length,...clone(start));moves.forEach(speak);
   if(on)for(const m of moves)if(m.stage!=='out'){const s=m.stats;Object.assign(s,{total:s.total||1510,ok:(s.total||1510)-s.skip,left:0,fix:0});Object.assign(m,{stage:'done',goal:'send',run:false,code:'',flag:'',next:0,finished:t0-3600,authors:[]})}
 }
 const me=()=>roles[role],grants={owner:[],staff:[]};
@@ -78,10 +86,11 @@ const log=[['info','',J`${named('pazarlama')} · ${T('Tarama bitti · 4310 kayı
 const note=(text,level='audit')=>log.unshift({id:901+log.length,at:now(),level,code:'',text,who:level==='audit'?me().name:''});
 const brief=m=>({stage:m.stage,goal:m.goal,code:m.code,run:m.run,stats:{total:m.stats.total,ok:m.stats.ok,left:m.stats.left}});
 function board(){
-  const boss=role==='owner',r=me();
-  const last=Math.floor(now()/3600);
+  const boss=role==='owner',r=me(),last=Math.floor(now()/3600);
+  const spoken=r.needs.filter(([source])=>r.dm&&!solo[role]&&!declined.has(source)&&answered(moves.find(m=>m.source===source))).map(n=>n[0]);
   return {now:now(),full:true,admin:boss,owner:boss,ownerSet:true,grants:grants[role].map(g=>{const m=moves.find(m=>m.source===g.source);return {...g,move:g.active&&m?brief(m):null}}),
-    needs:r.needs.map(([source,label,n,priv])=>({...entry(source,label,{private:priv}),n})),dm:r.talks.length?{id:'d'.repeat(32),source:'dm',label:'DM',priv:1,expiry:t0+6*DAY,terms:2,flag:'',updated:t0,active:1}:null,
+    needs:r.needs.filter(n=>!spoken.includes(n[0])).map(([source,label,n,priv])=>({...entry(source,label,{private:priv}),n})),
+    behalf,apart:solo[role],spoken:spoken.map(source=>{const m=moves.find(m=>m.source===source);return {source,label:m.label,move:brief(m)}}),dm:r.talks.length?{id:'d'.repeat(32),source:'dm',label:'DM',priv:1,expiry:t0+6*DAY,terms:2,flag:'',updated:t0,active:1}:null,
     dms:clone(r.talks),channels:boss?clone(moves):[],index:shared?{count:4,until:t0+WEEK}:null,hours:boss?Array.from({length:41},(_,i)=>[last-40+i,Math.max(0,Math.round(2100+1500*Math.sin(i/3.4)+700*Math.sin(i*1.7)))]).filter(([,n],i)=>n&&(i<17||i>19)):[],health:boss?{cron:now()-22,every:60}:null};
 }
 // One slice of pretend work, so the page can be seen while things move.
@@ -111,7 +120,7 @@ const ops={
   pause(m){Object.assign(m,{run:false,code:'paused',flag:''})},
   sync(m){Object.assign(m,{run:true,code:'',stage:'send',flag:''});m.stats.total+=12;m.stats.left+=12},
   retry(m){const s=m.stats;s.left+=s.fix;s.fix=0;s.why={};Object.assign(m,{run:true,code:'',stage:'send',flag:''})},
-  options(m,x){for(const k of ['archive','bots','guests'])if(typeof x[k]==='boolean')m.opts[k]=x[k];if(x.guests&&m.code==='guests'||x.archive&&m.code==='perm')Object.assign(m,{code:'',flag:''})},
+  options(m,x){for(const k of ['archive','bots','guests','behalf'])if(typeof x[k]==='boolean')m.opts[k]=x[k];if(x.guests&&m.code==='guests')Object.assign(m,{code:'',flag:''});if(m.authors)speak(m)},
   target(m,x){Object.assign(m,{target:x.name,code:'',flag:''})},
   again(m){Object.assign(m,{stage:'scan',goal:'send',run:true,code:'',flag:'',target:'',started:now(),finished:null,authors:[],recent:[],stats:stats(0,0)})},
   out(m){Object.assign(m,{stage:'out',run:false,code:'',flag:''})},
@@ -121,7 +130,7 @@ const opText=x=>({start:T('Aktarım başlatıldı','Transfer started'),pause:T('
   target:J`${T('Hedef seçildi','Target chosen')} · ${x.name||''}`,out:T('Kapsam dışına alındı','Left out'),in:T('Kapsama alındı','Included again')})[x.op];
 const act={
   status:()=>({slack:step>0,ready:step===2,vault:true,admin:step===2&&role==='owner',owner:step===2&&role==='owner',email:step?mail(me().name):'',workspace:step===2?'Example':'',sessionExpires:step===2?t0+6*DAY:null,
-    dmPermission:!!me().dm,dmExpires:me().dm||null,dmUnknown:false,wants:{dmConsent:true,inventory:true},message:''}),
+    dmPermission:!!me().dm,dmExpires:me().dm||null,dmUnknown:false,behalf,wants:{dmConsent:true,inventory:true},message:''}),
   slack(){step=1;return {url:''}},
   clickup(x){step=2;if(x.dmConsent)me().dm=t0+WEEK;shared=!!x.inventory;return {url:''}},
   logout(){step=0;return {ok:true}},
@@ -149,6 +158,13 @@ const act={
     note(J`${label} · ${allowedNote}`);
     return {id:grants[role].at(-1).id};
   },
+  behalf({on}){
+    behalf=on;
+    for(const m of moves){if(!on&&m.opts.behalf)delete m.opts.behalf;speak(m)}
+    note(on?T('Bütün kanallarda bağlı üyeler adına izin verildi','All channels allowed on behalf of connected members'):T('Bağlı üyeler adına verilen kanal izni kaldırıldı','Permission on behalf of connected members withdrawn'));
+    return {ok:true};
+  },
+  decline({source,all}){if(typeof all==='boolean')solo[role]=all;else declined.add(source);return {ok:true}},
   revoke(x){const g=grants[role].find(g=>g.id===x.id);if(g)Object.assign(g,{active:false,flag:'withdrawn'});return {ok:true}},
   shareIndex(){shared=true;return {count:4}},dropIndex(){shared=false;return {ok:true}},
   listDMs(){
@@ -185,7 +201,7 @@ const act={
     return {rows:m.stats.fix?[row(1,'Defne Acar','fix','file',T('sunum.mov · boyut sınırını aşıyor','showreel.mov · over the size limit')),row(2,'Emre Tunç','fix','file',T('çizim.step · Slack’ten indirilemedi','drawing.step · could not be downloaded from Slack')),row(3,'Defne Acar','fix','unsure')].slice(3-m.stats.fix).concat(row(4,'Can Bulut','ok','refs')):[],why:m.stats.why};
   },
   resolve(x){const m=find(x.id),s=m.stats;s.fix=Math.max(0,s.fix-1);if(x.how==='seen')s.ok++;else if(x.how==='leave')s.skip++;else{s.left++;Object.assign(m,{stage:'send',run:true,code:''})}return {ok:true}},
-  people:()=>({people:over?crew.map((label,i)=>({label,email:mail(label),click:true,login:t0+4*DAY,dm:t0+(2+i%5)*DAY,needs:[],dms:{n:6+i*3%17,done:6+i*3%17,ok:900+i*317,left:0,fix:0}})):crew.map((label,i)=>({label,email:mail(label),click:i!==16,login:i<13&&i!==9?t0+4*DAY:0,dm:i%3!==2&&i<13?t0+(2+i%5)*DAY:0,needs:i===9||i===16?[named('finans')]:i===17?[named('lojistik')]:i===7||i===14?[named('saha-ekibi')]:[],
+  people:()=>({people:over?crew.map((label,i)=>({label,email:mail(label),click:true,login:t0+4*DAY,dm:t0+(2+i%5)*DAY,needs:[],dms:{n:6+i*3%17,done:6+i*3%17,ok:900+i*317,left:0,fix:0}})):crew.map((label,i)=>({label,email:mail(label),click:i!==16,login:i<13&&i!==9?t0+4*DAY:0,dm:i%3!==2&&i<13?t0+(2+i%5)*DAY:0,needs:i===9||i===16?[named('finans')]:!behalf&&i===6?[named('lojistik')]:i===14||!behalf&&i===7?[named('saha-ekibi')]:[],
     dms:i<11&&i!==9?{n:6+i*3%17,done:i%4===1?3+i%3:6+i*3%17,ok:900+i*317,left:i%4===1?240:0,fix:0}:null}))}),
   events:x=>({events:log.filter(e=>!x.level||e.level===x.level),next:null}),
   coverage:()=>({channels:over?[]:[...free,...apart].map(x=>{

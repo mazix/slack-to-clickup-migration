@@ -6,18 +6,20 @@ import {admin,owner,ownerEmail,allowed} from './config.js';
 import {noteDetail} from './content.js';
 import {directory} from './directory.js';
 import {signEntries,listChannels,privateIndex,ownerOf,chatChannels,plainName} from './sources.js';
-import {dmSource} from './grants.js';
+import {dmSource,mayAnswer,connected,refused} from './grants.js';
 import {getMeta,audit} from './store.js';
 import {moveFor,requeue,tally} from './moves.js';
 import {decide} from './deliver.js';
 
 // A channel permission covers an author when it is active, matches the channel's visibility and reaches the last message.
 const covered="EXISTS(SELECT 1 FROM mc_jobs g WHERE g.space=m.space AND g.source=m.source AND g.actor=a.actor AND g.priv=m.priv AND g.secret IS NOT NULL AND g.expiry>? AND (g.terms>=2 OR g.cutoff>a.last))";
+// The migration owner allowed the channel on behalf of this author, who is connected.
+const answered=`(${mayAnswer} AND ${connected})`,notHeld="COALESCE(json_extract(m.stats,'$.held'),0)=0";
 // Who is asked to allow a channel: authors whose waiting messages no permission covers and, once nobody's permission can
 // read the channel, everyone whose own ran out or was given under earlier terms. Whoever withdrew theirs is left alone, and
 // nobody is asked for a channel that is held back until an administrator decides.
 const mustAllow=one=>`(SELECT a.actor,m.source,m.label,m.priv,a.pending FROM mc_authors a JOIN mc_moves m ON m.id=a.move
-    WHERE m.space=?${one?' AND a.actor=?':''} AND m.kind='channel' AND m.stage!='out' AND COALESCE(json_extract(m.stats,'$.held'),0)=0 AND a.pending>0 AND a.why='' AND NOT ${covered}
+    WHERE m.space=?${one?' AND a.actor=?':''} AND m.kind='channel' AND m.stage!='out' AND ${notHeld} AND a.pending>0 AND a.why='' AND NOT ${covered} AND NOT ${answered}
   UNION ALL SELECT g.actor,m.source,m.label,m.priv,0 FROM mc_jobs g JOIN mc_moves m ON m.space=g.space AND m.source=g.source
     WHERE g.space=?${one?' AND g.actor=?':''} AND m.kind='channel' AND m.code='reader' AND (g.flag='expired' OR g.secret IS NOT NULL AND (g.terms<2 OR g.expiry<=?)))`;
 const known=({part,begun,held,...stats})=>stats;   // without notes the engine keeps for itself
@@ -34,11 +36,13 @@ export async function board(env,s,full=true){
   // The name of a private channel that the owner added is known from a member who shared it with the owner. Other
   // administrators see the channel once a member allowed it.
   const allowedOnce="(m.priv=0 OR ?=1 OR json_extract(m.stats,'$.total')>0 OR EXISTS(SELECT 1 FROM mc_jobs g WHERE g.space=m.space AND g.source=m.source))";
-  const [jobs,moves,needs,authors,recent,index,hours]=(await db.batch([
+  const [jobs,moves,needs,spoken,rules,authors,recent,index,hours]=(await db.batch([
     db.prepare('SELECT id,source,label,priv,expiry,terms,flag,updated,secret IS NOT NULL AND expiry>? AS active FROM mc_jobs WHERE space=? AND actor=? AND (secret IS NOT NULL OR updated>?) ORDER BY updated DESC').bind(t,space,s.uid,t-WEEK),
     db.prepare("SELECT * FROM mc_moves m WHERE space=? AND (actor=? OR kind='channel' AND (?=1 AND "+allowedOnce+" OR EXISTS(SELECT 1 FROM mc_jobs g WHERE g.space=m.space AND g.source=m.source AND g.actor=? AND g.secret IS NOT NULL AND g.expiry>?))) ORDER BY label").bind(space,s.uid,Number(isAdmin),Number(isOwner),s.uid,t),
-    db.prepare('SELECT source,label,priv,MAX(pending) pending FROM '+mustAllow(true)+' GROUP BY source ORDER BY label').bind(space,s.uid,t,space,s.uid,t),
-    db.prepare("SELECT a.move,a.actor,a.label,a.why,a.pending,"+covered+" AS granted FROM mc_authors a JOIN mc_moves m ON m.id=a.move WHERE m.space=? AND m.kind='channel' AND a.pending>0 AND ?=1 ORDER BY a.pending DESC").bind(t,space,Number(isAdmin&&full)),
+    db.prepare('SELECT source,label,priv,MAX(pending) pending FROM '+mustAllow(true)+' GROUP BY source ORDER BY label').bind(space,s.uid,t,t,t,space,s.uid,t),
+    db.prepare(`SELECT m.* FROM mc_authors a JOIN mc_moves m ON m.id=a.move WHERE m.space=? AND a.actor=? AND a.why='' AND m.kind='channel' AND m.stage!='out' AND ${notHeld} AND NOT ${covered} AND ${answered} ORDER BY m.label`).bind(space,s.uid,t,t,t),
+    db.prepare("SELECT k FROM mc_meta WHERE k IN ('behalf','apart-'||?)").bind(s.uid),
+    db.prepare(`SELECT a.move,a.actor,a.label,a.why,a.pending,${covered} AS granted,${mayAnswer} AS lent,${connected} AS linked,${refused} AS no FROM mc_authors a JOIN mc_moves m ON m.id=a.move WHERE m.space=? AND m.kind='channel' AND a.pending>0 AND ?=1 ORDER BY a.pending DESC`).bind(t,t,t,space,Number(isAdmin&&full)),
     db.prepare('SELECT m.id move,'+lastFive+" list FROM mc_moves m WHERE m.space=? AND m.kind='channel' AND ?=1").bind(space,Number(isAdmin&&full)),
     db.prepare('SELECT items,seen FROM mc_index WHERE space=? AND actor=? AND seen>?').bind(space,s.uid,t-WEEK),
     db.prepare('SELECT hour,sent FROM mc_hours WHERE space=? AND hour>? AND ?=1 ORDER BY hour').bind(space,Math.floor(t/3600)-48,Number(isAdmin))
@@ -46,13 +50,16 @@ export async function board(env,s,full=true){
   const by=new Map(),last=new Map(recent.map(r=>[r.move,newestFirst(r.list)]));
   for(const a of authors){
     if(!by.has(a.move))by.set(a.move,[]);
-    by.get(a.move).push({name:a.label,n:a.pending,why:a.why,state:a.why==='bot'?'bot':a.why?'archive':a.granted?'ok':'wait'});
+    // Whether somebody is connected or withdrew this channel. It is for the owner, who may answer for the connected ones.
+    const tie=a.no?'no':a.linked?'on':'off';
+    by.get(a.move).push({name:a.label,n:a.pending,why:a.why,tie:isOwner?tie:'',state:a.why==='bot'?'bot':a.why?'archive':a.granted?'ok':a.lent&&tie==='on'?'lent':'wait'});
   }
   const mine=jobs.filter(j=>j.source!==dmSource),progress=new Map(moves.filter(m=>m.kind==='channel').map(m=>[m.source,view(m)]));
   const wanted=await signEntries(s,needs.map(n=>({id:n.source,label:n.label,channel:true,private:!!n.priv,archived:false,shared:false})));
   return {now:t,full,admin:isAdmin,owner:isOwner,ownerSet:!!ownerEmail(env),
     grants:mine.map(j=>({id:j.id,source:j.source,label:j.label,priv:!!j.priv,expiry:j.expiry,active:!!j.active,old:j.terms<2,flag:j.flag,move:j.active&&progress.has(j.source)?brief(progress.get(j.source)):null})),
     needs:wanted.map((x,i)=>({...x,n:needs[i].pending})),
+    behalf:rules.some(r=>r.k==='behalf'),apart:rules.some(r=>r.k!=='behalf'),spoken:spoken.map(m=>({source:m.source,label:m.label,move:brief(view(m))})),
     dm:jobs.find(j=>j.source===dmSource&&j.active)||null,
     dms:moves.filter(m=>m.kind!=='channel').map(m=>({...view(m),vault:!!JSON.parse(m.roster||'{}').vault})),
     channels:isAdmin?moves.filter(m=>m.kind==='channel').map(m=>({...view(m),authors:by.get(m.id)||[],recent:last.get(m.id)||[]})):[],
@@ -67,7 +74,7 @@ export async function people(env,s){
   const [logins,dm,needs,moves]=(await db.batch([
     db.prepare('SELECT actor,MAX(expires) until FROM mc_login WHERE space=? AND expires>? GROUP BY actor').bind(space,t),
     db.prepare('SELECT actor,expires until FROM mc_dm_grants WHERE space=? AND expires>?').bind(space,t),
-    db.prepare('SELECT actor,label,MAX(pending) pending FROM '+mustAllow(false)+' GROUP BY actor,source ORDER BY 3 DESC').bind(space,t,space,t),
+    db.prepare('SELECT actor,label,MAX(pending) pending FROM '+mustAllow(false)+' GROUP BY actor,source ORDER BY 3 DESC').bind(space,t,t,t,space,t),
     db.prepare("SELECT actor,COUNT(*) n,SUM(stage='done') done,SUM(COALESCE(json_extract(stats,'$.ok'),0)) ok,SUM(COALESCE(json_extract(stats,'$.left'),0)) rest,SUM(COALESCE(json_extract(stats,'$.fix'),0)) fix FROM mc_moves WHERE space=? AND kind!='channel' GROUP BY actor").bind(space)
   ])).map(r=>r.results);
   const map=rows=>new Map(rows.map(r=>[r.actor,r])),a=map(logins),b=map(dm),c=map(moves),want=new Map();

@@ -87,15 +87,28 @@ Worker'da **Edit code** ile [worker.js](../worker.js) içeriğini yerleştirip *
 
 ## 5. Geçişi yürütme
 
-1. **Duyurun.** Genel bakış ve Kişiler sekmelerindeki hatırlatma metinlerini kopyalayıp paylaşabilirsiniz. Metin, sayfanın açık olduğu dilde kopyalanır. Taşınan her mesaj ClickUp'ta yeni mesaj sayılır. Çalışanlardan geçiş boyunca sohbet bildirimlerini sessize almalarını isteyin. ClickUp bağlanırken **DM izni ver** ve **Özel kanallarımın adlarını geçiş sorumlusuyla paylaş** kutuları seçili gelir. İşareti kaldıran o izin olmadan bağlanır, ikisi de sonradan **İzinler** sekmesinden verilip kaldırılabilir. Duyurunuzda bunu yazın. Kanal izni ayrıca verilir.
+1. **Duyurun.** Genel bakış ve Kişiler sekmelerindeki hatırlatma metinlerini kopyalayıp paylaşabilirsiniz. Metin, sayfanın açık olduğu dilde kopyalanır. Taşınan her mesaj ClickUp'ta yeni mesaj sayılır. Çalışanlardan geçiş boyunca sohbet bildirimlerini sessize almalarını isteyin. ClickUp bağlanırken **DM izni ver** ve **Özel kanallarımın adlarını geçiş sorumlusuyla paylaş** kutuları seçili gelir. İşareti kaldıran o izin olmadan bağlanır, ikisi de sonradan **İzinler** sekmesinden verilip kaldırılabilir. Duyurunuzda bunu yazın. Kanal izni ayrıca verilir, [bağlı üyeler adına siz de verebilirsiniz](#bağlı-üyeler-adına-izin).
 2. **Kapsamı tamamlayın.** Kanallar sekmesinin altındaki **Henüz izin verilmemiş kanallar** listesi, Slack'te kalacak kanalları gösterir. Üyesi olduğunuz kanallara kendiniz izin verebilirsiniz. Üyesi olmadığınız özel kanallar, bir üye kanal adlarını paylaşırsa görünür. ClickUp'ta aynı adlı kanalı olanlar listede işaretlidir. Slack'te arşivlenmiş kanalları yalnızca yönetici ekler: **Arşivdekileri göster** deyip kanalın yanındaki **Ekle** düğmesine basın. Üyesi olmadığınız özel bir kanalsa eklediğinizde üyelerinin **İzinler** sekmesinde görünür.
 3. **Gereksizleri ayıklayın.** Henüz hiçbir mesajı taşınmamış kanalların satırında son mesajın tarihi ve göndereni yazar. Ayrıntılarda ve **Başlat** penceresinde Slack'teki son 5 mesajın tarihi ve göndereni yeniden eskiye sıralanır, uygulamalar ayrıca belirtilir. Kanala artık gerek yoksa aynı yerden **Kapsam dışına al** deyin. Liste son taramaya aittir, ayrıntılardaki **Geçmişi yeniden tara** ile yenilenir. Kimsenin izin vermediği kanallar okunmadığı için onlarda bu bilgi yoktur.
-4. **Başlatın.** Taraması biten kanallar **Hazır** görünür. Topluca başlatabilirsiniz, pencerede en uzun süredir yazılmayan kanallar üstte durur. İzni eksik yazarı olan kanal bekler, izin gelince kendiliğinden sürer. Beklemek istemezseniz kanalın ayrıntılarında **İzin vermeyenleri bekleme** seçeneğini açın. Aktarım bitmeden önce geçmiş bir kez daha okunur, beklerken veya taşınırken yazılanlar da gelir.
+4. **Başlatın.** Taraması biten kanallar **Hazır** görünür. Topluca başlatabilirsiniz, pencerede en uzun süredir yazılmayan kanallar üstte durur. İzni eksik yazarı olan kanal bekler, izin gelince kendiliğinden sürer. Tek tek beklemek istemezseniz [bağlı üyeler adına izin verebilirsiniz](#bağlı-üyeler-adına-izin). Hiç bağlanmayanlar için kanalın ayrıntılarındaki **İzin vermeyenleri bekleme** seçeneğini veya **İzin bekleyen** listesindeki **İzin beklemeden taşı** düğmesini kullanın. Aktarım bitmeden önce geçmiş bir kez daha okunur, beklerken veya taşınırken yazılanlar da gelir.
 5. **Bekletilenler için karar verin.** Slack'te arşivlenmiş veya ClickUp'ta zaten mesajı olan kanallar varsayılan olarak taşınmaz. [Ayrıntısı aşağıda](#varsayılan-olarak-taşınmayan-kanallar).
 6. **Karar bekleyenleri çözün.** Panel, kendi çözemediği durumları ayrı bir listede ve ne yapılacağıyla birlikte gösterir.
 7. **Slack'i yazmaya kapatın**, ardından Genel bakış'taki **Son eşitleme** ile biten kanallarda yeni mesajları alın. Yalnızca eksikler taşınır. İzinler 7 gün sürdüğü için kapanış tarihini buna göre seçin, süresi dolan izinler yeniden istenir.
 8. **Slack'i kapatmaya hazır mıyız?** listesindeki satırlar tamamlanınca Slack'ten yönetici olarak bir dışa aktarım da alıp saklayın, sonra planı kapatın. Slack planını geçiş bitmeden düşürmeyin, eski mesaj ve dosyalar gizlenir.
 9. **Temizleyin.** Slack uygulamasını ve ClickUp OAuth uygulamasını silin, Worker'ın secret değerlerini kaldırın. D1 veritabanını yeniden aktarım ihtimali bitene kadar saklayın, içindeki teslim kayıtları kopya oluşmasını önler. Sonra onu da silin.
+
+## Bağlı üyeler adına izin
+
+Slack ve ClickUp kanal bazında izin istemez, bu kuralı araç koyar. Geçiş sorumlusu, hesabını bağlamış ve herhangi bir izni süren yazarlar adına kanal iznini verebilir: **Genel bakış** veya **Kanallar** sekmesindeki **Bağlı üyeler adına izin ver**. Varsayılan olarak kapalıdır.
+
+- Mesajlar yine yazanın kendi ClickUp hesabından gider. Bunun için DM izniyle veya başka bir kanal izniyle saklanan ClickUp erişimi kullanılır.
+- Bütün kanallar, yeni eklenenler ve sonradan bağlananlar için geçerlidir. Bir kanalı ayrıntılarındaki aynı adlı seçenekle hariç tutabilir veya yalnızca tek kanalda açabilirsiniz.
+- Kanalın okunabilmesi için en az bir üyesinin kendi izni yine gerekir. Özel sohbetleri etkilemez.
+- Hiçbir iznin süresi uzamaz. Süresi dolan veya hiç bağlanmamış kişi adına izin verilemez, çünkü ClickUp mesajı yalnızca gönderen hesaptan kabul eder.
+- Herkes adına izin verilen kanalları **İzinler** sekmesinde görür, birini veya hepsini kaldırabilir. Kaldırılan izin bir sonraki mesajdan itibaren geçmez. Birinin daha önce iznini kaldırdığı kanala onun adına izin verilmez.
+- Açtığınızda giriş ekranı bunu yeni bağlananlara yazar, kayıtlar hangi kanalda kimin için kullanıldığını gösterir.
+
+**Önce ekibinize haber verin.** Çalışanlar bağlanırken neyin taşınacağını kendilerinin seçeceğini okudu. Bilgilendirmenin yeterli olup olmadığını, çalışanlarınızın bulunduğu ülkelerin veri koruma kuralları açısından sorumlu kişiye sorun.
 
 ## Varsayılan olarak taşınmayan kanallar
 
@@ -167,6 +180,8 @@ Yeni `worker.js` içeriğini **Edit code** ile yerleştirip **Deploy** seçin. A
 3.3.0, hazır olan veya izin bekleyen ve henüz hiçbir mesajı gitmemiş kanalları birkaç dakika içinde bir kez kontrol eder. Slack'te arşivlenmiş veya ClickUp'ta zaten mesajı olanlar **Bekletilen** listesine geçer, daha önce başlatmış olsanız da. Verilmiş izinler, oturumlar ve mesajı gitmeye başlamış aktarımlar etkilenmez.
 
 3.4.0'ın gösterdiği son mesajlar önceki taramalardan gelir. Yeniden tarama veya yeni izin gerekmez.
+
+3.5.0'daki bağlı üyeler adına izin, siz açana kadar kapalıdır. Verilmiş izinler, süreleri ve süren aktarımlar değişmez.
 
 ## Sorun giderme
 

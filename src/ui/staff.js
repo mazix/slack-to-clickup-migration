@@ -5,11 +5,15 @@ async function connect(provider,extra){
   await pause(4000);   // keep the button busy while the browser leaves
 }
 const seven=()=>T('İzin 7 gün sürer. İstediğin an kaldırabilirsin, çıkış yapmak izni kapatmaz.','The permission lasts 7 days. You can withdraw it at any time. Signing out does not end it.');
+// The migration owner may answer for everyone who is connected. Whoever connects or gives a permission reads that beforehand.
+const answers=()=>(S.board||S.me).behalf;
 const dmPurpose=()=>T('Seninle birebir veya grup sohbeti olan iş arkadaşların kendi sohbetlerini taşırken, senin yazdığın mesajlar senin ClickUp hesabından gider.',
-  'When colleagues move their direct or group conversations with you, the messages you wrote are sent from your ClickUp account.');
+  'When colleagues move their direct or group conversations with you, the messages you wrote are sent from your ClickUp account.')
+  +(answers()?T(' Kanallarda yazdıkların da bu erişimle, senin hesabından taşınır.',' What you wrote in channels is moved with this access as well, from your own account.'):'');
 const dmTerms=()=>h('ul.terms',
   h('li',seven()),
   h('li',T('İzin süresince yazdığın yeni mesajlar da kapsama girer.','It also covers new messages you write during that time.')),
+  answers()&&h('li',T('Geçiş sorumlusu, tek tek beklenmesin diye kanallara bağlı üyeler adına izin veriyor. İstemediğin kanalı “İzinler” sekmesinden kaldırabilirsin.','So that nobody has to wait for single permissions, the migration owner allows channels on behalf of connected members. You can withdraw any channel under “Permissions”.')),
   h('li',T('Mesajları yalnızca o sohbette olanlar görür. Yöneticiler özel sohbetlerin adını ve içeriğini göremez.','Only the people in a conversation see its messages. Administrators cannot see the names or the content of private conversations.')),
   h('li',T('ClickUp erişimin bu süre boyunca şifreli saklanır. Slack erişimin bu izinle saklanmaz.','Your ClickUp access is stored encrypted for that time. Your Slack access is not stored with this permission.')));
 // Three messages cross the line in turn. Each has two sides: how it looks in Slack and how it arrives.
@@ -28,7 +32,8 @@ function startView(){
   const want=(key,label,note)=>tick(label,wants[key],v=>{S.find.wants={...wants,[key]:v};draw()},{key,note});
   return [h('div.stage',{key:'stage',css:lined()},tide(),h('div.pitch',h('div.top',{key:'start'},
       h('h1',T('Slack’ten ClickUp’a geçiyoruz','We are moving from Slack to ClickUp')),
-      h('p.lead',T('Yazışmaların ve dosyaların seninle gelsin. İki hesabını bağla, neyin taşınacağını sen seç.','Bring your messages and files along. Connect your two accounts, then choose what moves.')),
+      h('p.lead',me.behalf?T('Yazışmaların ve dosyaların seninle gelsin. İki hesabını bağla, sohbetlerinden hangilerinin taşınacağını sen seç.','Bring your messages and files along. Connect your two accounts, then choose which conversations move.')
+        :T('Yazışmaların ve dosyaların seninle gelsin. İki hesabını bağla, neyin taşınacağını sen seç.','Bring your messages and files along. Connect your two accounts, then choose what moves.')),
       me.message&&notice('bad',me.message)),crossingTalk())),
     h('section.start',
       h('ol.steps',
@@ -121,7 +126,7 @@ function permitsView(){
   const usual=seen.filter(x=>!x.entry.archived),every=usual.length>0&&usual.every(x=>S.pick.has(x.entry.id));   // archived ones are only ticked one by one
   const drop=T('Kaldır','Withdraw'),talks=T('Sohbet aktarımı','moving your conversations');
   return [stage(T('İzinlerin','Your permissions'),T('Her izin 7 gün sürer. Çıkış yapmak izni kapatmaz, buradan istediğin an kaldırabilirsin.','Each permission lasts 7 days. Signing out does not end it. You can withdraw it here at any time.')),
-    needsBlock(),
+    needsBlock(),spokenBlock(),
     h('section',h('h2',T('Geçerli izinler','Active permissions')),h('ul.rows',
       row('dm',!!me.dmPermission,T('DM izni','DM permission'),me.dmUnknown?T('Şu anda kontrol edilemiyor. Sayfayı yenile.','It cannot be checked right now. Reload the page.'):me.dmPermission?until(me.dmExpires):T('Kapalı. Sohbet arkadaşların senin yazdıklarını taşıyamaz.','Off. The people you talk to cannot move what you wrote.'),
         me.dmPermission?[verify('',T('DM','direct messages')),link(drop,dropDM,{key:'drop-dm'})]:btn(giveDM(),allowDM,{disabled:!me.vault})),
@@ -148,6 +153,22 @@ function permitsView(){
       b.index?btn(T('Paylaşımı kaldır','Stop sharing'),async()=>{await api('dropIndex',{approved:true});await refresh();toast(T('Paylaşım kaldırıldı','Sharing stopped'))})
         :btn(T('Kanal adlarını paylaş','Share channel names'),async()=>{const {count}=await patient('shareIndex',{approved:true});await refresh();toast(T(num(count)+' kanal adı paylaşıldı',some(count,'channel name')+' shared'))})),
     h('section',h('h2',T('Oturum','Session')),h('p.hint',T(me.email+' olarak bağlısın. Oturum '+when(me.sessionExpires)+' tarihinde kapanır.','You are signed in as '+me.email+'. The session ends on '+when(me.sessionExpires)+'.')),btn(T('Çıkış yap','Sign out'),leave,{key:'leave-2'}))];
+}
+// What the migration owner allowed in this person's name. It works until they take it back.
+function spokenBlock(){
+  const {spoken,apart}=S.board;
+  if(!spoken.length&&!apart)return null;
+  const put=async(title,ok,text,change,said)=>{
+    if(!await ask({title,ok,body:()=>[h('p',text)]}))return;
+    await api('decline',change);await refresh();toast(said);
+  };
+  return h('section',{key:'spoken',id:'adina'},h('h2',T('Senin adına izin verilen kanallar','Channels allowed on your behalf')),
+    h('p.hint',apart?T('Bunu kapattın. Kanallar senin kendi iznini bekliyor.','You turned this off. Channels wait for your own permission.')
+      :T('Tek tek beklenmesin diye geçiş sorumlusu bu kanallara senin adına izin verdi. Yazdıkların senin ClickUp hesabından gider. İstemediğini kaldırabilirsin.','So that nobody has to wait for single permissions, the migration owner allowed these channels on your behalf. What you wrote is sent from your ClickUp account. You can withdraw any of them.')),
+    spoken.length>0&&h('ul.rows',spoken.map(x=>h('li',{key:x.source,'data-s':progressOf(x.move).key},mark(progressOf(x.move).key),h('div',h('strong',x.label),h('span',stateOf(x.move))),
+      h('div.acts',link(T('Kaldır','Withdraw'),()=>put(T(x.label+' iznini kaldır','Withdraw the permission for '+x.label),T('İzni kaldır','Withdraw'),T('Bu kanalda yazdıkların artık senin hesabından taşınmaz, kanal senin kendi iznini bekler. ','What you wrote in this channel is no longer moved from your account. The channel waits for your own permission. ')+stays(),{source:x.source},T('İzin kaldırıldı','Permission withdrawn')),{key:'decline-'+x.source}))))),
+    apart?btn(T('Yeniden aç','Turn it on again'),async()=>{await api('decline',{all:false});await refresh();toast(T('Yeniden açıldı','Turned on again'))},{key:'decline-off'})
+      :link(T('Hepsini kaldır','Withdraw all'),()=>put(T('Hepsini kaldır','Withdraw all'),T('Hepsini kaldır','Withdraw all'),T('Geçiş sorumlusu artık senin adına hiçbir kanala izin veremez. Kanallar senin kendi iznini bekler. ','The migration owner can no longer allow any channel on your behalf. Channels wait for your own permission. ')+stays(),{all:true},T('Hepsi kaldırıldı','All withdrawn')),{key:'decline-all'}));
 }
 const noChannel=()=>T('Bu aramaya uyan kanal yok.','No channel matches this search.');
 function needsBlock(){

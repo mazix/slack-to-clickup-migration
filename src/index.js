@@ -5,9 +5,9 @@ import {cfg,branding,allowed,spaces,admin,owner,vaultReady} from './config.js';
 import {init,purge,audit,setMeta,getMeta} from './store.js';
 import {seal,openCookie,clearCookie,authURL,exchange,recordLogin,storeRotation,hydrateSlack} from './session.js';
 import {canRead} from './content.js';
-import {consentVersion,checkConsent,addGrant,dropGrant,grantDM,revokeDM,verifyOwnGrant,dmSource} from './grants.js';
+import {consentVersion,checkConsent,addGrant,dropGrant,grantDM,revokeDM,verifyOwnGrant,behalfOn,setBehalf,decline,dmSource} from './grants.js';
 import {listDMs,listChannels,signEntries,verifiedEntry,slackChannel} from './sources.js';
-import {ensureMove,wake,wakeDMs,arrived,runAll,runOne,control,listTargets,moveFor} from './moves.js';
+import {ensureMove,wake,wakeFor,arrived,runAll,runOne,control,listTargets,moveFor} from './moves.js';
 import {moveDMs,preview,sendPicked,settlePicked} from './dm.js';
 import {findLost,placeOf,startOver} from './again.js';
 import {board,people,events,coverage,shareIndex,issues,resolve} from './board.js';
@@ -46,15 +46,16 @@ async function stillMember(env,s){
   return true;
 }
 async function status(env,s,auth,ready){
-  let dm=null,unknown=false;
+  let dm=null,unknown=false,behalf=false;
+  try{behalf=await behalfOn(env.DB)}catch{}
   if(ready)try{dm=await env.DB.prepare('SELECT expires,login FROM mc_dm_grants WHERE space=? AND actor=? AND expires>?').bind(scopeOf(s),s.uid,now()).first()}catch{unknown=true}
   return {slack:!!auth,ready,vault:vaultReady(env),admin:ready&&admin(s,env),owner:ready&&owner(s,env),email:auth?s.email:'',workspace:ready?s.name:'',
-    sessionExpires:ready?s.exp:null,dmPermission:!!dm,dmExpires:dm?.expires??null,dmUnknown:unknown,
+    sessionExpires:ready?s.exp:null,dmPermission:!!dm,dmExpires:dm?.expires??null,dmUnknown:unknown,behalf,
     wants:{dmConsent:s.dmConsent!==null,inventory:s.inventory!==false},message:s.error||(auth&&!s.canFiles?canRead:'')};   // ticked beforehand on the sign-in page
 }
 const needsSlack=new Set(['listDMs','shareIndex','channels','grant','preview','send','settle','moveDMs','coverage','people','issues','events']);
 const shareFirst=T('Önce paylaşım seçimini onayla.','Confirm sharing first.');
-const adminActions=new Set(['targets','people','events','coverage','lost','place','add']);
+const adminActions=new Set(['targets','people','events','coverage','lost','place','add','behalf']);
 // An archived channel is not moved by default. Only an administrator puts one on the list, then its members can allow it too.
 const listed=async(db,space)=>new Set((await db.prepare("SELECT source FROM mc_moves WHERE space=? AND kind='channel' AND stage!='out'").bind(space).all()).results.map(r=>r.source));
 
@@ -66,7 +67,7 @@ async function act(env,s,input,ctx){
     case 'verifyGrant':return verifyOwnGrant(env,s,input.id,async(account,source,priv)=>{
       check((await slackChannel(account.st,source)).priv===priv,T('Kanalın gizliliği değişti. İzni yeniden ver.','The channel’s visibility has changed. Give the permission again.'));
     });
-    case 'grantDM':checkConsent(input);await grantDM(env,s);await wakeDMs(db,space,s.uid);return {ok:true,dmPermission:true};
+    case 'grantDM':checkConsent(input);await grantDM(env,s);await wakeFor(db,space,s.uid);return {ok:true,dmPermission:true};
     case 'revokeDM':check(input.approved===true,T('İzni kaldırmayı onayla.','Confirm that you withdraw the permission.'));await revokeDM(db,s);return {ok:true,dmPermission:false};
     case 'channels':{
       const all=await listChannels(s),on=isAdmin?null:await listed(db,space),open=all.filter(c=>isAdmin||!c.archived||on.has(c.id));
@@ -93,7 +94,22 @@ async function act(env,s,input,ctx){
       const mv=await ensureMove(db,{space,kind:'channel',source:entry.id,label,priv:Number(c.priv),opts:c.archived?{archived:isAdmin}:{}});
       if(g.created)await audit(db,space,s.uid,J`${label} · ${T('Kanal izni verildi · koşul ','Channel permission given · terms ')}${consentVersion}`,mv.id);
       await wake(db,space,entry.id);
+      await wakeFor(db,space,s.uid);
       return {id:g.id};
+    }
+    case 'behalf':{
+      check(isOwner,T('Başkaları adına yalnızca geçiş sorumlusu izin verebilir.','Only the migration owner can give permission on behalf of others.'));
+      check(input.confirmed===true,T('Önce onayla.','Confirm first.'));
+      const on=input.on===true;
+      await setBehalf(db,space,on);
+      await audit(db,space,s.uid,on?T('Bütün kanallarda bağlı üyeler adına izin verildi','All channels allowed on behalf of connected members'):T('Bağlı üyeler adına verilen kanal izni kaldırıldı','Permission on behalf of connected members withdrawn'));
+      return {ok:true};
+    }
+    case 'decline':{
+      const text=await decline(db,s,input);
+      await audit(db,space,s.uid,text);
+      if(input.all===false)await wakeFor(db,space,s.uid);
+      return {ok:true};
     }
     case 'revoke':{
       const row=await dropGrant(db,s,input.id);
@@ -173,7 +189,7 @@ export default {
           await recordLogin(env.DB,fresh);
           await arrived(env.DB,fresh);
           if(s.rotation)await storeRotation(env,fresh,s.rotation);
-          if(s.dmConsent===consentVersion)try{await grantDM(env,fresh);await wakeDMs(env.DB,scopeOf(fresh),fresh.uid)}catch{fresh.error=T('DM izni kaydedilemedi. İzni tekrar ver.','The DM permission could not be saved. Give it again.')}
+          if(s.dmConsent===consentVersion)try{await grantDM(env,fresh);await wakeFor(env.DB,scopeOf(fresh),fresh.uid)}catch{fresh.error=T('DM izni kaydedilemedi. İzni tekrar ver.','The DM permission could not be saved. Give it again.')}
           if(s.inventory===true)try{await shareIndex(env,{...fresh,st:s.st})}catch{fresh.error=T('Kanal adları paylaşılamadı. İzinler sekmesinden yeniden deneyebilirsin.','The channel names could not be shared. You can try again under Permissions.')}
         }
         phase=J`${phase} • ${T('Oturum kaydı','Session record')}`;
@@ -198,7 +214,7 @@ export default {
         const live=await env.DB.prepare('SELECT 1 AS ok FROM mc_login WHERE space=? AND actor=? AND login=? AND expires>?').bind(scopeOf(s),s.uid,s.login,now()).first();
         if(!live){
           headers['Set-Cookie']=clearCookie;
-          if(action==='status')return json({slack:false,ready:false,dmPermission:false,vault:vaultReady(env)});
+          if(action==='status')return json(await status(env,{},false,false));
           return json({error:T('Oturum kapatıldı. Yeniden bağlan.','The session has ended. Connect again.')},401);
         }
       }

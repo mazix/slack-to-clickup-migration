@@ -7,7 +7,7 @@ import {hydrateSlack} from './session.js';
 import {metered,record,audit} from './store.js';
 import {item,kindOf,actorOf,appName,personName} from './content.js';
 import {directory,whyArchive} from './directory.js';
-import {openGrant,dmWriter,dmSource} from './grants.js';
+import {openGrant,dmWriter,answeredFor,dmSource} from './grants.js';
 import {chatRoot,chatChannels,isChannel,memberID,sameName,plainName,slackChannel,groupMembers,placePrivate,openPrivate,ownerOf,pinnedTarget,pinTarget} from './sources.js';
 import {deliver,loadMany,receiptKey,finished} from './deliver.js';
 
@@ -26,8 +26,8 @@ export async function ensureMove(db,{space,kind,source,actor='',label,priv,opts=
 // A new permission may unblock waiting work. It is looked at right away, so the regular checks can be
 // rare: hundreds of waiting conversations must not use up the quota of the ones that move.
 export const wake=(db,space,source)=>db.prepare("UPDATE mc_moves SET next=0 WHERE space=? AND source=? AND kind='channel' AND run=1 AND code IN ('perm','reader','archive')").bind(space,source).run();
-export const wakeDMs=(db,space,actor)=>db.batch([
-  db.prepare("UPDATE mc_moves SET next=0 WHERE space=? AND kind!='channel' AND run=1 AND code='perm' AND id IN (SELECT move FROM mc_authors WHERE actor=? AND pending>0)").bind(space,actor),
+export const wakeFor=(db,space,actor)=>db.batch([
+  db.prepare("UPDATE mc_moves SET next=0 WHERE space=? AND run=1 AND code='perm' AND id IN (SELECT move FROM mc_authors WHERE actor=? AND pending>0)").bind(space,actor),
   db.prepare("UPDATE mc_moves SET next=0 WHERE space=? AND kind!='channel' AND run=1 AND code='reader' AND actor=?").bind(space,actor)
 ]);
 // Someone without a ClickUp account at the time of the scan has one now, so their permission is asked for.
@@ -443,7 +443,7 @@ async function fetchOne(run,it){
 // Everyone writes from their own account. People who cannot sign in any more are posted by the
 // archive account, a member of the same conversation, with their name and the original time.
 async function assignWriters(run){
-  const {db,mv,s,dir,opts}=run,waiting=[],archived=[];
+  const {db,mv,s,dir,opts}=run,waiting=[],archived=[],answered=[];
   const rows=(await db.prepare("SELECT i.actor,COUNT(*) n,MAX(i.ts) last,COALESCE(MAX(a.label),i.actor) label,COALESCE(MAX(a.checked),'') checked,COALESCE(MAX(a.why),'') was FROM mc_items i LEFT JOIN mc_authors a ON a.move=i.move AND a.actor=i.actor WHERE i.move=? AND i.state='new' GROUP BY i.actor").bind(mv.id).all()).results;
   run.writers=new Map();
   for(const r of rows)r.why=whyArchive(dir,r.actor,isDM(mv)?null:run.members);
@@ -454,11 +454,12 @@ async function assignWriters(run){
     const why=r.why;
     if(!why){
       const w=await ownWriter(run,r);
-      if(w){run.writers.set(r.actor,w);continue}
+      if(w){run.writers.set(r.actor,w);if(w.answered&&r.checked!==w.grant)answered.push(r.label);continue}
       if(!opts.archive){waiting.push(r.label);continue}
     }
     archived.push(r);
   }
+  if(answered.length)say(run,'audit','behalf',J`${label(mv)} · ${T('Geçiş sorumlusunun izniyle kendi hesaplarından gönderilecekler','Sent from their own accounts, allowed by the migration owner')} · ${names(answered,10)}`);
   if(waiting.length)hold('perm',J`${T('İzin bekleniyor','Waiting for permission')} · ${names(waiting)}`,{again:seldom});
   if(!archived.length)return;
   const a=await archiveAccount(run,()=>true);
@@ -486,16 +487,17 @@ async function ownWriter(run,r){
     return w;
   }
   const g=run.grants.find(g=>g.row.actor===p.uid&&g.row.priv===mv.priv&&g.x.click===p.click&&g.x.email===p.email&&(g.row.terms>=2||g.row.cutoff>r.last));
-  if(!g)return null;
-  if(r.checked!==g.row.id)try{await sameClickUp(g.x);await checked(run,r,g.row.id)}
+  // Checked again in the same statement that claims each message, so a withdrawal takes effect at once.
+  const w=g?{uid:p.uid,ct:g.x.ct,click:g.x.click,email:g.x.email,grant:g.row.id,
+    live:ts=>({sql:'EXISTS(SELECT 1 FROM mc_jobs WHERE id=? AND secret IS NOT NULL AND expiry>? AND (terms>=2 OR cutoff>?))',args:[g.row.id,now(),ts]})}:await answeredFor(env,mv.id,mv.space,p);
+  if(!w)return null;
+  if(r.checked!==w.grant)try{await sameClickUp(w);await checked(run,r,w.grant)}
   catch(e){
     if(!e.rejected)throw e;
     say(run,'warn','login',J`${mv.label} · ${T(r.label+' ClickUp bağlantısını yenilemeli',r.label+' has to renew the ClickUp connection')}`);
     return null;
   }
-  // Checked again in the same statement that claims each message, so a withdrawal takes effect at once.
-  return {uid:p.uid,ct:g.x.ct,click:g.x.click,
-    live:ts=>({sql:'EXISTS(SELECT 1 FROM mc_jobs WHERE id=? AND secret IS NOT NULL AND expiry>? AND (terms>=2 OR cutoff>?))',args:[g.row.id,now(),ts]})};
+  return w;
 }
 const checked=(run,r,id)=>run.db.prepare('UPDATE mc_authors SET checked=? WHERE move=? AND actor=?').bind(id,run.mv.id,r.actor).run();
 
@@ -629,7 +631,8 @@ export async function control(env,s,input,isAdmin){
       return note(T('Taşınamayanlar yeniden deneniyor','Trying again what could not be moved'));
     case 'options':{
       const next={...opts};
-      for(const k of ['archive','bots','guests'])if(typeof input[k]==='boolean')next[k]=input[k];
+      for(const k of ['archive','bots','guests','behalf'])if(typeof input[k]==='boolean')next[k]=input[k];
+      check(next.behalf===opts.behalf||!isDM(mv)&&owner(s,env),T('Başkaları adına yalnızca geçiş sorumlusu izin verebilir.','Only the migration owner can give permission on behalf of others.'));
       // The one way messages could reach someone outside the company, so it is not every administrator's to open.
       check(!next.guests||opts.guests||owner(s,env),T('Şirket dışından üyeleri yalnızca geçiş sorumlusu onaylayabilir.','Only the migration owner can approve members from outside the company.'));
       await set("opts=?,next=0,code=CASE WHEN code IN ('perm','guests','archive') THEN '' ELSE code END",JSON.stringify(next));
@@ -638,7 +641,7 @@ export async function control(env,s,input,isAdmin){
         db.prepare("UPDATE mc_moves SET stage='send',run=CASE WHEN goal='send' THEN 1 ELSE run END WHERE id=? AND stage='done' AND code!='lost' AND EXISTS(SELECT 1 FROM mc_items WHERE move=? AND state='new')").bind(mv.id,mv.id)
       ]);
       const on=k=>next[k]?T('açık','on'):T('kapalı','off');
-      return note(J`${T('Seçenekler · izin vermeyenleri arşivden gönder','Options · post for people without permission')} ${on('archive')} · ${T('uygulama mesajları','app messages')} ${on('bots')} · ${T('harici üye onayı','approval of outside members')} ${on('guests')}`);
+      return note(J`${T('Seçenekler · izin vermeyenleri arşivden gönder','Options · post for people without permission')} ${on('archive')} · ${T('uygulama mesajları','app messages')} ${on('bots')} · ${T('harici üye onayı','approval of outside members')} ${on('guests')}${next.behalf===opts.behalf?'':J` · ${T('bağlı üyeler adına izin','permission on behalf of connected members')} ${on('behalf')}`}`);
     }
     case 'target':
       check(!isDM(mv)&&clickID(input.target),T('Bir ClickUp kanalı seç.','Choose a ClickUp channel.'));
