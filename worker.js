@@ -1,4 +1,4 @@
-// Slack → ClickUp Migration Center • Cloudflare Worker (ES module) • 3.5.0
+// Slack → ClickUp Migration Center • Cloudflare Worker (ES module) • 3.6.0
 // Built from src/ by build.mjs. Change the sources, not this file.
 
 // ── core ──────────────────────────────────────────────────────────────────
@@ -190,7 +190,7 @@ async function clickPages(token,path,key,params=''){
 
 // Appearance is independent of the list of identities allowed into the workspace.
 const defaults={"name": "Migration Center", "domain": "", "team": "", "workspace": "", "admins": "", "logo": "", "color": "#5941ce", "language": "tr"};
-const version='3.5.0';
+const version='3.6.0';
 const companyDomain=env=>mail(env.ALLOWED_EMAIL_DOMAIN??defaults.domain);
 const matchesDomain=(email,domain)=>/^[^@\s]+@[^@\s]+$/.test(mail(email))&&mail(email).split('@')[1]===domain;
 const allowed=(env,email)=>matchesDomain(email,companyDomain(env));
@@ -1493,19 +1493,21 @@ async function openGrant(env,j){
   if(x.uid!==j.actor||!allowed(env,x.email)||scopeOf(x)!==j.space)throw Object.assign(new Stop(T('Kayıtlı izin bu hesapla eşleşmiyor.','The stored permission does not match this account.')),{login:true});
   return x;
 }
-async function addGrant(env,s,{source,label,priv,allowCreate=false}){
+// "from" is another permission of the same person whose access opens this channel, see "On behalf of a member" below. What is
+// created then says so and ends together with it. A permission the person gives later takes its place.
+async function addGrant(env,s,{source,label,priv,allowCreate=false},from=null){
   check(vaultReady(env),T('İzinler için ayrı bir MIGRATION_KEY secret ekle.','Permissions need a separate MIGRATION_KEY secret.'));
   const db=env.DB,space=scopeOf(s),t=now();
-  const active=await db.prepare('SELECT id,terms FROM mc_jobs WHERE space=? AND actor=? AND source=? AND priv=? AND secret IS NOT NULL AND expiry>? ORDER BY terms DESC,expiry DESC LIMIT 1').bind(space,s.uid,source,priv,t).first();
+  const active=await db.prepare("SELECT id,terms FROM mc_jobs WHERE space=? AND actor=? AND source=? AND priv=? AND secret IS NOT NULL AND expiry>? AND flag IS NOT 'lent' ORDER BY terms DESC,expiry DESC LIMIT 1").bind(space,s.uid,source,priv,t).first();
   // Approving again never slides an existing deadline. Only a permission under older terms is replaced.
   if(active?.terms>=currentTerms)return {id:active.id};
-  const j={id:rand(),space,actor:s.uid,source,label,priv,expiry:t+WEEK};
+  const j={id:rand(),space,actor:s.uid,source,label,priv,expiry:from?from.expiry:t+WEEK};
   j.cutoff=j.expiry+'.000000';
   const secret=await lockValue(env.MIGRATION_KEY,context(env,j),{uid:s.uid,click:s.click,email:s.email,team:s.team,workspace:s.workspace,
     st:s.rot?null:s.st,rot:s.rot,ct:s.ct,canFiles:s.canFiles,groups:s.groups,allowCreate,allowArchive:true});
   await db.batch([
-    db.prepare("INSERT INTO mc_jobs(id,space,actor,source,label,priv,secret,expiry,cutoff,stage,marker,flag,until,updated,terms) VALUES(?,?,?,?,?,?,?,?,?,'scan','','',0,?,?)")
-      .bind(j.id,space,s.uid,source,label,priv,secret,j.expiry,j.cutoff,t,currentTerms),
+    db.prepare("INSERT INTO mc_jobs(id,space,actor,source,label,priv,secret,expiry,cutoff,stage,marker,flag,until,updated,terms) VALUES(?,?,?,?,?,?,?,?,?,'scan',?,?,0,?,?)")
+      .bind(j.id,space,s.uid,source,label,priv,secret,j.expiry,j.cutoff,from?from.id:'',from?'lent':'',t,currentTerms),
     db.prepare("UPDATE mc_jobs SET secret=NULL,stage='closed',flag='replaced',updated=? WHERE space=? AND actor=? AND source=? AND id!=? AND secret IS NOT NULL").bind(t,space,s.uid,source,j.id),
     ...(s.rot?[db.prepare('INSERT INTO mc_slack_links(job,ref) VALUES(?,?)').bind(j.id,s.rot)]:[])
   ]);
@@ -1514,9 +1516,14 @@ async function addGrant(env,s,{source,label,priv,allowCreate=false}){
 async function dropGrant(db,s,id){
   check(recordID(id),T('Geçersiz izin.','Not a valid permission.'));
   const row=await db.prepare('SELECT label,source FROM mc_jobs WHERE id=? AND space=? AND actor=? AND secret IS NOT NULL').bind(id,scopeOf(s),s.uid).first();
-  await db.prepare("UPDATE mc_jobs SET secret=NULL,stage='closed',flag='withdrawn',lease=NULL,updated=? WHERE space=? AND actor=? AND id=?").bind(now(),scopeOf(s),s.uid,id).run();
+  await db.batch([
+    db.prepare("UPDATE mc_jobs SET secret=NULL,stage='closed',flag='withdrawn',lease=NULL,updated=? WHERE space=? AND actor=? AND id=?").bind(now(),scopeOf(s),s.uid,id),
+    endLent(db,'space=? AND actor=? AND marker=?',scopeOf(s),s.uid,id)
+  ]);
   return row;
 }
+// Ends what the owner opened with a member's access, and nothing a person has given.
+const endLent=(db,where,...a)=>db.prepare("UPDATE mc_jobs SET secret=NULL,stage='closed',flag='ended',lease=NULL,updated=? WHERE flag='lent' AND secret IS NOT NULL AND "+where).bind(now(),...a);
 
 // --- DM author permission -------------------------------------------------
 const dmContext=(env,g)=>JSON.stringify(['dm-author-v1',env.APP_ORIGIN,g.space,g.actor,g.login,g.expires]);
@@ -1557,28 +1564,32 @@ async function dmWriter(env,space,account){
 // In these conditions m is a row of mc_moves and a one of mc_authors.
 const onBehalf="COALESCE(json_extract(m.opts,'$.behalf'),(SELECT CAST(v AS INTEGER) FROM mc_meta WHERE k='behalf'),0)=1";
 // Whoever withdrew a channel last has the last word on it, no matter who had allowed it.
-const refused="(EXISTS(SELECT 1 FROM mc_meta WHERE k='apart-'||a.actor) OR COALESCE((SELECT r.flag FROM mc_jobs r WHERE r.space=m.space AND r.source=m.source AND r.actor=a.actor ORDER BY r.updated DESC,r.rowid DESC LIMIT 1),'')='withdrawn')";
+const refusal=(m,a)=>`(EXISTS(SELECT 1 FROM mc_meta WHERE k='apart-'||${a}.actor) OR COALESCE((SELECT r.flag FROM mc_jobs r WHERE r.space=${m}.space AND r.source=${m}.source AND r.actor=${a}.actor ORDER BY r.updated DESC,r.rowid DESC LIMIT 1),'')='withdrawn')`;
+const refused=refusal('m','a');
 const connected="(EXISTS(SELECT 1 FROM mc_dm_grants d WHERE d.space=m.space AND d.actor=a.actor AND d.expires>?) OR EXISTS(SELECT 1 FROM mc_jobs c WHERE c.space=m.space AND c.actor=a.actor AND c.terms>=2 AND c.secret IS NOT NULL AND c.expiry>?))";
 const mayAnswer=`(${onBehalf} AND NOT ${refused})`;
 const behalfOn=async db=>(await db.prepare("SELECT v FROM mc_meta WHERE k='behalf'").first())?.v==='1';
 const setBehalf=(db,space,on)=>db.batch(on?[
   db.prepare("INSERT OR REPLACE INTO mc_meta(k,v) VALUES('behalf','1')"),
-  db.prepare("UPDATE mc_moves SET next=0 WHERE space=? AND kind='channel' AND run=1 AND code='perm'").bind(space)
+  db.prepare("UPDATE mc_moves SET next=0 WHERE space=? AND kind='channel' AND run=1 AND code IN ('perm','reader')").bind(space)
 ]:[
   // Switched off, it is off everywhere. A channel that was left out of it stays left out.
   db.prepare("DELETE FROM mc_meta WHERE k='behalf'"),
-  db.prepare("UPDATE mc_moves SET opts=json_remove(opts,'$.behalf') WHERE space=? AND kind='channel' AND json_extract(opts,'$.behalf')=1").bind(space)
+  db.prepare("UPDATE mc_moves SET opts=json_remove(opts,'$.behalf') WHERE space=? AND kind='channel' AND json_extract(opts,'$.behalf')=1").bind(space),
+  endLent(db,'space=?',space)
 ]);
 // Somebody refuses a permission on their behalf, before or after it was given. One channel is kept as a withdrawn one of theirs.
 async function decline(db,s,{source,all}){
   const space=scopeOf(s),t=now();
   if(typeof all==='boolean'){
-    await db.prepare(all?"INSERT OR REPLACE INTO mc_meta(k,v) VALUES(?,'1')":'DELETE FROM mc_meta WHERE k=?').bind('apart-'+s.uid).run();
+    await db.batch([db.prepare(all?"INSERT OR REPLACE INTO mc_meta(k,v) VALUES(?,'1')":'DELETE FROM mc_meta WHERE k=?').bind('apart-'+s.uid),...(all?[endLent(db,'space=? AND actor=?',space,s.uid)]:[])]);
     return all?T('Adına kanal izni verilmesini bütünüyle reddetti','Refused all permissions on their behalf'):T('Adına kanal izni verilmesini yeniden kabul etti','Accepts permissions on their behalf again');
   }
-  const mv=typeof source==='string'?await db.prepare("SELECT m.label,m.priv FROM mc_moves m JOIN mc_authors a ON a.move=m.id WHERE m.space=? AND m.kind='channel' AND m.source=? AND a.actor=?").bind(space,source,s.uid).first():null;
+  const mv=typeof source==='string'?await db.prepare(`SELECT m.label,m.priv FROM mc_moves m,(SELECT ? actor) a WHERE m.space=? AND m.kind='channel' AND m.source=? AND (EXISTS(SELECT 1 FROM mc_authors w WHERE w.move=m.id AND w.actor=a.actor)
+    OR EXISTS(SELECT 1 FROM mc_jobs j WHERE j.space=m.space AND j.source=m.source AND j.actor=a.actor) OR EXISTS(SELECT 1 FROM mc_index i,json_each(i.items) e WHERE i.space=m.space AND i.actor=a.actor AND json_extract(e.value,'$.id')=m.source))`).bind(s.uid,space,source).first():null;
   check(mv,T('Kanal bulunamadı.','The channel was not found.'));
-  await db.prepare("INSERT INTO mc_jobs(id,space,actor,source,label,priv,expiry,stage,marker,flag,until,updated,terms) VALUES(?,?,?,?,?,?,?,'closed','','withdrawn',0,?,?)").bind(rand(),space,s.uid,source,mv.label,mv.priv,t,t,currentTerms).run();
+  await db.batch([endLent(db,'space=? AND actor=? AND source=?',space,s.uid,source),
+    db.prepare("INSERT INTO mc_jobs(id,space,actor,source,label,priv,expiry,stage,marker,flag,until,updated,terms) VALUES(?,?,?,?,?,?,?,'closed','','withdrawn',0,?,?)").bind(rand(),space,s.uid,source,mv.label,mv.priv,t,t,currentTerms)]);
   return J`${mv.label} · ${T('Adına izin verilmesini reddetti','Refused a permission on their behalf')}`;
 }
 // The ClickUp access of somebody who is connected, whichever valid permission of theirs it came with.
@@ -1601,6 +1612,22 @@ async function answeredFor(env,move,space,account){
   // Asked again with every message, so taking it back counts from the next one on.
   return w&&{...w,answered:true,live:()=>{const l=w.live();return {sql:l.sql+' AND '+asked,args:[...l.args,...args]}}};
 }
+// --- On behalf of a member ---------------------------------------------------
+// A private channel can only be read with the Slack access of somebody who is in it, and that access is stored with a channel
+// permission or for moving direct messages, not by connecting. The owner may ask for a channel nobody has allowed. While
+// channels are allowed on behalf of connected members, it is then opened with the access of one of them. Whoever shared the
+// names of their private channels, or wrote in the channel, is known to be in it. Slack has the last word on that.
+const usable="b.terms>=2 AND b.flag IS NOT 'lent' AND b.secret IS NOT NULL AND b.expiry>?";
+async function lenders(db,mv){
+  const rows=(await db.prepare(`SELECT b.* FROM mc_moves m JOIN (SELECT i.actor FROM mc_index i,json_each(i.items) e WHERE i.space=? AND i.seen>? AND json_extract(e.value,'$.id')=?
+    UNION SELECT w.actor FROM mc_authors w WHERE w.move=? AND w.why='') a JOIN mc_jobs b ON b.space=m.space AND b.actor=a.actor
+  WHERE m.id=? AND ${usable} AND ${mayAnswer} ORDER BY b.expiry DESC`).bind(mv.space,now()-WEEK,mv.source,mv.id,mv.id,now()).all()).results;
+  return rows.filter((r,i)=>rows.findIndex(o=>o.actor===r.actor)===i).slice(0,12);   // each person once, with the permission that lasts longest
+}
+// The channels of the shared lists that could be opened this way.
+const openable=async(db,space)=>new Set((await db.prepare(`WITH k AS (SELECT i.space,i.actor,json_extract(e.value,'$.id') source FROM mc_index i,json_each(i.items) e WHERE i.space=? AND i.seen>?)
+  SELECT DISTINCT k.source FROM k WHERE EXISTS(SELECT 1 FROM mc_jobs b WHERE b.space=k.space AND b.actor=k.actor AND ${usable}) AND NOT ${refusal('k','k')}`).bind(space,now()-WEEK,now()).all()).results.map(r=>r.source));
+
 // Read-only check for the person who gave the permission. Does not touch the deadline.
 async function verifyOwnGrant(env,s,id,readable){
   const db=env.DB,space=scopeOf(s);
@@ -1826,7 +1853,9 @@ async function ensureMove(db,{space,kind,source,actor='',label,priv,opts={}},goa
 const wake=(db,space,source)=>db.prepare("UPDATE mc_moves SET next=0 WHERE space=? AND source=? AND kind='channel' AND run=1 AND code IN ('perm','reader','archive')").bind(space,source).run();
 const wakeFor=(db,space,actor)=>db.batch([
   db.prepare("UPDATE mc_moves SET next=0 WHERE space=? AND run=1 AND code='perm' AND id IN (SELECT move FROM mc_authors WHERE actor=? AND pending>0)").bind(space,actor),
-  db.prepare("UPDATE mc_moves SET next=0 WHERE space=? AND kind!='channel' AND run=1 AND code='reader' AND actor=?").bind(space,actor)
+  db.prepare("UPDATE mc_moves SET next=0 WHERE space=? AND kind!='channel' AND run=1 AND code='reader' AND actor=?").bind(space,actor),
+  // Their access may open a channel that the owner asked for, see openReader.
+  db.prepare("UPDATE mc_moves SET next=0 WHERE space=? AND kind='channel' AND run=1 AND code='reader' AND json_extract(opts,'$.open')=1").bind(space)
 ]);
 // Someone without a ClickUp account at the time of the scan has one now, so their permission is asked for.
 // Private channels wait for the next run, which also knows who is still a member.
@@ -1947,14 +1976,14 @@ async function openReader(run){
   run.grants=grants;
   const readers=grants.filter(g=>g.row.terms>=2);
   let trouble='';
-  for(const g of readers){
+  const read=async g=>{
     try{
       if(g.x.rot)await hydrateSlack(env,g.x,g.row.id);
       await sameClickUp(g.x);
       const dir=run.dir=await directory(env,g.x);
       if(!private_){
         const c=await slackChannel(g.x.st,mv.source);
-        if(Number(c.priv)!==g.row.priv){trouble=T('Kanalın gizliliği değişti. Yeni izin gerekli.','The channel’s visibility has changed. A new permission is needed.');continue}
+        if(Number(c.priv)!==g.row.priv){trouble=T('Kanalın gizliliği değişti. Yeni izin gerekli.','The channel’s visibility has changed. A new permission is needed.');return false}
         mv.label='#'+c.name;mv.priv=Number(c.priv);run.stats.archived=c.archived;
         run.members=c.priv?new Set(await channelRoster(g.x.st,mv.source)):null;
         run.owner=ownerOf(mv,g.x);
@@ -1967,18 +1996,43 @@ async function openReader(run){
         run.source={people:dir.names,bots:dir.bots,lang,self:entry.self,origin:place.mode==='vault'&&entry.group||entry.group&&place.ids.length===2?entry.label:''};
       }
       run.s={...g.x,grant:g.row.id};
-      return;
+      return true;
     }catch(e){
       if(!(e instanceof Stop)||e.wait||e.hold||e.transient||e.again)throw e;
       trouble=e.text;
       say(run,'warn','login',J`${label(mv)} · ${T('Okuma izni kullanılamadı','A reading permission could not be used')} · ${e.detail||e.code||e.text}`);
+      return false;
     }
+  };
+  for(const g of readers)if(await read(g))return;
+  // The owner asked for this channel on behalf of its members. The access of one who is connected opens it.
+  if(run.opts?.open&&!private_)for(const from of await lenders(db,mv)){
+    const g=await borrow(run,from);
+    if(!g||!await read(g))continue;
+    grants.push(g);
+    say(run,'audit','behalf',J`${mv.label} · ${T('Geçiş sorumlusunun izniyle bir üyesinin Slack erişimiyle okunuyor','Read with the Slack access of a member, allowed by the migration owner')} · ${run.dir.names[g.x.uid]||g.x.email}`);
+    return;
   }
   // Whoever reads next begins with a new scan. It goes from the newest message back, and more may have come in by then.
   mv.stage='scan';mv.marker='';
   hold('reader',private_?T('DM aktarım iznin bitti veya kaldırıldı. Yeniden başlat.','Your permission to move direct messages expired or was withdrawn. Start again.'):readers.length?J`${T('Kanalı okuyabilen izin kalmadı.','No permission is left that can read the channel.')} ${trouble}`
+    :run.opts?.open&&!private_?T('Üyelerinden birinin izni bekleniyor. İstek, onların “Genel bakış” sekmesinde.','Waiting for the permission of one of its members, who find the request under “Overview”.')
     :grants.length?T('Bu kanalın izni eski koşullarla verilmiş, onaydan sonra yazılanları kapsamıyor. Bir üye iznini yenileyince sürer.','This channel was allowed under earlier terms, which do not cover what was written after the approval. It continues once a member renews the permission.')
     :T('Bu kanal için geçerli izin yok. Bir üyesi izin vermeli.','There is no valid permission for this channel. A member has to allow it.'),{again:seldom});
+}
+// Nothing is kept of somebody who is not in the channel any more or whose access has ended.
+async function borrow({env,db,mv},from){
+  try{
+    const x=await openGrant(env,from);
+    if(x.rot)await hydrateSlack(env,x,from.id);
+    const c=await slackChannel(x.st,mv.source);
+    if(!x.canFiles||Number(c.priv)!==mv.priv)return null;
+    const {id}=await addGrant(env,x,{source:mv.source,label:'#'+c.name,priv:mv.priv,allowCreate:true},from),row=await db.prepare('SELECT * FROM mc_jobs WHERE id=?').bind(id).first();
+    return {row,x:await openGrant(env,row)};
+  }catch(e){
+    if(!(e instanceof Stop)||e.wait||e.transient||e.again)throw e;
+    return null;
+  }
 }
 const identities=new Map();
 async function sameClickUp(x){
@@ -2429,17 +2483,18 @@ async function control(env,s,input,isAdmin){
       return note(T('Taşınamayanlar yeniden deneniyor','Trying again what could not be moved'));
     case 'options':{
       const next={...opts};
-      for(const k of ['archive','bots','guests','behalf'])if(typeof input[k]==='boolean')next[k]=input[k];
-      check(next.behalf===opts.behalf||!isDM(mv)&&owner(s,env),T('Başkaları adına yalnızca geçiş sorumlusu izin verebilir.','Only the migration owner can give permission on behalf of others.'));
+      for(const k of ['archive','bots','guests','behalf','open'])if(typeof input[k]==='boolean')next[k]=input[k];
+      check(next.behalf===opts.behalf&&next.open===opts.open||!isDM(mv)&&owner(s,env),T('Başkaları adına yalnızca geçiş sorumlusu izin verebilir.','Only the migration owner can give permission on behalf of others.'));
       // The one way messages could reach someone outside the company, so it is not every administrator's to open.
       check(!next.guests||opts.guests||owner(s,env),T('Şirket dışından üyeleri yalnızca geçiş sorumlusu onaylayabilir.','Only the migration owner can approve members from outside the company.'));
       await set("opts=?,next=0,code=CASE WHEN code IN ('perm','guests','archive') THEN '' ELSE code END",JSON.stringify(next));
+      if(next.behalf===false)await endLent(db,'space=? AND source=?',mv.space,mv.source).run();
       if(next.bots!==opts.bots)await db.batch([
         next.bots?db.prepare("UPDATE mc_items SET state='new' WHERE move=? AND state='skip' AND note='bot'").bind(mv.id):db.prepare("UPDATE mc_items SET state='skip' WHERE move=? AND state='new' AND note='bot'").bind(mv.id),
         db.prepare("UPDATE mc_moves SET stage='send',run=CASE WHEN goal='send' THEN 1 ELSE run END WHERE id=? AND stage='done' AND code!='lost' AND EXISTS(SELECT 1 FROM mc_items WHERE move=? AND state='new')").bind(mv.id,mv.id)
       ]);
       const on=k=>next[k]?T('açık','on'):T('kapalı','off');
-      return note(J`${T('Seçenekler · izin vermeyenleri arşivden gönder','Options · post for people without permission')} ${on('archive')} · ${T('uygulama mesajları','app messages')} ${on('bots')} · ${T('harici üye onayı','approval of outside members')} ${on('guests')}${next.behalf===opts.behalf?'':J` · ${T('bağlı üyeler adına izin','permission on behalf of connected members')} ${on('behalf')}`}`);
+      return note(J`${T('Seçenekler · izin vermeyenleri arşivden gönder','Options · post for people without permission')} ${on('archive')} · ${T('uygulama mesajları','app messages')} ${on('bots')} · ${T('harici üye onayı','approval of outside members')} ${on('guests')}${next.behalf===opts.behalf?'':J` · ${T('bağlı üyeler adına izin','permission on behalf of connected members')} ${on('behalf')}`}${next.open===opts.open?'':J` · ${T('üyelerinden istendi','members were asked')}`}`);
     }
     case 'target':
       check(!isDM(mv)&&clickID(input.target),T('Bir ClickUp kanalı seç.','Choose a ClickUp channel.'));
@@ -2449,7 +2504,8 @@ async function control(env,s,input,isAdmin){
       return note(J`${T('Hedef seçildi','Target chosen')} · ${cleanName(input.name)}`);
     case 'out':
       check(!isDM(mv)&&(!done||mv.code==='lost'),T('Aktarımı başlamış kanal kapsam dışına alınamaz.','A channel whose transfer has started cannot be left out.'));
-      await set("stage='out',run=0,code='',flag='',opts=json_remove(opts,'$.archived','$.anyway')");
+      await set("stage='out',run=0,code='',flag='',opts=json_remove(opts,'$.archived','$.anyway','$.open')");
+      await endLent(db,'space=? AND source=?',mv.space,mv.source).run();
       return note(T('Kapsam dışına alındı','Left out'));
     case 'in':
       check(mv.stage==='out',T('Kanal zaten kapsamda.','The channel is already included.'));
@@ -2678,15 +2734,20 @@ async function settlePicked(env,s,input){
 
 // A channel permission covers an author when it is active, matches the channel's visibility and reaches the last message.
 const covered="EXISTS(SELECT 1 FROM mc_jobs g WHERE g.space=m.space AND g.source=m.source AND g.actor=a.actor AND g.priv=m.priv AND g.secret IS NOT NULL AND g.expiry>? AND (g.terms>=2 OR g.cutoff>a.last))";
+// The owner opened the channel with this author's access.
+const opened="EXISTS(SELECT 1 FROM mc_jobs g WHERE g.space=m.space AND g.source=m.source AND g.actor=a.actor AND g.flag='lent' AND g.secret IS NOT NULL AND g.expiry>?)";
 // The migration owner allowed the channel on behalf of this author, who is connected.
 const answered=`(${mayAnswer} AND ${connected})`,notHeld="COALESCE(json_extract(m.stats,'$.held'),0)=0";
+// The channels in the lists of private channels that members shared with the owner.
+const named="mc_index a,json_each(a.items) e JOIN mc_moves m ON m.space=a.space AND m.kind='channel' AND m.source=json_extract(e.value,'$.id')";
 // Who is asked to allow a channel: authors whose waiting messages no permission covers and, once nobody's permission can
-// read the channel, everyone whose own ran out or was given under earlier terms. Whoever withdrew theirs is left alone, and
-// nobody is asked for a channel that is held back until an administrator decides.
+// read the channel, everyone whose own ran out or was given under earlier terms, and its members if the owner asked for it.
+// Whoever withdrew theirs is left alone, and nobody is asked for a channel that is held back until an administrator decides.
 const mustAllow=one=>`(SELECT a.actor,m.source,m.label,m.priv,a.pending FROM mc_authors a JOIN mc_moves m ON m.id=a.move
     WHERE m.space=?${one?' AND a.actor=?':''} AND m.kind='channel' AND m.stage!='out' AND ${notHeld} AND a.pending>0 AND a.why='' AND NOT ${covered} AND NOT ${answered}
   UNION ALL SELECT g.actor,m.source,m.label,m.priv,0 FROM mc_jobs g JOIN mc_moves m ON m.space=g.space AND m.source=g.source
-    WHERE g.space=?${one?' AND g.actor=?':''} AND m.kind='channel' AND m.code='reader' AND (g.flag='expired' OR g.secret IS NOT NULL AND (g.terms<2 OR g.expiry<=?)))`;
+    WHERE g.space=?${one?' AND g.actor=?':''} AND m.kind='channel' AND m.code='reader' AND (g.flag='expired' OR g.secret IS NOT NULL AND (g.terms<2 OR g.expiry<=?))
+  UNION ALL SELECT a.actor,m.source,m.label,m.priv,0 FROM ${named} WHERE a.space=?${one?' AND a.actor=?':''} AND a.seen>? AND m.code='reader' AND json_extract(m.opts,'$.open')=1 AND NOT ${refused})`;
 const known=({part,begun,held,...stats})=>stats;   // without notes the engine keeps for itself
 const view=m=>({id:m.id,kind:m.kind,source:m.source,label:m.label,priv:!!m.priv,target:m.target_name||'',stage:m.stage,goal:m.goal,run:!!m.run,busy:m.until>now(),code:m.code,flag:unpacked(m.flag),next:m.next,
   stats:known(JSON.parse(m.stats)),opts:JSON.parse(m.opts),started:m.started,updated:m.updated,finished:m.finished});
@@ -2700,15 +2761,16 @@ async function board(env,s,full=true){
   const db=env.DB,space=scopeOf(s),isAdmin=admin(s,env),isOwner=owner(s,env),t=now();
   // The name of a private channel that the owner added is known from a member who shared it with the owner. Other
   // administrators see the channel once a member allowed it.
-  const allowedOnce="(m.priv=0 OR ?=1 OR json_extract(m.stats,'$.total')>0 OR EXISTS(SELECT 1 FROM mc_jobs g WHERE g.space=m.space AND g.source=m.source))";
-  const [jobs,moves,needs,spoken,rules,authors,recent,index,hours]=(await db.batch([
+  const allowedOnce="(m.priv=0 OR ?=1 OR json_extract(m.stats,'$.total')>0 OR EXISTS(SELECT 1 FROM mc_jobs g WHERE g.space=m.space AND g.source=m.source AND g.cutoff IS NOT NULL))";
+  const [jobs,moves,needs,spoken,rules,authors,recent,members,index,hours]=(await db.batch([
     db.prepare('SELECT id,source,label,priv,expiry,terms,flag,updated,secret IS NOT NULL AND expiry>? AS active FROM mc_jobs WHERE space=? AND actor=? AND (secret IS NOT NULL OR updated>?) ORDER BY updated DESC,rowid DESC').bind(t,space,s.uid,t-WEEK),
     db.prepare("SELECT * FROM mc_moves m WHERE space=? AND (actor=? OR kind='channel' AND (?=1 AND "+allowedOnce+" OR EXISTS(SELECT 1 FROM mc_jobs g WHERE g.space=m.space AND g.source=m.source AND g.actor=? AND g.secret IS NOT NULL AND g.expiry>?))) ORDER BY label").bind(space,s.uid,Number(isAdmin),Number(isOwner),s.uid,t),
-    db.prepare('SELECT source,label,priv,MAX(pending) pending FROM '+mustAllow(true)+' GROUP BY source ORDER BY label').bind(space,s.uid,t,t,t,space,s.uid,t),
+    db.prepare('SELECT source,label,priv,MAX(pending) pending FROM '+mustAllow(true)+' GROUP BY source ORDER BY label').bind(space,s.uid,t,t,t,space,s.uid,t,space,s.uid,t-WEEK),
     db.prepare(`SELECT m.* FROM mc_authors a JOIN mc_moves m ON m.id=a.move WHERE m.space=? AND a.actor=? AND a.why='' AND m.kind='channel' AND m.stage!='out' AND ${notHeld} AND NOT ${covered} AND ${answered} ORDER BY m.label`).bind(space,s.uid,t,t,t),
     db.prepare("SELECT k FROM mc_meta WHERE k IN ('behalf','apart-'||?)").bind(s.uid),
-    db.prepare(`SELECT a.move,a.actor,a.label,a.why,a.pending,${covered} AS granted,${mayAnswer} AS lent,${connected} AS linked,${refused} AS no FROM mc_authors a JOIN mc_moves m ON m.id=a.move WHERE m.space=? AND m.kind='channel' AND a.pending>0 AND ?=1 ORDER BY a.pending DESC`).bind(t,t,t,space,Number(isAdmin&&full)),
+    db.prepare(`SELECT a.move,a.actor,a.label,a.why,a.pending,${covered} AS granted,${opened} AS opened,${mayAnswer} AS lent,${connected} AS linked,${refused} AS no FROM mc_authors a JOIN mc_moves m ON m.id=a.move WHERE m.space=? AND m.kind='channel' AND a.pending>0 AND ?=1 ORDER BY a.pending DESC`).bind(t,t,t,t,space,Number(isAdmin&&full)),
     db.prepare('SELECT m.id move,'+lastFive+" list FROM mc_moves m WHERE m.space=? AND m.kind='channel' AND ?=1").bind(space,Number(isAdmin&&full)),
+    db.prepare(`SELECT m.id move,a.email FROM ${named} WHERE a.space=? AND a.seen>? AND m.code='reader' AND ?=1 ORDER BY a.email`).bind(space,t-WEEK,Number(isOwner&&full)),
     db.prepare('SELECT items,seen FROM mc_index WHERE space=? AND actor=? AND seen>?').bind(space,s.uid,t-WEEK),
     db.prepare('SELECT hour,sent FROM mc_hours WHERE space=? AND hour>? AND ?=1 ORDER BY hour').bind(space,Math.floor(t/3600)-48,Number(isAdmin))
   ])).map(r=>r.results);
@@ -2717,17 +2779,18 @@ async function board(env,s,full=true){
     if(!by.has(a.move))by.set(a.move,[]);
     // Whether somebody is connected or withdrew this channel. It is for the owner, who may answer for the connected ones.
     const tie=a.no?'no':a.linked?'on':'off';
-    by.get(a.move).push({name:a.label,n:a.pending,why:a.why,tie:isOwner?tie:'',state:a.why==='bot'?'bot':a.why?'archive':a.granted?'ok':a.lent&&tie==='on'?'lent':'wait'});
+    by.get(a.move).push({name:a.label,n:a.pending,why:a.why,tie:isOwner?tie:'',state:a.why==='bot'?'bot':a.why?'archive':a.granted?a.opened?'lent':'ok':a.lent&&tie==='on'?'lent':'wait'});
   }
-  const mine=jobs.filter(j=>j.source!==dmSource),progress=new Map(moves.filter(m=>m.kind==='channel').map(m=>[m.source,view(m)]));
+  // A channel the owner opened with this person's access is listed with the ones allowed on their behalf.
+  const lent=jobs.filter(j=>j.active&&j.flag==='lent'),mine=jobs.filter(j=>j.source!==dmSource&&!['lent','ended'].includes(j.flag)),progress=new Map(moves.filter(m=>m.kind==='channel').map(m=>[m.source,view(m)]));
   const wanted=await signEntries(s,needs.map(n=>({id:n.source,label:n.label,channel:true,private:!!n.priv,archived:false,shared:false})));
   return {now:t,full,admin:isAdmin,owner:isOwner,ownerSet:!!ownerEmail(env),
     grants:mine.map(j=>({id:j.id,source:j.source,label:j.label,priv:!!j.priv,expiry:j.expiry,active:!!j.active,old:j.terms<2,flag:j.flag,move:j.active&&progress.has(j.source)?brief(progress.get(j.source)):null})),
     needs:wanted.map((x,i)=>({...x,n:needs[i].pending})),
-    behalf:rules.some(r=>r.k==='behalf'),apart:rules.some(r=>r.k!=='behalf'),spoken:spoken.map(m=>({source:m.source,label:m.label,move:brief(view(m))})),
+    behalf:rules.some(r=>r.k==='behalf'),apart:rules.some(r=>r.k!=='behalf'),spoken:[...spoken.map(m=>({source:m.source,label:m.label,reads:false,move:brief(view(m))})),...lent.filter(j=>progress.has(j.source)).map(j=>({source:j.source,label:j.label,reads:true,move:brief(progress.get(j.source))}))].sort(byLabel),
     dm:jobs.find(j=>j.source===dmSource&&j.active)||null,
     dms:moves.filter(m=>m.kind!=='channel').map(m=>({...view(m),vault:!!JSON.parse(m.roster||'{}').vault})),
-    channels:isAdmin?moves.filter(m=>m.kind==='channel').map(m=>({...view(m),authors:by.get(m.id)||[],recent:last.get(m.id)||[]})):[],
+    channels:isAdmin?moves.filter(m=>m.kind==='channel').map(m=>({...view(m),authors:by.get(m.id)||[],recent:last.get(m.id)||[],members:members.filter(x=>x.move===m.id).map(x=>x.email)})):[],
     index:index[0]?{count:JSON.parse(index[0].items).length,until:index[0].seen+WEEK}:null,
     hours:hours.map(r=>[r.hour,r.sent]),
     health:isAdmin?{cron:Number(await getMeta(db,'cron')||0),every:Number(await getMeta(db,'every')||0)}:null};
@@ -2739,14 +2802,14 @@ async function people(env,s){
   const [logins,dm,needs,moves]=(await db.batch([
     db.prepare('SELECT actor,MAX(expires) until FROM mc_login WHERE space=? AND expires>? GROUP BY actor').bind(space,t),
     db.prepare('SELECT actor,expires until FROM mc_dm_grants WHERE space=? AND expires>?').bind(space,t),
-    db.prepare('SELECT actor,label,MAX(pending) pending FROM '+mustAllow(false)+' GROUP BY actor,source ORDER BY 3 DESC').bind(space,t,t,t,space,t),
+    db.prepare('SELECT actor,label,MAX(pending) pending FROM '+mustAllow(false)+' GROUP BY actor,source ORDER BY 3 DESC').bind(space,t,t,t,space,t,space,t-WEEK),
     db.prepare("SELECT actor,COUNT(*) n,SUM(stage='done') done,SUM(COALESCE(json_extract(stats,'$.ok'),0)) ok,SUM(COALESCE(json_extract(stats,'$.left'),0)) rest,SUM(COALESCE(json_extract(stats,'$.fix'),0)) fix FROM mc_moves WHERE space=? AND kind!='channel' GROUP BY actor").bind(space)
   ])).map(r=>r.results);
   const map=rows=>new Map(rows.map(r=>[r.actor,r])),a=map(logins),b=map(dm),c=map(moves),want=new Map();
-  for(const n of needs)want.set(n.actor,[...(want.get(n.actor)||[]),n.label]);
+  for(const n of needs)want.set(n.actor,[...(want.get(n.actor)||[]),n]);
   return {people:[...dir.people.values()].filter(p=>p.active&&!p.bot&&!p.outside&&allowed(env,p.email)).map(p=>{
     const m=c.get(p.uid);
-    return {label:p.name,email:p.email,click:!!p.click,login:a.get(p.uid)?.until||0,dm:b.get(p.uid)?.until||0,needs:want.get(p.uid)||[],dms:m?{n:m.n,done:m.done,ok:m.ok,left:m.rest,fix:m.fix}:null};
+    return {label:p.name,email:p.email,click:!!p.click,login:a.get(p.uid)?.until||0,dm:b.get(p.uid)?.until||0,needs:(want.get(p.uid)||[]).map(n=>n.label),reads:(want.get(p.uid)||[]).filter(n=>!n.pending).map(n=>n.label),dms:m?{n:m.n,done:m.done,ok:m.ok,left:m.rest,fix:m.fix}:null};
   }).sort(byLabel)};
 }
 async function events(env,s,input){
@@ -2768,10 +2831,11 @@ async function coverage(env,s){
       list.get(c.id).contacts.push(r.email);
     }
   }
+  const able=await openable(db,space);
   const open=[...list.values()].filter(c=>!listed.has(c.id)).sort(byLabel),signed=await signEntries(s,open.map(({mine,contacts,...c})=>c));
   // Some of them were moved another way. Without an answer from ClickUp the list simply does not say so.
   const twins=new Set((await chatChannels(s).catch(()=>[])).map(c=>plainName(c.name)).filter(Boolean));
-  return {channels:open.map((c,i)=>({label:c.label,private:c.private,archived:c.archived,shared:c.shared,contacts:c.contacts,mine:c.mine,twin:twins.has(plainName(c.label)),source:signed[i]}))};
+  return {channels:open.map((c,i)=>({label:c.label,private:c.private,archived:c.archived,shared:c.shared,contacts:c.contacts,mine:c.mine,able:!c.mine&&able.has(c.id),twin:twins.has(plainName(c.label)),source:signed[i]}))};
 }
 async function shareIndex(env,s){
   const data=await privateIndex(s),body=JSON.stringify(data);
@@ -3591,7 +3655,7 @@ function dialog(){
     h('div.boxbody',box.body(box.form)),
     box.foot?h('div.boxfoot',box.foot(box.form)):box.ok&&h('div.boxfoot',box.other&&h('span',box.other()),
       h('button.btn',{type:'button',onclick:()=>closeBox()},T('Vazgeç','Cancel')),
-      h('button.btn.main',{type:'button',disabled:box.ready&&!box.ready(box.form),onclick:()=>closeBox(box.form)},box.ok))];
+      h('button.btn.main',{type:'button',disabled:box.ready&&!box.ready(box.form),onclick:()=>closeBox(box.form)},box.ok))].filter(Boolean);   // a dialog that only tells something has no buttons
 }`,`// ── One vocabulary for the state of a conversation ─────────────────────────
 // The crossing, the lists, the filters and the counters all read it from here.
 const decisions=new Set(['lost','target','members','guests','breaker','identity','error','scope']);
@@ -3768,10 +3832,13 @@ function startView(){
 }
 
 // ── Permissions ────────────────────────────────────────────────────────────
+// While the owner allows channels on behalf of connected members, stored Slack access can open other private channels as well.
+const alsoOpens=()=>answers()&&h('li',T('Geçiş sorumlusu, üyesi olduğun başka özel kanalları da bu erişimle taşıtabilir. Bunları “İzinler” sekmesinde görür ve reddedebilirsin.','The migration owner may have other private channels you are in moved with this access as well. You see them under “Permissions” and can refuse them.'));
 const channelTerms=()=>h('ul.terms',
   h('li',seven()),
   h('li',T('Kanalın geçmişi ve izin süresince yazılan yeni mesajlar senin Slack erişiminle okunur.','The channel’s history and new messages written during that time are read with your Slack access.')),
   h('li',T('Yazdıkların senin ClickUp hesabından gider. Ayrılan veya giriş yapamayan yazarların mesajları, adları ve tarihleriyle senin hesabından gönderilebilir.','What you wrote is sent from your ClickUp account. Messages of authors who left or cannot sign in may be sent from your account, with their name and date.')),
+  alsoOpens(),
   h('li',T('Aynı adda bir ClickUp kanalı yoksa, aynı gizlilikte ve aynı üyelerle senin hesabınla açılır.','If ClickUp has no channel with the same name, one is created with your account, with the same visibility and the same members.')),
   h('li',T('Erişimin süre bitene kadar şifreli saklanır. Mesaj metni kaydedilmez. Yöneticiler yalnızca kanal adını, yazar adlarını, ilerlemeyi ve son 5 mesajın kimden, ne zaman geldiğini görür.','Your access is stored encrypted until the permission ends. Message text is not stored. Administrators only see the channel name, the authors’ names, the progress, and who sent the last 5 messages and when.')));
 const allowText=n=>T(num(n)+' kanala izin ver','Allow '+some(n,'channel'));
@@ -3786,12 +3853,13 @@ async function allowChannels(sources){
   await refresh();
   if(S.me.owner&&S.coverage)loadCoverage().catch(()=>{});
 }
-// Runs one request per item and reports what worked and what did not, by name.
+// Runs one request per item and reports what worked and what did not, by name. Returns the ones that worked.
 async function each(items,act,name,many,single){
-  const failed=[];let done=0;
-  for(const x of items)try{await act(x);done++}catch(e){failed.push(h('li',{key:name(x)},h('b',name(x)),' ',e.message))}
-  if(done)toast(done===1&&single?single:many(done));
+  const failed=[],done=[];
+  for(const x of items)try{await act(x);done.push(x)}catch(e){failed.push(h('li',{key:name(x)},h('b',name(x)),' ',e.message))}
+  if(done.length)toast(done.length===1&&single?single:many(done.length));
   if(failed.length){S.box={title:T(num(failed.length)+' tanesi tamamlanamadı',num(failed.length)+' could not be completed'),body:()=>[h('ul.terms',failed)]};draw()}
+  return done;
 }
 const giveDM=()=>T('DM izni ver','Give DM permission'),stays=()=>T('Taşınmış mesajlar ClickUp’ta kalır.','Messages that have already been moved stay in ClickUp.');
 async function allowDM(){
@@ -3873,7 +3941,7 @@ const refuse=()=>T('Reddet','Refuse'),refuseAll=()=>T('Hepsini reddet','Refuse a
 const saidNo=n=>S.board.apart||S.board.grants.find(g=>g.source===n.entry.id)?.flag==='withdrawn';   // the latest comes first
 const askedFor=()=>S.board.needs.filter(n=>!saidNo(n));
 async function sayNo(x){
-  const [title,ok,text]=x?[T(x.label+' için izni reddet','Refuse the permission for '+x.label),refuse(),T('Bu kanalda yazdıkların senin hesabından gönderilmez. Geçiş sorumlusu da senin adına izin veremez. Fikrini değiştirirsen kendin izin verebilirsin.','What you wrote in this channel is not sent from your account, and the migration owner cannot allow it on your behalf. If you change your mind, you can allow it yourself.')]
+  const [title,ok,text]=x?[T(x.label+' için izni reddet','Refuse the permission for '+x.label),refuse(),T('Bu kanal senin Slack erişiminle okunmaz, yazdıkların senin hesabından gönderilmez. Geçiş sorumlusu da senin adına izin veremez. Fikrini değiştirirsen kendin izin verebilirsin.','This channel is not read with your Slack access, and what you wrote in it is not sent from your account. The migration owner cannot allow it on your behalf either. If you change your mind, you can allow it yourself.')]
     :[refuseAll(),refuseAll(),T('Geçiş sorumlusu senin adına hiçbir kanala izin veremez, sonradan eklenenlere de. Kanallar senin kendi iznini bekler.','The migration owner cannot allow any channel on your behalf, including ones that are added later. Channels wait for your own permission.')];
   if(!await ask({title,ok,body:()=>[h('p',text),h('p',T('Yöneticiler beklemeden taşımaya karar verirse mesajların, başında adın ve tarihiyle başka bir üyenin hesabından gider. ','If administrators decide not to wait, your messages are sent from another member’s account with your name and date. ')+stays())]}))return;
   await api('decline',x?{source:x.source}:{all:true});
@@ -3881,11 +3949,13 @@ async function sayNo(x){
 }
 function spokenBlock(){
   const {spoken,apart}=S.board;
-  if(!spoken.length&&!apart)return null;
+  if(!spoken.length&&!apart&&!answers())return null;
   return h('section',{key:'spoken',id:'adina'},h('h2',T('Senin adına izin verilen kanallar','Channels allowed on your behalf')),
     h('p.hint',apart?T('Bunu kapattın. Kanallar senin kendi iznini bekliyor.','You turned this off. Channels wait for your own permission.')
-      :T('Tek tek beklenmesin diye geçiş sorumlusu bu kanallara senin adına izin verdi. Yazdıkların senin ClickUp hesabından gider. İstemediğini reddedebilirsin.','So that nobody has to wait for single permissions, the migration owner allowed these channels on your behalf. What you wrote is sent from your ClickUp account. You can refuse any of them.')),
-    spoken.length>0&&h('ul.rows',spoken.map(x=>h('li',{key:x.source,'data-s':progressOf(x.move).key},mark(progressOf(x.move).key),h('div',h('strong',x.label),h('span',stateOf(x.move))),
+      :!spoken.length?T('Geçiş sorumlusu, bağlı üyeler adına kanallara izin veriyor. Şu anda senin adına izin verdiği kanal yok.','The migration owner allows channels on behalf of connected members. There is none for you at the moment.')
+      :T('Tek tek beklenmesin diye geçiş sorumlusu bu kanallara senin adına izin verdi. Yazdıkların senin ClickUp hesabından gider. İstemediğini reddedebilirsin.','So that nobody has to wait for single permissions, the migration owner allowed these channels on your behalf. What you wrote is sent from your ClickUp account. You can refuse any of them.')
+        +(spoken.some(x=>x.reads)?T(' Slack erişiminle okunan kanallarda, giriş yapamayan üyelerin mesajları da adları ve tarihleriyle senin hesabından gidebilir.',' In channels read with your Slack access, messages of members who cannot sign in may also be sent from your account, with their name and date.'):'')),
+    spoken.length>0&&h('ul.rows',spoken.map(x=>h('li',{key:x.source,'data-s':progressOf(x.move).key},mark(progressOf(x.move).key),h('div',h('strong',x.label),h('span',(x.reads?T('Slack erişiminle okunuyor. ','Read with your Slack access. '):'')+stateOf(x.move))),
       h('div.acts',link(refuse(),()=>sayNo(x),{key:'decline-'+x.source}))))),
     apart?btn(T('Yeniden aç','Turn it on again'),async()=>{await api('decline',{all:false});await refresh();toast(T('Yeniden açıldı','Turned on again'))},{key:'decline-off'})
       :link(refuseAll(),()=>sayNo(),{key:'decline-all'}));
@@ -3895,9 +3965,9 @@ function needsBlock(){
   const {needs,spoken}=S.board,open=askedFor();
   if(!needs.length)return null;
   return h('section.asked',{key:'needs'},h('h2',T('Senden izin bekleyen kanallar','Channels waiting for your permission')),
-    h('ul.rows',needs.map(n=>h('li',{key:n.entry.id,'data-s':saidNo(n)?'out':'wait'},mark(saidNo(n)?'out':'wait'),h('div',h('strong',n.entry.label),h('span',saidNo(n)?T('Buna izin vermiyorsun. Fikrini değiştirirsen izin verebilirsin.','You do not allow this one. You can still change your mind.'):n.n?T(num(n.n)+' mesajın bu izni bekliyor',num(n.n)+' of your messages '+(n.n===1?'needs':'need')+' this permission'):T('Kanalın okunması için senin veya başka bir üyesinin izni gerekiyor','The channel can be read once you or another member allow it again'))),
-      h('div.acts',n.n>0&&!saidNo(n)&&link(refuse(),()=>sayNo({source:n.entry.id,label:n.entry.label}),{key:'no-'+n.entry.id}),btn(T('İzin ver','Allow'),()=>allowChannels([n]),{key:'need-'+n.entry.id}))))),
-    open.length>1&&h('div.bulk',btn(T(num(open.length)+' kanalın hepsine izin ver','Allow all '+num(open.length)+' channels'),()=>allowChannels(open),{kind:'main',key:'need-all'}),!spoken.length&&link(refuseAll(),()=>sayNo(),{key:'no-all'})));
+    h('ul.rows',needs.map(n=>h('li',{key:n.entry.id,'data-s':saidNo(n)?'out':'wait'},mark(saidNo(n)?'out':'wait'),h('div',h('strong',n.entry.label),h('span',saidNo(n)?T('Buna izin vermiyorsun. Fikrini değiştirirsen izin verebilirsin.','You do not allow this one. You can still change your mind.'):n.n?T(num(n.n)+' mesajın bu izni bekliyor',num(n.n)+' of your messages '+(n.n===1?'needs':'need')+' this permission'):T('Kanalın okunması için senin veya başka bir üyesinin izni gerekiyor','The channel can be read once you or another member allow it'))),
+      h('div.acts',!saidNo(n)&&link(refuse(),()=>sayNo({source:n.entry.id,label:n.entry.label}),{key:'no-'+n.entry.id}),btn(T('İzin ver','Allow'),()=>allowChannels([n]),{key:'need-'+n.entry.id}))))),
+    open.length>1&&h('div.bulk',btn(T(num(open.length)+' kanalın hepsine izin ver','Allow all '+num(open.length)+' channels'),()=>allowChannels(open),{kind:'main',key:'need-all'}),!spoken.length&&!answers()&&link(refuseAll(),()=>sayNo(),{key:'no-all'})));
 }
 
 // ── Conversations ──────────────────────────────────────────────────────────
@@ -3927,6 +3997,7 @@ async function moveDMs(sources){
     h('ul.terms',
       h('li',T('Sohbetler arka planda taşınır, sayfayı kapatabilirsin.','Conversations are moved in the background. You can close this page.')),
       h('li',T('Slack ve ClickUp erişimin en çok 7 gün şifreli saklanır. İzinler sekmesinden istediğin an durdurabilirsin.','Your Slack and ClickUp access is stored encrypted for up to 7 days. You can stop at any time under Permissions.')),
+      alsoOpens(),
       h('li',T('Karşı tarafın mesajları, DM izni verdiyse kendi hesabından gider.','Messages of the other person are sent from their own account if they gave DM permission.')),
       h('li',T('ClickUp bildirim gönderebilir. Aktarım sürerken sohbet bildirimlerini sessize al.','ClickUp may send notifications. Mute chat notifications while the transfer runs.'))),
     waiting>0&&tick(T('İzin vermeyenlerin mesajlarını benim hesabımdan gönder','Send the messages of people without permission from my account'),f.archive,v=>{f.archive=v;draw()},
@@ -4068,6 +4139,12 @@ function askAuthors(moves){
   const by=waitingAuthors(moves);
   return copy([...by].map(([who,labels])=>who+': '+labels.join(', ')).join('\\n')+'\\n\\n'+reminder('',[S.board.behalf?connectBoth()+' '+oneStep():T('“Genel bakış” sekmesinde senden istenen kanal izinlerini ver.','Allow the channels you are asked for under “Overview”.')]),T(num(by.size)+' kişilik hatırlatma kopyalandı','Reminder for '+people(by.size)+' copied'));
 }
+// For channels that any one of their members can open: who they are, as far as the shared lists tell.
+function askMembers(rows){
+  const by=new Map();
+  for(const [name,mails] of rows)for(const who of mails)by.set(who,[...(by.get(who)||[]),name]);
+  return copy([...by].map(([who,labels])=>who+': '+labels.join(', ')).join('\\n')+'\\n\\n'+reminder('',[T('“Genel bakış” sekmesinde adının yanındaki kanallara izin ver. Bir kanala tek kişinin izin vermesi yeterli.','Allow the channels next to your name under “Overview”. One person per channel is enough.')]),T(num(by.size)+' kişilik hatırlatma kopyalandı','Reminder for '+people(by.size)+' copied'));
+}
 const people=n=>num(n)+(n===1?' person':' people');
 // What both sides have. Two bars of about the same length say that a channel was probably moved before.
 const inSlack=m=>m.stats.total-(m.stats.why?.['skip:system']||0),fullDay=format({day:'numeric',month:'short',year:'numeric'}),stretch=t=>[...new Set([t.first,t.last].map(fullDay))].join(' – ');
@@ -4156,7 +4233,7 @@ async function answerForAll(){
     off.length>0&&h('p',T('Süren izni olmayan şu kişileri kapsamaz: ','Not covered, because they have no valid permission: '),h('b',list(off,14))),
     no.length>0&&h('p',T('Reddettikleri kanallarda şu kişiler yine beklenir: ','Still waited for in the channels they refused: '),h('b',list(no,14))),
     h('ul.terms',
-      h('li',T('Bir kanalın okunabilmesi için en az bir üyesinin kendi izni yine gerekir.','To be read, a channel still needs the permission of at least one of its members.')),
+      h('li',T('Kimsenin izin vermediği özel kanalları da listeye ekleyebilirsin. Bağlı bir üyesinin kayıtlı Slack erişimi varsa kanal onunla okunur.','You can also add private channels nobody has allowed. If the Slack access of a connected member is stored, the channel is read with it.')),
       h('li',T('Yeni kanallar ve sonradan bağlananlar için de geçerlidir. Bir kanalı ayrıntılarından hariç tutabilirsin.','It also counts for new channels and for people who connect later. You can leave out single channels in their details.')),
       h('li',T('Herkes, adına izin verilen kanalları “İzinler” sekmesinde görür ve istemediğini reddedebilir.','Everyone sees the channels allowed on their behalf under “Permissions” and can refuse any of them.')),
       h('li',T('Kimsenin izni uzamaz. Her izin, verildiği günden 7 gün sonra biter.','Nobody’s permission gets longer. Each one ends 7 days after it was given.'))),
@@ -4218,9 +4295,11 @@ function nextStep(m){
   if(m.code==='target')return btn(pickText(),()=>pickTarget(m),key('target'));
   if(m.code==='guests')return btn(T('Onayla','Approve'),()=>setOption(m,'guests',true),key('guests'));
   if(m.code==='breaker'&&S.me.owner)return btn(T('Nedenleri gör','See the reasons'),()=>showIssues(m),key('issues'));
-  if(locked(m))return btn(T('Kanala izin ver','Allow channel'),()=>renew(m),key('renew'));
+  if(m.code==='reader'&&m.opts.open&&m.members.length&&!openToMe(m))return btn(T('Hatırlatmayı kopyala','Copy reminder'),()=>askMembers([[m.label,m.members]]),key('ask'));
+  if(locked(m))return btn(T('Kanala izin ver','Allow channel'),()=>allowOrAsk(m),key('renew'));
   return go(T('Yeniden dene','Try again'));
 }
+const askText=()=>T('Üyelerinden iste','Ask its members');
 const locked=m=>m.code==='reader'||m.code==='archive';   // waits for any one member, not for a certain author
 const openToMe=m=>locked(m)&&(!m.priv||S.board.needs.some(n=>n.entry.id===m.source));   // a private one may belong to others
 const groups={'':()=>true,act:m=>['stop','look'].includes(m.phase.key),wait:m=>m.phase.key==='wait',ready:m=>m.phase.key==='ready',move:m=>['move','scan','paused'].includes(m.phase.key),done:m=>['done','look'].includes(m.phase.key),held:m=>m.phase.key==='held',out:m=>m.phase.key==='out'};
@@ -4248,6 +4327,7 @@ function channelMore(m){
     facts(...both,[T('Taşınan','Moved'),messages(s.ok)],[T('Sırada','To go'),messages(s.left)],[T('Atlanan','Skipped'),T(num(s.skip)+' kayıt',some(s.skip,'record'))],[T('Kontrol bekleyen','To check'),messages(s.fix)],
       [T('ClickUp hedefi','Target in ClickUp'),lost?T('Silinmiş','Deleted'):goesTo(m)],s.archived&&[T('Slack’teki durumu','State in Slack'),T('Arşivlenmiş','Archived')],m.started&&[T('Başladı','Started'),when(m.started)],m.finished&&k==='done'&&[T('Bitti','Finished'),when(m.finished)]),
     latest(m),
+    m.members.length>0&&h('p.hint',T('Bildiğimiz üyeleri: ','Members we know of: ')+list(m.members,12)+'.'),
     why&&h('p.hint',T('Ayrıntı: ','Details: ')+why+'.'),
     forOwner(m)&&h('p.hint',T('Buna geçiş sorumlusu karar verir.','This is for the migration owner to decide.')),
     m.authors.length>0&&h('div.authors',h('b',T('Mesajı sırada olanlar','Authors with messages to go')),h('ul',m.authors.slice(0,60).map(a=>h('li',{key:a.name+a.state,'data-a':a.state},face(a.name,['ok','lent'].includes(a.state)),h('div',h('b',a.name),h('span',states[a.state]+(a.state==='wait'&&k!=='held'&&{on:T(', hesabı bağlı',', connected'),no:T(', reddetti',', refused')}[a.tie]||''))),h('span',messages(a.n))))),
@@ -4290,25 +4370,50 @@ function channelsView(){
       !seen.length&&h('p.quiet',all.length?noChannel():T('Henüz izin verilmiş kanal yok. İlk izni İzinler sekmesinden sen de verebilirsin.','No channel has been allowed yet. You can give the first permission yourself under Permissions.'))),
     S.me.owner?uncovered():!S.board.ownerSet&&notice('warn',T('Kişi listesi, kayıtlar ve kapsam görünümü kapalı. Worker’da MIGRATION_OWNER değişkenine tek bir yönetici e-postası yaz.','The list of people, the activity log and the coverage view are turned off. Set MIGRATION_OWNER in the Worker to the email address of one administrator.'))];
 }
+// Private channels the owner is not in. Their members find the request on their pages, and one of them is enough. While channels
+// are allowed on behalf of connected members, those with the stored access of a member are read right away.
+async function openFor(rows){
+  const n=rows.length,direct=rows.filter(x=>S.board.behalf&&x.able),others=rows.filter(x=>!direct.includes(x)),names=x=>h('b',list(x.map(x=>x.label),14));
+  if(!await ask({title:direct.length===n?n===1?T(rows[0].label+' kanalına üyesi adına izin ver','Allow '+rows[0].label+' on a member’s behalf'):T(num(n)+' kanala üyeleri adına izin ver','Allow '+some(n,'channel')+' on behalf of their members'):n===1?T(rows[0].label+' kanalını üyelerinden iste','Ask the members of '+rows[0].label):T(num(n)+' kanalı üyelerinden iste','Ask the members of '+some(n,'channel')),
+    ok:others.length?T('İste, hatırlatmayı kopyala','Ask and copy a reminder'):T('Onlar adına izin ver','Allow on their behalf'),body:()=>[
+    direct.length>0&&h('p',T('Hesabını bağlamış bir üyesinin kayıtlı Slack erişimiyle okunur. Tarama bitince yukarıdaki listeden başlatabilirsin: ','Read with the stored Slack access of a connected member. When the scan is finished, you can start the transfer in the list above: '),names(direct)),
+    others.length>0&&h('p',T('Üyelerinin “Genel bakış” sekmesinde izin isteği olarak çıkar. Birinin izin vermesi yeterli: ','Its members find the request under “Overview”. The permission of one of them is enough: '),names(others)),
+    h('ul.terms',
+      h('li',T('İçeriklerini sen görmezsin. ClickUp’ta da yalnızca kanalın üyeleri görür.','You do not see what is in them. In ClickUp, too, only the members of a channel can see it.')),
+      direct.length>0&&h('li',T('Erişimi kullanılan üye bunu “İzinler” sekmesinde görür ve reddedebilir. O zaman başka bir bağlı üyenin erişimi denenir.','The member whose access is used sees this under “Permissions” and can refuse it. Then the access of another connected member is tried.')),
+      rows.some(x=>x.archived)&&h('li',T('Slack’te arşivlenmiş olanlar da sen eklediğin için taşınır.','Channels that are archived in Slack move as well, because you add them.')))]}))return;
+  const added=await each(rows,x=>api('add',{source:x.source}),x=>x.label,done=>T(num(done)+' kanal listeye eklendi',some(done,'channel')+' added to the list'),T('Listeye eklendi','Added to the list'));
+  const asked=others.filter(x=>added.includes(x));
+  if(asked.length)await askMembers(asked.map(x=>[x.label,x.contacts]));
+  await refresh();await loadCoverage();
+}
+// A channel on the list that no permission can read any more. The owner may not be in it either.
+async function allowOrAsk(m){
+  if(m.code!=='reader'||!m.priv||!S.me.owner||(await catalog()).some(x=>x.entry.id===m.source))return renew(m);
+  if(!await ask({title:T(m.label+' kanalını üyelerinden iste','Ask the members of '+m.label),ok:askText(),body:()=>[
+    h('p',T('Bu özel kanalın üyesi değilsin. İstek, üyelerinin “Genel bakış” sekmesinde çıkar, birinin izin vermesi yeterli.','You are not in this private channel. Its members find the request under “Overview”, and the permission of one of them is enough.')
+      +(S.board.behalf?T(' Bağlı bir üyesinin kayıtlı Slack erişimi varsa kanal beklemeden onunla okunur.',' If the Slack access of a connected member is stored, the channel is read with it right away.'):''))]}))return;
+  await op(m,'options',T('Üyelerinden istendi','Its members were asked'),{open:true})();
+}
 // Channels nobody has allowed yet: the ones that would be left behind.
 async function loadCoverage(){S.coverage=(await patient('coverage')).channels;draw()}
 function uncovered(){
-  const c=S.coverage,q=S.find.cover,seen=(c||[]).filter(x=>matches(x.label,q)&&(S.find.archived||!x.archived)),mine=seen.filter(x=>x.mine&&!x.archived),old=(c||[]).filter(x=>x.archived).length;
-  const wanted=x=>reminder('',[T('İzinler sekmesinde '+x.label+' kanalına izin ver.','Allow the channel '+x.label+' under “Permissions”.')]),allow=async rows=>{await allowChannels(rows.map(x=>x.source));await loadCoverage()};
-  // Members of an archived channel can only allow it once it is on the list.
-  const add=async x=>{
-    if(!await ask({title:T(x.label+' eklensin mi?','Add '+x.label+'?'),ok:T('Ekle, istek metnini kopyala','Add and copy a request'),body:()=>[h('p',T('Bu özel kanalın üyesi değilsin, okunabilmesi için bir üyesinin izin vermesi gerekiyor. Eklediğinde kanal, üyelerinin “İzinler” sekmesinde görünür.','You are not in this private channel, so one of its members has to allow it. Once you add it, its members find it under “Permissions”.')),h('p.names',T('Üyesi: ','Member: ')+x.contacts.join(', '))]}))return;
-    await api('add',{source:x.source});await copy(wanted(x),T('Eklendi, istek metni kopyalandı','Added, request copied'));await refresh();await loadCoverage();
-  };
+  const c=S.coverage,q=S.find.cover,seen=(c||[]).filter(x=>matches(x.label,q)&&(S.find.archived||!x.archived)),usual=seen.filter(x=>!x.archived),mine=usual.filter(x=>x.mine),old=(c||[]).filter(x=>x.archived).length;
+  const allow=async rows=>{await allowChannels(rows.map(x=>x.source));await loadCoverage()},theirs=usual.filter(x=>!x.mine),able=theirs.filter(x=>x.able),opens=x=>S.board.behalf&&x.able,direct=theirs.filter(opens),others=theirs.filter(x=>!opens(x));
   return h('section',{key:'coverage',id:'kapsam'},h('h2',T('Henüz izin verilmemiş kanallar','Channels nobody has allowed yet')),
     h('p.hint',T('Bunlar için kimse izin vermedi, bu hâliyle Slack’te kalırlar. Özel kanallar yalnızca sen üyeysen veya bir üye kanal adlarını paylaştıysa görünür. Slack’te arşivlenmiş olanlar varsayılan olarak taşınmaz, istediklerini “Arşivdekileri göster” ile açıp tek tek ekleyebilirsin.','Nobody gave permission for these, so they would stay in Slack. Private channels only appear if you are a member or a member shared their channel names. Those archived in Slack do not move by default. Use “Show archived ones” to add the ones you want.')),
+    theirs.length>0&&h('p.hint',T('Üyesi olmadığın bir özel kanal ancak bir üyesinin Slack erişimiyle okunabilir. Bu erişim hesap bağlayınca değil, bir kanala izin verince veya sohbet aktarımı başlatınca saklanır.','A private channel you are not in can only be read with the Slack access of a member. That access is not stored when somebody connects, but when they allow a channel or start moving conversations.')),
+    !S.board.behalf&&able.length>0&&h('p.hint',T('Bu kanalların '+num(able.length)+' tanesinde bağlı bir üyenin erişimi kayıtlı. Bağlı üyeler adına izin verirsen bunları sen başlatabilirsin. ','For '+some(able.length,'channel')+' the access of a connected member is stored. If you allow on behalf of connected members, you can start '+(able.length===1?'it':'them')+' yourself. '),link(T('Bağlı üyeler adına izin ver','Allow on behalf of connected members'),answerForAll,{key:'cover-behalf'})),
     !c?h('p.quiet',T('Kanallar karşılaştırılıyor…','Comparing channels…')):[
       h('div.tools',search('cover',T('Kanal ara','Search channels')),old>0&&tick(T('Arşivdekileri göster ('+num(old)+')','Show archived ones ('+num(old)+')'),!!S.find.archived,v=>{S.find.archived=v;draw()}),link(T('Yenile','Reload'),loadCoverage,{key:'reload-coverage'})),
-      mine.length>1&&h('div.bulk',btn(T(num(mine.length)+' kanala kendi hesabımla izin ver','Allow '+num(mine.length)+' channels with my account'),()=>allow(mine),{key:'cover-all'})),
+      (mine.length>1||direct.length>1||others.length>1)&&h('div.bulk',
+        direct.length>1&&btn(T(num(direct.length)+' kanala üyeleri adına izin ver','Allow '+num(direct.length)+' channels on behalf of their members'),()=>openFor(direct),{kind:'main',key:'cover-direct'}),
+        mine.length>1&&btn(T(num(mine.length)+' kanala kendi hesabımla izin ver','Allow '+num(mine.length)+' channels with my account'),()=>allow(mine),{key:'cover-all'}),
+        others.length>1&&btn(T(num(others.length)+' kanalı üyelerinden iste','Ask the members of '+num(others.length)+' channels'),()=>openFor(others),{key:'cover-ask'})),
       h('ul.rows',seen.slice(0,300).map((x,i)=>h('li',{key:x.source.entry.id,'data-s':'out',css:{'--i':String(i)}},mark('out'),
-        h('div',h('strong',x.label,x.private&&icon(icons.lock)),h('span',[x.archived&&T('Slack’te arşivlenmiş','Archived in Slack'),x.twin&&T('ClickUp’ta aynı adlı bir kanal var','ClickUp has a channel of the same name'),x.shared&&T('Başka bir şirketle paylaşılıyor','Shared with another company'),x.contacts.length>0&&T('Üyesi: ','Member: ')+list(x.contacts)].filter(Boolean).join('. '))),
+        h('div',h('strong',x.label,x.private&&icon(icons.lock)),h('span',[x.archived&&T('Slack’te arşivlenmiş','Archived in Slack'),x.twin&&T('ClickUp’ta aynı adlı bir kanal var','ClickUp has a channel of the same name'),x.shared&&T('Başka bir şirketle paylaşılıyor','Shared with another company'),x.contacts.length>0&&T('Üyesi: ','Member: ')+list(x.contacts),!x.mine&&x.able&&T('Bir üyesinin Slack erişimi kayıtlı','The Slack access of a member is stored')].filter(Boolean).join('. '))),
         h('div.acts',x.mine?link(x.archived?T('Ekle','Add'):T('İzin ver','Allow'),()=>allow([x]),{key:'cover-'+x.source.entry.id})
-          :x.archived?btn(T('Ekle','Add'),()=>add(x),{key:'add-'+x.source.entry.id}):btn(T('İstek metnini kopyala','Copy a request'),()=>copy(wanted(x),T('İstek metni kopyalandı','Request copied')),{key:'askfor-'+x.source.entry.id}))))),
+          :btn(opens(x)?T('Üyesi adına izin ver','Allow on a member’s behalf'):askText(),()=>openFor([x]),{key:'open-'+x.source.entry.id}))))),
       !seen.length&&h('p.quiet',c.length?noChannel():T('Bildiğimiz bütün kanallar kapsamda.','Every channel we know of is covered.'))]);
 }
 
@@ -4341,7 +4446,7 @@ async function showIssues(m){
 
 // ── People and records (migration owner) ───────────────────────────────────
 async function loadPeople(){S.people=(await patient('people')).people;S.peopleAt=now();draw()}
-const missing=p=>[!p.click&&T('ClickUp hesabını aç.','Set up your ClickUp account.'),!p.login&&connectBoth(),p.needs.length>0&&(S.board.behalf&&!p.dm?oneStep():T('Şu kanallara izin ver: ','Allow these channels: ')+p.needs.join(', ')+'.'),
+const missing=p=>[!p.click&&T('ClickUp hesabını aç.','Set up your ClickUp account.'),!p.login&&connectBoth(),p.needs.length>0&&(S.board.behalf&&!p.dm&&!p.reads.length?oneStep():T('Şu kanallara izin ver: ','Allow these channels: ')+p.needs.join(', ')+'.'),
   !p.dm&&!(S.board.behalf&&p.needs.length)&&T('İstersen “İzinler” sekmesinden DM izni ver, sohbet arkadaşların beklemesin.','If you like, give the DM permission under “Permissions”, so that nobody has to wait for you.'),!p.dms&&moveTalks()].filter(Boolean);
 // While the owner allows channels on behalf of connected members, this one permission is enough for all of them.
 const oneStep=()=>T('DM izni ver, kanallarda yazdıkların da onunla taşınır. Kutusu bağlanırken seçili gelir, bağlıysan “İzinler” sekmesindedir.','Give the DM permission, which also moves what you wrote in channels. Its box is ticked when you connect. If you are connected, it is under “Permissions”.');
@@ -4588,7 +4693,7 @@ async function refresh(me){
 function take(b){
   if(S.board&&b.now<S.board.now)return;   // an older answer that arrived late
   if(b.full)fullAt=Date.now();
-  else{const old=new Map((S.board?.channels||[]).map(m=>[m.id,m]));for(const m of b.channels){const {authors=[],recent=[]}=old.get(m.id)||{};Object.assign(m,{authors,recent})}}
+  else{const old=new Map((S.board?.channels||[]).map(m=>[m.id,m]));for(const m of b.channels){const {authors=[],recent=[],members=[]}=old.get(m.id)||{};Object.assign(m,{authors,recent,members})}}
   for(const m of b.dms)if(m.kind==='self')m.label=ownNotes();
   S.board=b;S.drift=b.now-Math.floor(Date.now()/1000);S.fault='';draw();
 }
@@ -4740,13 +4845,14 @@ async function act(env,s,input,ctx){
       const all=await listChannels(s),on=isAdmin?null:await listed(db,space),open=all.filter(c=>isAdmin||!c.archived||on.has(c.id));
       return {sources:await signEntries(s,open),kept:all.length-open.length};
     }
-    // For a private channel the administrator is not in. It appears to its members from now on.
+    // For a private channel the administrator is not in. Its members find it on their pages from now on. When the owner adds it
+    // while channels are allowed on behalf of connected members, the access of one of them may open it right away.
     case 'add':{
       check(isAdmin,T('Yönetici yetkisi gerekli.','Administrator rights are needed.'));
       const entry=await verifiedEntry(s,input.source);
-      check(entry.channel===true&&entry.archived===true,T('Bir kanal seç.','Choose a channel.'));
-      const mv=await ensureMove(db,{space,kind:'channel',source:entry.id,label:entry.label,priv:Number(entry.private),opts:{archived:true}});
-      await audit(db,space,s.uid,J`${entry.label} · ${T('Arşivdeki kanal listeye eklendi','Archived channel added to the list')}`,mv.id);
+      check(entry.channel===true&&(entry.archived===true||isOwner&&entry.private===true),T('Bir kanal seç.','Choose a channel.'));
+      const mv=await ensureMove(db,{space,kind:'channel',source:entry.id,label:entry.label,priv:Number(entry.private),opts:{...(entry.archived?{archived:true}:{}),...(isOwner&&entry.private?{open:true}:{})}});
+      await audit(db,space,s.uid,J`${entry.label} · ${entry.archived?T('Arşivdeki kanal listeye eklendi','Archived channel added to the list'):T('Kanal üyeleri adına listeye eklendi','Added to the list on behalf of its members')}`,mv.id);
       return {ok:true};
     }
     case 'grant':{
@@ -4784,7 +4890,12 @@ async function act(env,s,input,ctx){
       await purge(db);
       return {ok:true};
     }
-    case 'shareIndex':check(input.approved===true,shareFirst);return shareIndex(env,s);
+    case 'shareIndex':{
+      check(input.approved===true,shareFirst);
+      const shared=await shareIndex(env,s);
+      await wakeFor(db,space,s.uid);
+      return shared;
+    }
     case 'dropIndex':check(input.approved===true,shareFirst);await db.prepare('DELETE FROM mc_index WHERE space=? AND actor=?').bind(space,s.uid).run();return {ok:true};
     case 'listDMs':return listDMs(env,s,input.batch);
     case 'moveDMs':return moveDMs(env,s,input);

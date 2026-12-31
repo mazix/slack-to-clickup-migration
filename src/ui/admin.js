@@ -23,6 +23,12 @@ function askAuthors(moves){
   const by=waitingAuthors(moves);
   return copy([...by].map(([who,labels])=>who+': '+labels.join(', ')).join('\n')+'\n\n'+reminder('',[S.board.behalf?connectBoth()+' '+oneStep():T('“Genel bakış” sekmesinde senden istenen kanal izinlerini ver.','Allow the channels you are asked for under “Overview”.')]),T(num(by.size)+' kişilik hatırlatma kopyalandı','Reminder for '+people(by.size)+' copied'));
 }
+// For channels that any one of their members can open: who they are, as far as the shared lists tell.
+function askMembers(rows){
+  const by=new Map();
+  for(const [name,mails] of rows)for(const who of mails)by.set(who,[...(by.get(who)||[]),name]);
+  return copy([...by].map(([who,labels])=>who+': '+labels.join(', ')).join('\n')+'\n\n'+reminder('',[T('“Genel bakış” sekmesinde adının yanındaki kanallara izin ver. Bir kanala tek kişinin izin vermesi yeterli.','Allow the channels next to your name under “Overview”. One person per channel is enough.')]),T(num(by.size)+' kişilik hatırlatma kopyalandı','Reminder for '+people(by.size)+' copied'));
+}
 const people=n=>num(n)+(n===1?' person':' people');
 // What both sides have. Two bars of about the same length say that a channel was probably moved before.
 const inSlack=m=>m.stats.total-(m.stats.why?.['skip:system']||0),fullDay=format({day:'numeric',month:'short',year:'numeric'}),stretch=t=>[...new Set([t.first,t.last].map(fullDay))].join(' – ');
@@ -111,7 +117,7 @@ async function answerForAll(){
     off.length>0&&h('p',T('Süren izni olmayan şu kişileri kapsamaz: ','Not covered, because they have no valid permission: '),h('b',list(off,14))),
     no.length>0&&h('p',T('Reddettikleri kanallarda şu kişiler yine beklenir: ','Still waited for in the channels they refused: '),h('b',list(no,14))),
     h('ul.terms',
-      h('li',T('Bir kanalın okunabilmesi için en az bir üyesinin kendi izni yine gerekir.','To be read, a channel still needs the permission of at least one of its members.')),
+      h('li',T('Kimsenin izin vermediği özel kanalları da listeye ekleyebilirsin. Bağlı bir üyesinin kayıtlı Slack erişimi varsa kanal onunla okunur.','You can also add private channels nobody has allowed. If the Slack access of a connected member is stored, the channel is read with it.')),
       h('li',T('Yeni kanallar ve sonradan bağlananlar için de geçerlidir. Bir kanalı ayrıntılarından hariç tutabilirsin.','It also counts for new channels and for people who connect later. You can leave out single channels in their details.')),
       h('li',T('Herkes, adına izin verilen kanalları “İzinler” sekmesinde görür ve istemediğini reddedebilir.','Everyone sees the channels allowed on their behalf under “Permissions” and can refuse any of them.')),
       h('li',T('Kimsenin izni uzamaz. Her izin, verildiği günden 7 gün sonra biter.','Nobody’s permission gets longer. Each one ends 7 days after it was given.'))),
@@ -173,9 +179,11 @@ function nextStep(m){
   if(m.code==='target')return btn(pickText(),()=>pickTarget(m),key('target'));
   if(m.code==='guests')return btn(T('Onayla','Approve'),()=>setOption(m,'guests',true),key('guests'));
   if(m.code==='breaker'&&S.me.owner)return btn(T('Nedenleri gör','See the reasons'),()=>showIssues(m),key('issues'));
-  if(locked(m))return btn(T('Kanala izin ver','Allow channel'),()=>renew(m),key('renew'));
+  if(m.code==='reader'&&m.opts.open&&m.members.length&&!openToMe(m))return btn(T('Hatırlatmayı kopyala','Copy reminder'),()=>askMembers([[m.label,m.members]]),key('ask'));
+  if(locked(m))return btn(T('Kanala izin ver','Allow channel'),()=>allowOrAsk(m),key('renew'));
   return go(T('Yeniden dene','Try again'));
 }
+const askText=()=>T('Üyelerinden iste','Ask its members');
 const locked=m=>m.code==='reader'||m.code==='archive';   // waits for any one member, not for a certain author
 const openToMe=m=>locked(m)&&(!m.priv||S.board.needs.some(n=>n.entry.id===m.source));   // a private one may belong to others
 const groups={'':()=>true,act:m=>['stop','look'].includes(m.phase.key),wait:m=>m.phase.key==='wait',ready:m=>m.phase.key==='ready',move:m=>['move','scan','paused'].includes(m.phase.key),done:m=>['done','look'].includes(m.phase.key),held:m=>m.phase.key==='held',out:m=>m.phase.key==='out'};
@@ -203,6 +211,7 @@ function channelMore(m){
     facts(...both,[T('Taşınan','Moved'),messages(s.ok)],[T('Sırada','To go'),messages(s.left)],[T('Atlanan','Skipped'),T(num(s.skip)+' kayıt',some(s.skip,'record'))],[T('Kontrol bekleyen','To check'),messages(s.fix)],
       [T('ClickUp hedefi','Target in ClickUp'),lost?T('Silinmiş','Deleted'):goesTo(m)],s.archived&&[T('Slack’teki durumu','State in Slack'),T('Arşivlenmiş','Archived')],m.started&&[T('Başladı','Started'),when(m.started)],m.finished&&k==='done'&&[T('Bitti','Finished'),when(m.finished)]),
     latest(m),
+    m.members.length>0&&h('p.hint',T('Bildiğimiz üyeleri: ','Members we know of: ')+list(m.members,12)+'.'),
     why&&h('p.hint',T('Ayrıntı: ','Details: ')+why+'.'),
     forOwner(m)&&h('p.hint',T('Buna geçiş sorumlusu karar verir.','This is for the migration owner to decide.')),
     m.authors.length>0&&h('div.authors',h('b',T('Mesajı sırada olanlar','Authors with messages to go')),h('ul',m.authors.slice(0,60).map(a=>h('li',{key:a.name+a.state,'data-a':a.state},face(a.name,['ok','lent'].includes(a.state)),h('div',h('b',a.name),h('span',states[a.state]+(a.state==='wait'&&k!=='held'&&{on:T(', hesabı bağlı',', connected'),no:T(', reddetti',', refused')}[a.tie]||''))),h('span',messages(a.n))))),
@@ -245,25 +254,50 @@ function channelsView(){
       !seen.length&&h('p.quiet',all.length?noChannel():T('Henüz izin verilmiş kanal yok. İlk izni İzinler sekmesinden sen de verebilirsin.','No channel has been allowed yet. You can give the first permission yourself under Permissions.'))),
     S.me.owner?uncovered():!S.board.ownerSet&&notice('warn',T('Kişi listesi, kayıtlar ve kapsam görünümü kapalı. Worker’da MIGRATION_OWNER değişkenine tek bir yönetici e-postası yaz.','The list of people, the activity log and the coverage view are turned off. Set MIGRATION_OWNER in the Worker to the email address of one administrator.'))];
 }
+// Private channels the owner is not in. Their members find the request on their pages, and one of them is enough. While channels
+// are allowed on behalf of connected members, those with the stored access of a member are read right away.
+async function openFor(rows){
+  const n=rows.length,direct=rows.filter(x=>S.board.behalf&&x.able),others=rows.filter(x=>!direct.includes(x)),names=x=>h('b',list(x.map(x=>x.label),14));
+  if(!await ask({title:direct.length===n?n===1?T(rows[0].label+' kanalına üyesi adına izin ver','Allow '+rows[0].label+' on a member’s behalf'):T(num(n)+' kanala üyeleri adına izin ver','Allow '+some(n,'channel')+' on behalf of their members'):n===1?T(rows[0].label+' kanalını üyelerinden iste','Ask the members of '+rows[0].label):T(num(n)+' kanalı üyelerinden iste','Ask the members of '+some(n,'channel')),
+    ok:others.length?T('İste, hatırlatmayı kopyala','Ask and copy a reminder'):T('Onlar adına izin ver','Allow on their behalf'),body:()=>[
+    direct.length>0&&h('p',T('Hesabını bağlamış bir üyesinin kayıtlı Slack erişimiyle okunur. Tarama bitince yukarıdaki listeden başlatabilirsin: ','Read with the stored Slack access of a connected member. When the scan is finished, you can start the transfer in the list above: '),names(direct)),
+    others.length>0&&h('p',T('Üyelerinin “Genel bakış” sekmesinde izin isteği olarak çıkar. Birinin izin vermesi yeterli: ','Its members find the request under “Overview”. The permission of one of them is enough: '),names(others)),
+    h('ul.terms',
+      h('li',T('İçeriklerini sen görmezsin. ClickUp’ta da yalnızca kanalın üyeleri görür.','You do not see what is in them. In ClickUp, too, only the members of a channel can see it.')),
+      direct.length>0&&h('li',T('Erişimi kullanılan üye bunu “İzinler” sekmesinde görür ve reddedebilir. O zaman başka bir bağlı üyenin erişimi denenir.','The member whose access is used sees this under “Permissions” and can refuse it. Then the access of another connected member is tried.')),
+      rows.some(x=>x.archived)&&h('li',T('Slack’te arşivlenmiş olanlar da sen eklediğin için taşınır.','Channels that are archived in Slack move as well, because you add them.')))]}))return;
+  const added=await each(rows,x=>api('add',{source:x.source}),x=>x.label,done=>T(num(done)+' kanal listeye eklendi',some(done,'channel')+' added to the list'),T('Listeye eklendi','Added to the list'));
+  const asked=others.filter(x=>added.includes(x));
+  if(asked.length)await askMembers(asked.map(x=>[x.label,x.contacts]));
+  await refresh();await loadCoverage();
+}
+// A channel on the list that no permission can read any more. The owner may not be in it either.
+async function allowOrAsk(m){
+  if(m.code!=='reader'||!m.priv||!S.me.owner||(await catalog()).some(x=>x.entry.id===m.source))return renew(m);
+  if(!await ask({title:T(m.label+' kanalını üyelerinden iste','Ask the members of '+m.label),ok:askText(),body:()=>[
+    h('p',T('Bu özel kanalın üyesi değilsin. İstek, üyelerinin “Genel bakış” sekmesinde çıkar, birinin izin vermesi yeterli.','You are not in this private channel. Its members find the request under “Overview”, and the permission of one of them is enough.')
+      +(S.board.behalf?T(' Bağlı bir üyesinin kayıtlı Slack erişimi varsa kanal beklemeden onunla okunur.',' If the Slack access of a connected member is stored, the channel is read with it right away.'):''))]}))return;
+  await op(m,'options',T('Üyelerinden istendi','Its members were asked'),{open:true})();
+}
 // Channels nobody has allowed yet: the ones that would be left behind.
 async function loadCoverage(){S.coverage=(await patient('coverage')).channels;draw()}
 function uncovered(){
-  const c=S.coverage,q=S.find.cover,seen=(c||[]).filter(x=>matches(x.label,q)&&(S.find.archived||!x.archived)),mine=seen.filter(x=>x.mine&&!x.archived),old=(c||[]).filter(x=>x.archived).length;
-  const wanted=x=>reminder('',[T('İzinler sekmesinde '+x.label+' kanalına izin ver.','Allow the channel '+x.label+' under “Permissions”.')]),allow=async rows=>{await allowChannels(rows.map(x=>x.source));await loadCoverage()};
-  // Members of an archived channel can only allow it once it is on the list.
-  const add=async x=>{
-    if(!await ask({title:T(x.label+' eklensin mi?','Add '+x.label+'?'),ok:T('Ekle, istek metnini kopyala','Add and copy a request'),body:()=>[h('p',T('Bu özel kanalın üyesi değilsin, okunabilmesi için bir üyesinin izin vermesi gerekiyor. Eklediğinde kanal, üyelerinin “İzinler” sekmesinde görünür.','You are not in this private channel, so one of its members has to allow it. Once you add it, its members find it under “Permissions”.')),h('p.names',T('Üyesi: ','Member: ')+x.contacts.join(', '))]}))return;
-    await api('add',{source:x.source});await copy(wanted(x),T('Eklendi, istek metni kopyalandı','Added, request copied'));await refresh();await loadCoverage();
-  };
+  const c=S.coverage,q=S.find.cover,seen=(c||[]).filter(x=>matches(x.label,q)&&(S.find.archived||!x.archived)),usual=seen.filter(x=>!x.archived),mine=usual.filter(x=>x.mine),old=(c||[]).filter(x=>x.archived).length;
+  const allow=async rows=>{await allowChannels(rows.map(x=>x.source));await loadCoverage()},theirs=usual.filter(x=>!x.mine),able=theirs.filter(x=>x.able),opens=x=>S.board.behalf&&x.able,direct=theirs.filter(opens),others=theirs.filter(x=>!opens(x));
   return h('section',{key:'coverage',id:'kapsam'},h('h2',T('Henüz izin verilmemiş kanallar','Channels nobody has allowed yet')),
     h('p.hint',T('Bunlar için kimse izin vermedi, bu hâliyle Slack’te kalırlar. Özel kanallar yalnızca sen üyeysen veya bir üye kanal adlarını paylaştıysa görünür. Slack’te arşivlenmiş olanlar varsayılan olarak taşınmaz, istediklerini “Arşivdekileri göster” ile açıp tek tek ekleyebilirsin.','Nobody gave permission for these, so they would stay in Slack. Private channels only appear if you are a member or a member shared their channel names. Those archived in Slack do not move by default. Use “Show archived ones” to add the ones you want.')),
+    theirs.length>0&&h('p.hint',T('Üyesi olmadığın bir özel kanal ancak bir üyesinin Slack erişimiyle okunabilir. Bu erişim hesap bağlayınca değil, bir kanala izin verince veya sohbet aktarımı başlatınca saklanır.','A private channel you are not in can only be read with the Slack access of a member. That access is not stored when somebody connects, but when they allow a channel or start moving conversations.')),
+    !S.board.behalf&&able.length>0&&h('p.hint',T('Bu kanalların '+num(able.length)+' tanesinde bağlı bir üyenin erişimi kayıtlı. Bağlı üyeler adına izin verirsen bunları sen başlatabilirsin. ','For '+some(able.length,'channel')+' the access of a connected member is stored. If you allow on behalf of connected members, you can start '+(able.length===1?'it':'them')+' yourself. '),link(T('Bağlı üyeler adına izin ver','Allow on behalf of connected members'),answerForAll,{key:'cover-behalf'})),
     !c?h('p.quiet',T('Kanallar karşılaştırılıyor…','Comparing channels…')):[
       h('div.tools',search('cover',T('Kanal ara','Search channels')),old>0&&tick(T('Arşivdekileri göster ('+num(old)+')','Show archived ones ('+num(old)+')'),!!S.find.archived,v=>{S.find.archived=v;draw()}),link(T('Yenile','Reload'),loadCoverage,{key:'reload-coverage'})),
-      mine.length>1&&h('div.bulk',btn(T(num(mine.length)+' kanala kendi hesabımla izin ver','Allow '+num(mine.length)+' channels with my account'),()=>allow(mine),{key:'cover-all'})),
+      (mine.length>1||direct.length>1||others.length>1)&&h('div.bulk',
+        direct.length>1&&btn(T(num(direct.length)+' kanala üyeleri adına izin ver','Allow '+num(direct.length)+' channels on behalf of their members'),()=>openFor(direct),{kind:'main',key:'cover-direct'}),
+        mine.length>1&&btn(T(num(mine.length)+' kanala kendi hesabımla izin ver','Allow '+num(mine.length)+' channels with my account'),()=>allow(mine),{key:'cover-all'}),
+        others.length>1&&btn(T(num(others.length)+' kanalı üyelerinden iste','Ask the members of '+num(others.length)+' channels'),()=>openFor(others),{key:'cover-ask'})),
       h('ul.rows',seen.slice(0,300).map((x,i)=>h('li',{key:x.source.entry.id,'data-s':'out',css:{'--i':String(i)}},mark('out'),
-        h('div',h('strong',x.label,x.private&&icon(icons.lock)),h('span',[x.archived&&T('Slack’te arşivlenmiş','Archived in Slack'),x.twin&&T('ClickUp’ta aynı adlı bir kanal var','ClickUp has a channel of the same name'),x.shared&&T('Başka bir şirketle paylaşılıyor','Shared with another company'),x.contacts.length>0&&T('Üyesi: ','Member: ')+list(x.contacts)].filter(Boolean).join('. '))),
+        h('div',h('strong',x.label,x.private&&icon(icons.lock)),h('span',[x.archived&&T('Slack’te arşivlenmiş','Archived in Slack'),x.twin&&T('ClickUp’ta aynı adlı bir kanal var','ClickUp has a channel of the same name'),x.shared&&T('Başka bir şirketle paylaşılıyor','Shared with another company'),x.contacts.length>0&&T('Üyesi: ','Member: ')+list(x.contacts),!x.mine&&x.able&&T('Bir üyesinin Slack erişimi kayıtlı','The Slack access of a member is stored')].filter(Boolean).join('. '))),
         h('div.acts',x.mine?link(x.archived?T('Ekle','Add'):T('İzin ver','Allow'),()=>allow([x]),{key:'cover-'+x.source.entry.id})
-          :x.archived?btn(T('Ekle','Add'),()=>add(x),{key:'add-'+x.source.entry.id}):btn(T('İstek metnini kopyala','Copy a request'),()=>copy(wanted(x),T('İstek metni kopyalandı','Request copied')),{key:'askfor-'+x.source.entry.id}))))),
+          :btn(opens(x)?T('Üyesi adına izin ver','Allow on a member’s behalf'):askText(),()=>openFor([x]),{key:'open-'+x.source.entry.id}))))),
       !seen.length&&h('p.quiet',c.length?noChannel():T('Bildiğimiz bütün kanallar kapsamda.','Every channel we know of is covered.'))]);
 }
 
@@ -296,7 +330,7 @@ async function showIssues(m){
 
 // ── People and records (migration owner) ───────────────────────────────────
 async function loadPeople(){S.people=(await patient('people')).people;S.peopleAt=now();draw()}
-const missing=p=>[!p.click&&T('ClickUp hesabını aç.','Set up your ClickUp account.'),!p.login&&connectBoth(),p.needs.length>0&&(S.board.behalf&&!p.dm?oneStep():T('Şu kanallara izin ver: ','Allow these channels: ')+p.needs.join(', ')+'.'),
+const missing=p=>[!p.click&&T('ClickUp hesabını aç.','Set up your ClickUp account.'),!p.login&&connectBoth(),p.needs.length>0&&(S.board.behalf&&!p.dm&&!p.reads.length?oneStep():T('Şu kanallara izin ver: ','Allow these channels: ')+p.needs.join(', ')+'.'),
   !p.dm&&!(S.board.behalf&&p.needs.length)&&T('İstersen “İzinler” sekmesinden DM izni ver, sohbet arkadaşların beklemesin.','If you like, give the DM permission under “Permissions”, so that nobody has to wait for you.'),!p.dms&&moveTalks()].filter(Boolean);
 // While the owner allows channels on behalf of connected members, this one permission is enough for all of them.
 const oneStep=()=>T('DM izni ver, kanallarda yazdıkların da onunla taşınır. Kutusu bağlanırken seçili gelir, bağlıysan “İzinler” sekmesindedir.','Give the DM permission, which also moves what you wrote in channels. Its box is ticked when you connect. If you are connected, it is under “Permissions”.');

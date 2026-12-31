@@ -150,7 +150,7 @@ test('channels that only have permissions under earlier terms say so, and everyo
   await ui.go('kanallar');await ui.click(/^3 kanala izin ver$/);await ui.click(/^İzin ver$/,'box');assert.match(ui.text('toasts'),/3 kanala izin verildi/);
   await w.cron(1);await ui.advance(20000);assert.deepEqual(['#genel','#satış','#gizli'].map(l=>w.move(l).code),['ready','ready','ready']);assert.equal(w.move('#satış').stats.left,3);
   assert.match(ui.text(),/#ekipBu kanalın izni eski koşullarla verilmiş, onaydan sonra yazılanları kapsamıyor\. Bir üye iznini yenileyince sürer\./);assert.equal(ui.find('button',/kanala izin ver$/).length,0);
-  await ui.click(/^Kanala izin ver$/);assert.equal(ui.el('box').open,false);assert.match(ui.text('toasts'),/#ekip kanalına erişimin yok\. Bir üyesinin izin vermesi gerekiyor/);
+  await ui.click(/^Kanala izin ver$/);assert.match(ui.text('box'),/#ekip kanalını üyelerinden iste.*üyesi değilsin/);await ui.click(/^Vazgeç$/,'box');
   // The owner sees who can help, and Baran is asked on his own page.
   await ui.go('kisiler');const row=ui.find('tr',/Baran Koç/)[0];assert.match(row.textContent,/2 kanal bekliyor/);row.all().find(n=>n.tag==='button'&&n.textContent==='Hatırlat').fire('click');await ui.settle();assert.match(ui.copied.at(-1),/Şu kanallara izin ver: #ekip, #plan\./);
   const his=await visit(b);assert.match(his.text(),/2 kanal senin iznini bekliyor: #ekip, #plan/);await his.go('izinler');assert.match(his.text(),/#ekipKanalın okunması için senin veya başka bir üyesinin izni gerekiyor/);

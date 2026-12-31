@@ -73,13 +73,14 @@ async function act(env,s,input,ctx){
       const all=await listChannels(s),on=isAdmin?null:await listed(db,space),open=all.filter(c=>isAdmin||!c.archived||on.has(c.id));
       return {sources:await signEntries(s,open),kept:all.length-open.length};
     }
-    // For a private channel the administrator is not in. It appears to its members from now on.
+    // For a private channel the administrator is not in. Its members find it on their pages from now on. When the owner adds it
+    // while channels are allowed on behalf of connected members, the access of one of them may open it right away.
     case 'add':{
       check(isAdmin,T('Yönetici yetkisi gerekli.','Administrator rights are needed.'));
       const entry=await verifiedEntry(s,input.source);
-      check(entry.channel===true&&entry.archived===true,T('Bir kanal seç.','Choose a channel.'));
-      const mv=await ensureMove(db,{space,kind:'channel',source:entry.id,label:entry.label,priv:Number(entry.private),opts:{archived:true}});
-      await audit(db,space,s.uid,J`${entry.label} · ${T('Arşivdeki kanal listeye eklendi','Archived channel added to the list')}`,mv.id);
+      check(entry.channel===true&&(entry.archived===true||isOwner&&entry.private===true),T('Bir kanal seç.','Choose a channel.'));
+      const mv=await ensureMove(db,{space,kind:'channel',source:entry.id,label:entry.label,priv:Number(entry.private),opts:{...(entry.archived?{archived:true}:{}),...(isOwner&&entry.private?{open:true}:{})}});
+      await audit(db,space,s.uid,J`${entry.label} · ${entry.archived?T('Arşivdeki kanal listeye eklendi','Archived channel added to the list'):T('Kanal üyeleri adına listeye eklendi','Added to the list on behalf of its members')}`,mv.id);
       return {ok:true};
     }
     case 'grant':{
@@ -117,7 +118,12 @@ async function act(env,s,input,ctx){
       await purge(db);
       return {ok:true};
     }
-    case 'shareIndex':check(input.approved===true,shareFirst);return shareIndex(env,s);
+    case 'shareIndex':{
+      check(input.approved===true,shareFirst);
+      const shared=await shareIndex(env,s);
+      await wakeFor(db,space,s.uid);
+      return shared;
+    }
     case 'dropIndex':check(input.approved===true,shareFirst);await db.prepare('DELETE FROM mc_index WHERE space=? AND actor=?').bind(space,s.uid).run();return {ok:true};
     case 'listDMs':return listDMs(env,s,input.batch);
     case 'moveDMs':return moveDMs(env,s,input);

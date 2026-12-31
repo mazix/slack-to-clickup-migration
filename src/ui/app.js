@@ -184,7 +184,7 @@ async function refresh(me){
 function take(b){
   if(S.board&&b.now<S.board.now)return;   // an older answer that arrived late
   if(b.full)fullAt=Date.now();
-  else{const old=new Map((S.board?.channels||[]).map(m=>[m.id,m]));for(const m of b.channels){const {authors=[],recent=[]}=old.get(m.id)||{};Object.assign(m,{authors,recent})}}
+  else{const old=new Map((S.board?.channels||[]).map(m=>[m.id,m]));for(const m of b.channels){const {authors=[],recent=[],members=[]}=old.get(m.id)||{};Object.assign(m,{authors,recent,members})}}
   for(const m of b.dms)if(m.kind==='self')m.label=ownNotes();
   S.board=b;S.drift=b.now-Math.floor(Date.now()/1000);S.fault='';draw();
 }

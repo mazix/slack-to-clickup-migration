@@ -56,10 +56,13 @@ function startView(){
 }
 
 // ── Permissions ────────────────────────────────────────────────────────────
+// While the owner allows channels on behalf of connected members, stored Slack access can open other private channels as well.
+const alsoOpens=()=>answers()&&h('li',T('Geçiş sorumlusu, üyesi olduğun başka özel kanalları da bu erişimle taşıtabilir. Bunları “İzinler” sekmesinde görür ve reddedebilirsin.','The migration owner may have other private channels you are in moved with this access as well. You see them under “Permissions” and can refuse them.'));
 const channelTerms=()=>h('ul.terms',
   h('li',seven()),
   h('li',T('Kanalın geçmişi ve izin süresince yazılan yeni mesajlar senin Slack erişiminle okunur.','The channel’s history and new messages written during that time are read with your Slack access.')),
   h('li',T('Yazdıkların senin ClickUp hesabından gider. Ayrılan veya giriş yapamayan yazarların mesajları, adları ve tarihleriyle senin hesabından gönderilebilir.','What you wrote is sent from your ClickUp account. Messages of authors who left or cannot sign in may be sent from your account, with their name and date.')),
+  alsoOpens(),
   h('li',T('Aynı adda bir ClickUp kanalı yoksa, aynı gizlilikte ve aynı üyelerle senin hesabınla açılır.','If ClickUp has no channel with the same name, one is created with your account, with the same visibility and the same members.')),
   h('li',T('Erişimin süre bitene kadar şifreli saklanır. Mesaj metni kaydedilmez. Yöneticiler yalnızca kanal adını, yazar adlarını, ilerlemeyi ve son 5 mesajın kimden, ne zaman geldiğini görür.','Your access is stored encrypted until the permission ends. Message text is not stored. Administrators only see the channel name, the authors’ names, the progress, and who sent the last 5 messages and when.')));
 const allowText=n=>T(num(n)+' kanala izin ver','Allow '+some(n,'channel'));
@@ -74,12 +77,13 @@ async function allowChannels(sources){
   await refresh();
   if(S.me.owner&&S.coverage)loadCoverage().catch(()=>{});
 }
-// Runs one request per item and reports what worked and what did not, by name.
+// Runs one request per item and reports what worked and what did not, by name. Returns the ones that worked.
 async function each(items,act,name,many,single){
-  const failed=[];let done=0;
-  for(const x of items)try{await act(x);done++}catch(e){failed.push(h('li',{key:name(x)},h('b',name(x)),' ',e.message))}
-  if(done)toast(done===1&&single?single:many(done));
+  const failed=[],done=[];
+  for(const x of items)try{await act(x);done.push(x)}catch(e){failed.push(h('li',{key:name(x)},h('b',name(x)),' ',e.message))}
+  if(done.length)toast(done.length===1&&single?single:many(done.length));
   if(failed.length){S.box={title:T(num(failed.length)+' tanesi tamamlanamadı',num(failed.length)+' could not be completed'),body:()=>[h('ul.terms',failed)]};draw()}
+  return done;
 }
 const giveDM=()=>T('DM izni ver','Give DM permission'),stays=()=>T('Taşınmış mesajlar ClickUp’ta kalır.','Messages that have already been moved stay in ClickUp.');
 async function allowDM(){
@@ -161,7 +165,7 @@ const refuse=()=>T('Reddet','Refuse'),refuseAll=()=>T('Hepsini reddet','Refuse a
 const saidNo=n=>S.board.apart||S.board.grants.find(g=>g.source===n.entry.id)?.flag==='withdrawn';   // the latest comes first
 const askedFor=()=>S.board.needs.filter(n=>!saidNo(n));
 async function sayNo(x){
-  const [title,ok,text]=x?[T(x.label+' için izni reddet','Refuse the permission for '+x.label),refuse(),T('Bu kanalda yazdıkların senin hesabından gönderilmez. Geçiş sorumlusu da senin adına izin veremez. Fikrini değiştirirsen kendin izin verebilirsin.','What you wrote in this channel is not sent from your account, and the migration owner cannot allow it on your behalf. If you change your mind, you can allow it yourself.')]
+  const [title,ok,text]=x?[T(x.label+' için izni reddet','Refuse the permission for '+x.label),refuse(),T('Bu kanal senin Slack erişiminle okunmaz, yazdıkların senin hesabından gönderilmez. Geçiş sorumlusu da senin adına izin veremez. Fikrini değiştirirsen kendin izin verebilirsin.','This channel is not read with your Slack access, and what you wrote in it is not sent from your account. The migration owner cannot allow it on your behalf either. If you change your mind, you can allow it yourself.')]
     :[refuseAll(),refuseAll(),T('Geçiş sorumlusu senin adına hiçbir kanala izin veremez, sonradan eklenenlere de. Kanallar senin kendi iznini bekler.','The migration owner cannot allow any channel on your behalf, including ones that are added later. Channels wait for your own permission.')];
   if(!await ask({title,ok,body:()=>[h('p',text),h('p',T('Yöneticiler beklemeden taşımaya karar verirse mesajların, başında adın ve tarihiyle başka bir üyenin hesabından gider. ','If administrators decide not to wait, your messages are sent from another member’s account with your name and date. ')+stays())]}))return;
   await api('decline',x?{source:x.source}:{all:true});
@@ -169,11 +173,13 @@ async function sayNo(x){
 }
 function spokenBlock(){
   const {spoken,apart}=S.board;
-  if(!spoken.length&&!apart)return null;
+  if(!spoken.length&&!apart&&!answers())return null;
   return h('section',{key:'spoken',id:'adina'},h('h2',T('Senin adına izin verilen kanallar','Channels allowed on your behalf')),
     h('p.hint',apart?T('Bunu kapattın. Kanallar senin kendi iznini bekliyor.','You turned this off. Channels wait for your own permission.')
-      :T('Tek tek beklenmesin diye geçiş sorumlusu bu kanallara senin adına izin verdi. Yazdıkların senin ClickUp hesabından gider. İstemediğini reddedebilirsin.','So that nobody has to wait for single permissions, the migration owner allowed these channels on your behalf. What you wrote is sent from your ClickUp account. You can refuse any of them.')),
-    spoken.length>0&&h('ul.rows',spoken.map(x=>h('li',{key:x.source,'data-s':progressOf(x.move).key},mark(progressOf(x.move).key),h('div',h('strong',x.label),h('span',stateOf(x.move))),
+      :!spoken.length?T('Geçiş sorumlusu, bağlı üyeler adına kanallara izin veriyor. Şu anda senin adına izin verdiği kanal yok.','The migration owner allows channels on behalf of connected members. There is none for you at the moment.')
+      :T('Tek tek beklenmesin diye geçiş sorumlusu bu kanallara senin adına izin verdi. Yazdıkların senin ClickUp hesabından gider. İstemediğini reddedebilirsin.','So that nobody has to wait for single permissions, the migration owner allowed these channels on your behalf. What you wrote is sent from your ClickUp account. You can refuse any of them.')
+        +(spoken.some(x=>x.reads)?T(' Slack erişiminle okunan kanallarda, giriş yapamayan üyelerin mesajları da adları ve tarihleriyle senin hesabından gidebilir.',' In channels read with your Slack access, messages of members who cannot sign in may also be sent from your account, with their name and date.'):'')),
+    spoken.length>0&&h('ul.rows',spoken.map(x=>h('li',{key:x.source,'data-s':progressOf(x.move).key},mark(progressOf(x.move).key),h('div',h('strong',x.label),h('span',(x.reads?T('Slack erişiminle okunuyor. ','Read with your Slack access. '):'')+stateOf(x.move))),
       h('div.acts',link(refuse(),()=>sayNo(x),{key:'decline-'+x.source}))))),
     apart?btn(T('Yeniden aç','Turn it on again'),async()=>{await api('decline',{all:false});await refresh();toast(T('Yeniden açıldı','Turned on again'))},{key:'decline-off'})
       :link(refuseAll(),()=>sayNo(),{key:'decline-all'}));
@@ -183,9 +189,9 @@ function needsBlock(){
   const {needs,spoken}=S.board,open=askedFor();
   if(!needs.length)return null;
   return h('section.asked',{key:'needs'},h('h2',T('Senden izin bekleyen kanallar','Channels waiting for your permission')),
-    h('ul.rows',needs.map(n=>h('li',{key:n.entry.id,'data-s':saidNo(n)?'out':'wait'},mark(saidNo(n)?'out':'wait'),h('div',h('strong',n.entry.label),h('span',saidNo(n)?T('Buna izin vermiyorsun. Fikrini değiştirirsen izin verebilirsin.','You do not allow this one. You can still change your mind.'):n.n?T(num(n.n)+' mesajın bu izni bekliyor',num(n.n)+' of your messages '+(n.n===1?'needs':'need')+' this permission'):T('Kanalın okunması için senin veya başka bir üyesinin izni gerekiyor','The channel can be read once you or another member allow it again'))),
-      h('div.acts',n.n>0&&!saidNo(n)&&link(refuse(),()=>sayNo({source:n.entry.id,label:n.entry.label}),{key:'no-'+n.entry.id}),btn(T('İzin ver','Allow'),()=>allowChannels([n]),{key:'need-'+n.entry.id}))))),
-    open.length>1&&h('div.bulk',btn(T(num(open.length)+' kanalın hepsine izin ver','Allow all '+num(open.length)+' channels'),()=>allowChannels(open),{kind:'main',key:'need-all'}),!spoken.length&&link(refuseAll(),()=>sayNo(),{key:'no-all'})));
+    h('ul.rows',needs.map(n=>h('li',{key:n.entry.id,'data-s':saidNo(n)?'out':'wait'},mark(saidNo(n)?'out':'wait'),h('div',h('strong',n.entry.label),h('span',saidNo(n)?T('Buna izin vermiyorsun. Fikrini değiştirirsen izin verebilirsin.','You do not allow this one. You can still change your mind.'):n.n?T(num(n.n)+' mesajın bu izni bekliyor',num(n.n)+' of your messages '+(n.n===1?'needs':'need')+' this permission'):T('Kanalın okunması için senin veya başka bir üyesinin izni gerekiyor','The channel can be read once you or another member allow it'))),
+      h('div.acts',!saidNo(n)&&link(refuse(),()=>sayNo({source:n.entry.id,label:n.entry.label}),{key:'no-'+n.entry.id}),btn(T('İzin ver','Allow'),()=>allowChannels([n]),{key:'need-'+n.entry.id}))))),
+    open.length>1&&h('div.bulk',btn(T(num(open.length)+' kanalın hepsine izin ver','Allow all '+num(open.length)+' channels'),()=>allowChannels(open),{kind:'main',key:'need-all'}),!spoken.length&&!answers()&&link(refuseAll(),()=>sayNo(),{key:'no-all'})));
 }
 
 // ── Conversations ──────────────────────────────────────────────────────────
@@ -215,6 +221,7 @@ async function moveDMs(sources){
     h('ul.terms',
       h('li',T('Sohbetler arka planda taşınır, sayfayı kapatabilirsin.','Conversations are moved in the background. You can close this page.')),
       h('li',T('Slack ve ClickUp erişimin en çok 7 gün şifreli saklanır. İzinler sekmesinden istediğin an durdurabilirsin.','Your Slack and ClickUp access is stored encrypted for up to 7 days. You can stop at any time under Permissions.')),
+      alsoOpens(),
       h('li',T('Karşı tarafın mesajları, DM izni verdiyse kendi hesabından gider.','Messages of the other person are sent from their own account if they gave DM permission.')),
       h('li',T('ClickUp bildirim gönderebilir. Aktarım sürerken sohbet bildirimlerini sessize al.','ClickUp may send notifications. Mute chat notifications while the transfer runs.'))),
     waiting>0&&tick(T('İzin vermeyenlerin mesajlarını benim hesabımdan gönder','Send the messages of people without permission from my account'),f.archive,v=>{f.archive=v;draw()},

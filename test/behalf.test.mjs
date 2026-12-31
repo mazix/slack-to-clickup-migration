@@ -146,8 +146,8 @@ test('a no counts before the owner has answered for anybody',async()=>{
   await a.api('behalf',yes);await w.cron(2);assert.deepEqual([waits(w,'#ekip'),waits(w,'#proje'),waits(w,'#plan')],['Baran, Ece','Ece','Ece']);assert.deepEqual([await mine(b),await mine(c)],[[['#ekip'],['#plan','#proje']],[['#ekip','#plan','#proje'],[]]]);assert.equal(w.shown().filter(m=>/^U[23] /m.test(m.content)).length,0);
   await his.advance(70000);await press(his,/^#plan/,'Reddet');await his.click(/^Reddet$/,'box');assert.deepEqual(await mine(b),[['#ekip','#plan'],['#proje']]);
   await press(his,/^#ekip/,'İzin ver');await his.click(/^İzin ver$/,'box');await w.cron(1);assert.equal(waits(w,'#ekip'),'Ece');
-  // Whoever is only asked to open a channel for reading has nothing in it to refuse.
-  channel(w,'C4','sessiz',['U1']);await b.allow('#sessiz');w.db.exec("UPDATE mc_jobs SET expiry=1 WHERE label='#sessiz'");await w.cron(2);await his.advance(70000);assert.match(his.text(),/#sessizKanalın okunması için senin veya başka bir üyesinin izni gerekiyorİzin ver/);
+  // Whoever is only asked to open a channel for reading can refuse that, too.
+  channel(w,'C4','sessiz',['U1']);await b.allow('#sessiz');w.db.exec("UPDATE mc_jobs SET expiry=1 WHERE label='#sessiz'");await w.cron(2);await his.advance(70000);assert.match(his.text(),/#sessizKanalın okunması için senin veya başka bir üyesinin izni gerekiyorReddetİzin ver/);
 });
 
 test('the pages say it to the owner, to the person and to whoever connects next',async()=>{

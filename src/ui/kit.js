@@ -194,5 +194,5 @@ function dialog(){
     h('div.boxbody',box.body(box.form)),
     box.foot?h('div.boxfoot',box.foot(box.form)):box.ok&&h('div.boxfoot',box.other&&h('span',box.other()),
       h('button.btn',{type:'button',onclick:()=>closeBox()},T('Vazgeç','Cancel')),
-      h('button.btn.main',{type:'button',disabled:box.ready&&!box.ready(box.form),onclick:()=>closeBox(box.form)},box.ok))];
+      h('button.btn.main',{type:'button',disabled:box.ready&&!box.ready(box.form),onclick:()=>closeBox(box.form)},box.ok))].filter(Boolean);   // a dialog that only tells something has no buttons
 }
