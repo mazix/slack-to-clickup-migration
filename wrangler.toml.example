@@ -5,6 +5,7 @@ compatibility_date = "2025-12-01"
 [vars]
 APP_ORIGIN = "https://migration.example.org"
 ALLOWED_EMAIL_DOMAIN = "example.org"
+EMAIL_ALIASES = ""
 COMPANY_NAME = "Example"
 COMPANY_LOGO_URL = ""
 BRAND_COLOR = "#5941ce"

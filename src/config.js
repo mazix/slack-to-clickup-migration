@@ -3,11 +3,21 @@ import {check,mail,cleanName,htmlSafe,T} from './core.js';
 
 // Appearance is independent of the list of identities allowed into the workspace.
 export const defaults={"name": "Migration Center", "domain": "", "team": "", "workspace": "", "admins": "", "logo": "", "color": "#5941ce", "language": "tr"};
-export const version='3.2.0';
+export const version='3.7.0';
 export const companyDomain=env=>mail(env.ALLOWED_EMAIL_DOMAIN??defaults.domain);
 const matchesDomain=(email,domain)=>/^[^@\s]+@[^@\s]+$/.test(mail(email))&&mail(email).split('@')[1]===domain;
 export const allowed=(env,email)=>matchesDomain(email,companyDomain(env));
 export const colleague=(email,s)=>matchesDomain(email,mail(s.email).split('@')[1]);
+// Somebody who joined Slack with a private address goes by the company address that EMAIL_ALIASES gives for it:
+// "name@mail.example.com=name@example.org, …". It only says which ClickUp account is theirs. Signing in still takes both accounts.
+export function slackMail(env,email){
+  const own=mail(email);
+  for(const pair of String(env.EMAIL_ALIASES||'').split(/[,;\n]+/)){
+    const [from,to]=pair.split('=').map(mail);
+    if(from&&to&&from===own)return to;
+  }
+  return own;
+}
 export const spaces=env=>({team:env.SLACK_TEAM_ID??defaults.team,workspace:env.CLICKUP_WORKSPACE_ID??defaults.workspace});
 // The line above every moved message is read by the whole company, so it has one language. The interface follows each reader.
 export const messageLanguage=env=>String(env.MESSAGE_LANGUAGE||defaults.language).trim().toLowerCase()==='en'?'en':'tr';

@@ -45,7 +45,7 @@ export async function visit(client,language='tr-TR'){
   const location={origin:site,pathname:'/',get hash(){return hash&&'#'+hash},set hash(v){hash=String(v).replace(/^#/,'');changed()},assign(url){ui.redirect=url},reload(){ui.reloaded=true}};
   const page={location,localStorage:{getItem:k=>kept.get(k)??null,setItem:(k,v)=>{kept.set(k,String(v))}},document:{title:'Migration Center',hidden:false,documentElement:Object.assign(new Element('html'),{lang:''}),getElementById:ui.el,createElement:t=>new Element(t),createElementNS:(ns,t)=>new Element(t),createTextNode:t=>new Text(t),addEventListener(){}},
     fetch:async(url,o)=>{pending++;try{return await client.request(url,JSON.parse(o.body),{'Accept-Language':o.headers['Accept-Language']})}finally{pending--}},
-    navigator:{language,clipboard:{writeText:async t=>{copied.push(t)}}},addEventListener:(type,f)=>{if(type==='hashchange')changed=f},scrollTo(){},history:{replaceState(){}},
+    navigator:{language,clipboard:{writeText:async t=>{if(ui.noClipboard)throw Error('NotAllowedError');copied.push(t)}}},addEventListener:(type,f)=>{if(type==='hashchange')changed=f},scrollTo(){},history:{replaceState(){}},
     ResizeObserver:class{constructor(f){this.f=f}observe(){this.f()}},setTimeout:(f,ms=0)=>{timers.push({f,at:clock.t*1000+ms})},setInterval(){}};
   new Function(...Object.keys(page),'"use strict";'+script)(...Object.values(page));
   await ui.settle();

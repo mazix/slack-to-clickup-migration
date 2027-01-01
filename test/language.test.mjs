@@ -58,11 +58,11 @@ test('an English reader meets no Turkish on any page, in any dialog, or in anyth
   assert.equal(ui.lang,'en');assert.match(ui.text(),/We are moving from Slack to ClickUp/);clean(ui);await ui.click(/Connect Slack/);
   for(const [provider,code] of [['slack','U1'],['clickup','1']]){
     await c.request('/callback/'+provider+'?code='+code+'&state='+new URL(ui.redirect).searchParams.get('state'));ui=await visit(c,'en-US');clean(ui);
-    if(provider==='slack')await ui.click(/No, just connect/);
+    if(provider==='slack'){for(const box of [/^Give DM permission/,/^Share the names of my private channels/])await ui.check(box,false);await ui.click(/^Connect ClickUp$/)}
   }
   assert.match(ui.text(),/The migration has not started yet/);
   // Allowing channels, then everything an owner sees while they are scanned, wait and move
-  await ui.go('izinler');clean(ui);await ui.click(/Select all shown/);await ui.click(/^Allow 4 channels$/);assert.match(ui.text('box'),/lasts 7 days/);clean(ui,'box');await ui.click(/^Allow$/,'box');clean(ui);
+  await ui.go('izinler');clean(ui);await ui.click(/Select all shown/);assert.match(ui.text(),/3 channels selected/,'archived ones are only ticked by hand');await ui.check(/^#old/);await ui.click(/^Allow 4 channels$/);assert.match(ui.text('box'),/lasts 7 days.*archived in Slack\. Such channels do not move by default\. This way you add them/);clean(ui,'box');await ui.click(/^Allow$/,'box');clean(ui);
   await w.cron(1);await ui.advance(20000);await ui.go('ozet');clean(ui);await ui.click(/^Start/);clean(ui,'box');await ui.click(/Start transfer/,'box');clean(ui);
   await w.cron(2);await ui.advance(20000);await ui.advance(7000);clean(ui);assert.match(ui.text(),/No channel is left behind/);
   await ui.go('kanallar');clean(ui);for(const name of [/^#general/,/^#sales/,/^#secret/,/^#old/])await ui.click(name);clean(ui);

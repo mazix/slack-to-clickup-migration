@@ -56,6 +56,8 @@ test('a transfer that waited for permissions is noticed too, and may start over 
   const w=world(people());channel(w,'C1','genel',[say(1,'U1','bir'),say(2,'U1','iki')]);
   const {U1}=await start(w,['#genel'],['U1']);await w.cron(2);
   w.history.C1.push(say(3,'U2','üç'));await U1.op('#genel','sync');await w.cron(2);assert.deepEqual(state(w,'#genel'),['send','perm']);
+  // Taken out of the trash again, it is a stopped transfer that a person continues.
+  const gone=remove(w,'genel');await U1.api('lost');gone.back();await U1.api('lost');assert.deepEqual([...state(w,'#genel'),w.move('#genel').run],['send','',0]);await U1.op('#genel','start');await w.cron(1);assert.deepEqual(state(w,'#genel'),['send','perm']);
   for(const round of [2,3]){
     remove(w,'genel');await U1.api('lost');assert.deepEqual(state(w,'#genel'),[round===2?'send':'done','lost']);assert.equal(w.move('#genel').run,0);
     await U1.op('#genel','again');await w.cron(2);
@@ -137,7 +139,8 @@ test('permissions that ran out are asked for again, and the new round continues 
   const w=world(people());channel(w,'C1','genel',[say(1,'U1','bir'),say(2,'U2','iki')]);await start(w,['#genel']);await w.cron(2);
   remove(w,'genel');clock.t+=8*86400;await w.cron(1);
   const a=await w.client('U1').login(),b=await w.client('U2').login();await a.api('lost');assert.deepEqual(state(w,'#genel'),['done','lost'],'a public channel needs nobody’s permission to be looked for');
-  await a.op('#genel','again');await w.cron(2);assert.deepEqual(state(w,'#genel'),['scan','reader']);assert.match(w.move('#genel').flag,/yeniden izin vermeli/);
+  await a.op('#genel','again');await w.cron(2);assert.deepEqual(state(w,'#genel'),['scan','reader']);assert.match(w.move('#genel').flag,/Bir üyesi izin vermeli/);
+  assert.deepEqual((await b.api('board')).needs.map(n=>[n.entry.label,n.n]),[['#genel',0]],'everyone whose permission ran out can bring it back');
   await a.allow('#genel');await w.cron(2);assert.deepEqual(state(w,'#genel'),['send','perm']);assert.deepEqual((await b.api('board')).needs.map(n=>n.entry.label),['#genel']);
   await b.allow('#genel');await w.cron(2);assert.deepEqual(state(w,'#genel'),['done','']);assert.equal(w.shown().length,2);
 });
@@ -160,7 +163,7 @@ test('what was approved for the old channel does not hold for the next one',asyn
   // Other choices may be made before the decision. They start nothing by themselves and hold for the new round.
   await U1.op('#genel','options',{bots:true});await w.cron(1);assert.deepEqual(state(w,'#genel'),['done','lost']);
   await U1.op('#genel','again');await w.cron(2);
-  assert.deepEqual(state(w,'#genel'),['send','guests']);assert.equal(w.shown().length,0);assert.deepEqual(JSON.parse(w.move('#genel').opts),{guests:false,bots:true});
+  assert.deepEqual(state(w,'#genel'),['send','guests']);assert.equal(w.shown().length,0);assert.deepEqual(JSON.parse(w.move('#genel').opts),{guests:false,bots:true,archived:true,anyway:false});
   w.channels.chH.members=['1'];await w.cron(6);assert.deepEqual(w.shown().map(m=>m.content.split('\n')[1]),['şirket içi','Alarm']);
 });
 

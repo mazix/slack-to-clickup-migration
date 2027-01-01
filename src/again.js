@@ -1,14 +1,13 @@
 // Starting over. When the ClickUp channel of an earlier transfer was deleted, its receipts still say that every
 // message arrived. They are not removed: the conversation gets a new round, and only receipts of that round count.
 import {check,now,scopeOf,packed,plural,T,J} from './core.js';
-import {cuCall,clickPages,rowsOf} from './http.js';
+import {cuCall,rowsOf} from './http.js';
 import {record,audit} from './store.js';
 import {openGrant} from './grants.js';
-import {chatRoot,ownerOf,pinnedTargets} from './sources.js';
+import {chatRoot,chatChannels,ownerOf,pinnedTargets} from './sources.js';
 import {moveFor} from './moves.js';
 
 const asked=T('hedef kanal','target channel');
-const listing=s=>clickPages(s.ct,chatRoot(s),'channels','&channel_types=CHANNEL');
 // Does ClickUp still have the channel? It is there when this person's list has it, and gone when ClickUp says so.
 // A private channel only answers its members, so those who allowed it are asked as well. Everything else is
 // "hidden": no member could be asked, or the channel answers without being on the list, as one in the trash might.
@@ -33,13 +32,13 @@ async function look(env,s,mv,id,list){
   return {state:member?'gone':'hidden'};
 }
 // Channels that were moved and then deleted in ClickUp look finished here until someone notices. This is how the
-// panel notices. A stopped transfer stays stopped when its channel returns from the trash.
+// panel notices. When a channel returns from the trash, a stopped transfer stays stopped, but a scan needs nobody to start it.
 const perLook=30;
 export async function findLost(env,s){
   const db=env.DB,space=scopeOf(s),t=now();
   const rows=(await db.prepare("SELECT * FROM mc_moves WHERE space=? AND kind='channel' AND stage!='out' AND until<=? AND json_extract(stats,'$.ok')>0").bind(space,t).all()).results;
   if(!rows.length)return;
-  const pins=await pinnedTargets(db,rows.map(mv=>ownerOf(mv,s))),list=await listing(s),lost=[],back=[];
+  const pins=await pinnedTargets(db,rows.map(mv=>ownerOf(mv,s))),list=await chatChannels(s),lost=[],back=[];
   let calls=0;
   for(const [i,mv] of rows.entries()){
     const id=mv.target||pins[i];
@@ -55,7 +54,7 @@ export async function findLost(env,s){
   // Nothing is written over a run or a decision that came in between.
   const put=(mv,set,...a)=>db.prepare('UPDATE mc_moves SET '+set+' WHERE id=? AND until<=? AND updated IS ? AND code=?').bind(...a,mv.id,now(),mv.updated,mv.code);
   await db.batch([...lost.map(mv=>put(mv,"code='lost',flag=?,run=0,next=0",packed(T('ClickUp’taki kanalı silinmiş. Baştan taşı veya kapsam dışına al.','Its ClickUp channel was deleted. Start over or leave it out.')))),
-    ...back.map(mv=>put(mv,"code='',flag=''"))]);
+    ...back.map(mv=>put(mv,"code='',flag='',run=CASE WHEN goal='scan' AND stage IN ('scan','threads') THEN 1 ELSE run END"))]);
   await record(db,space,[...lost.map(mv=>({level:'warn',code:'lost',move:mv.id,text:J`${mv.label} · ${T('ClickUp’taki kanalı silinmiş','Its ClickUp channel was deleted')}`})),
     ...back.map(mv=>({level:'info',code:'back',move:mv.id,text:J`${mv.label} · ${T('ClickUp’taki kanalı yeniden açık','Its ClickUp channel is back')}`}))]);
 }
@@ -64,7 +63,7 @@ export async function findLost(env,s){
 async function leftBehind(env,s,mv){
   const id=mv.target||(await pinnedTargets(env.DB,[ownerOf(mv,s)]))[0];
   if(!id)return {state:'unknown'};
-  const at=await look(env,s,mv,id,await listing(s));
+  const at=await look(env,s,mv,id,await chatChannels(s));
   if(at.state!=='there')return at;
   // Without a clear answer it counts as full, so that a person decides.
   try{if(!rowsOf(await cuCall(at.ct,chatRoot(s)+'/'+id+'/messages?limit=1',asked),'messages').length)return {state:'empty',keep:id}}
@@ -92,9 +91,11 @@ export async function startOver(env,s,input,isAdmin){
   // threads are cleared before messages, because a thread that is still on record would not be read again.
   await db.prepare("UPDATE mc_moves SET run=0,code='paused',"+rewind+' WHERE id=?').bind(t,mv.id).run();
   for(const name of ['mc_replies','mc_items','mc_authors'])await clear(db,name,mv.id);
-  // Approving outside members was a decision about the old channel, so it is not carried over.
-  await db.prepare("UPDATE mc_moves SET run=1,code='',"+rewind+",roster=?,target=?,target_name=?,opts=?,goal='send',next=0,stats='{}',fails=0,started=?,started_by=?,finished=NULL WHERE id=?")
-    .bind(t,JSON.stringify({...owner,round:(owner.round||1)+1}),left.keep||null,left.keep?mv.target_name:'',JSON.stringify({...JSON.parse(mv.opts),guests:false}),t,s.uid,mv.id).run();
+  // Approving outside members was a decision about the old channel, so it is not carried over. That it should move
+  // although it is archived in Slack is said by starting over, and "force" that it goes to where messages are already.
+  const put=await db.prepare("UPDATE mc_moves SET run=1,code='',"+rewind+",roster=?,target=?,target_name=?,opts=?,goal='send',next=0,stats='{}',fails=0,started=?,started_by=?,finished=NULL WHERE id=? AND stage NOT IN ('out','done')")
+    .bind(t,JSON.stringify({...owner,round:(owner.round||1)+1}),left.keep||null,left.keep?mv.target_name:'',JSON.stringify({...JSON.parse(mv.opts),guests:false,...(talk?{}:{archived:true,anyway:left.state==='full'})}),t,s.uid,mv.id).run();
+  check(put.meta.changes===1,T('Bu sırada iptal edildi.','It was cancelled in the meantime.'));
   await audit(db,mv.space,s.uid,J`${talk?'DM':mv.label} · ${T('Baştan taşınıyor · önceki turda '+before+' mesaj taşınmıştı','Started over · '+plural(before,'message')+' had been moved before')}`,mv.id);
 }
 // D1 dislikes statements that touch very many rows, so a long history is cleared in portions.

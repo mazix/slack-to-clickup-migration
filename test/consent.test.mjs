@@ -1,9 +1,9 @@
 // Permissions: how long they last, what ends them, and what they never cover. Mock providers only.
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {world,ts,clock,approval,site,load,team,ws} from './sim.mjs';
+import {world,ts,clock,approval,site,load,age,team,ws} from './sim.mjs';
 
-const WEEK=604800,space=team+'-'+ws,mod=await load('dmWriter,openCookie,hydrateSlack,colleague,allowed,openGrant,lockValue,context');
+const WEEK=604800,space=team+'-'+ws,mod=await load('dmWriter,openCookie,hydrateSlack,colleague,allowed');
 const people=()=>({U1:{email:'u1@example.org',cu:'1',name:'Ada'},U2:{email:'u2@example.org',cu:'2',name:'Baran'}});
 function office(vars){
   const w=world(people(),vars);
@@ -54,24 +54,64 @@ test('approval needs the current terms',async()=>{
   assert.equal(w.dm(),undefined);assert.equal(w.job(),undefined);
 });
 
-test('a permission given under the 2.x terms covers nothing written after its approval',async()=>{
-  const w=office(),a=await w.client('U1').login(),b=await w.client('U2').login(),{sources}=await a.api('channels');
-  await a.allow('#genel');await b.allow('#genel');
-  for(const j of w.all('SELECT * FROM mc_jobs')){   // the same rows as an upgraded 2.x database holds them
-    const old={...j,cutoff:Math.floor(clock.t)+'.000000'},secret=await mod.lockValue(w.env.MIGRATION_KEY,mod.context(w.env,old),await mod.openGrant(w.env,j));
-    w.db.prepare('UPDATE mc_jobs SET cutoff=?,secret=?,terms=1 WHERE id=?').run(old.cutoff,secret,j.id);
-  }
+test('somebody registered in Slack with a private address goes by the company address in EMAIL_ALIASES, and nobody else notices',async()=>{
+  const w=office();Object.assign(w.users,{U3:{email:'u3@example.org',cu:'3',name:'Ece'}});Object.assign(w.users.U2,{slackEmail:'Baran@mail.example.com'});w.slack.D1={id:'D1',members:['U1','U2']};w.history.D1=[{ts:ts(1),user:'U1',text:'a'},{ts:ts(2),user:'U2',text:'b'}];
+  w.history.C1=[1,2,3,4].map(i=>({ts:ts(i),user:'U'+(i%2+1),text:'m'+i}));
+  const knock=async(id,code=w.users[id].cu)=>{const c=w.client(id);for(const [p,k] of [['slack',id],['clickup',code]]){const {url}=await c.api(p,{});await c.request('/callback/'+p+'?code='+k+'&state='+new URL(url).searchParams.get('state'));const s=await c.api('status');if(p==='slack'?!s.slack:!s.ready)return [c,s.message]}return [c,'']};
+  const state=async c=>{const m=(await c.api('board')).channels[0];return Object.fromEntries(m.authors.map(a=>[a.name,a.state]))},dm=async c=>(await c.dms()).find(x=>x.entry.id==='D1').status;
+  // Without it he cannot come in. His messages would go through the archive and his conversations to a private one.
+  const a=await w.client('U1').login(true);await a.allow('#genel');await w.cron(2);
+  assert.match((await knock('U2'))[1],/Slack \[S6\]/);assert.deepEqual(await state(a),{Ada:'ok',Baran:'archive'});assert.equal(await dm(a),'vault');
+  // Entries that say nothing, that lead out of the company or that belong to somebody else change nothing.
+  for(const list of ['baran@mail.example.com','=u2@example.org','baran@mail.example.com=','ece@mail.example.com=u2@example.org','baran@mail.example.com=u2@other.example.com']){w.env.EMAIL_ALIASES=list;assert.match((await knock('U2'))[1],/Slack \[S6\]/,list)}
+  const before=w.all('SELECT id,actor,secret,expiry FROM mc_jobs').concat(w.all('SELECT actor,secret,expires FROM mc_dm_grants'));
+  w.env.EMAIL_ALIASES=' ece@mail.example.com=u3@example.org ;\n BARAN@mail.example.com = u2@example.org ';clock.t+=61;
+  // An alias opens no ClickUp account: he has to sign in to the one with that address.
+  assert.match((await knock('U2','3'))[1],/aynı olmalı/);
+  assert.equal((await a.api('status')).ready,true);assert.equal((await a.api('status')).dmPermission,true);assert.deepEqual(w.all('SELECT id,actor,secret,expiry FROM mc_jobs').concat(w.all('SELECT actor,secret,expires FROM mc_dm_grants')),before,'every permission stays as it was given');
+  await a.op('#genel','start');await w.cron(2);assert.deepEqual(await state(a),{Ada:'ok',Baran:'wait'});assert.equal(w.shown().length,0,'his messages wait for him now');assert.equal(await dm(a),'wait');
+  const [b,said]=await knock('U2');assert.equal(said,'');assert.equal((await b.api('status')).email,'u2@example.org');assert.deepEqual((await b.api('board')).needs.map(n=>n.entry.label),['#genel']);
+  await b.allow('#genel');await b.api('grantDM',approval);await w.cron(3);
+  assert.deepEqual(w.shown().map(m=>m.user_id),['2','1','2','1']);assert.equal(await dm(a),'ready');
+  const boss=(await a.api('people')).people.find(p=>p.label==='Baran');assert.deepEqual([boss.email,boss.click,!!boss.login],['u2@example.org',true,true]);
+});
+
+test('signing in gives only what the page said in the ClickUp step, and nothing under older terms',async()=>{
+  const w=office(),c=w.client('U1'),all={dmConsent:true,inventory:true,consentVersion:'7d-v2'},rows=()=>w.get('SELECT (SELECT COUNT(*) FROM mc_dm_grants)+(SELECT COUNT(*) FROM mc_index) n').n;
+  const step=async(provider,body,code)=>{const {url}=await c.api(provider,body);return c.request('/callback/'+provider+'?code='+code+'&state='+new URL(url).searchParams.get('state'))};
+  assert.deepEqual((await c.api('status')).wants,{dmConsent:true,inventory:true},'the boxes are ticked beforehand');
+  await step('slack',all,'U1');assert.match((await c.api('clickup',{...all,consentVersion:'7d-v1'})).error,/sayfayı yenile/);
+  await step('clickup',{},'1');assert.equal((await c.api('status')).ready,true);assert.equal(rows(),0,'a ticked box counts only once the page sent it');
+  await c.api('logout');await step('slack',{},'U1');await step('clickup',all,'1');assert.equal(rows(),2);
+});
+
+test('a permission given under the 2.x terms reads no channel, because later messages would be missing without a word',async()=>{
+  const w=office(),a=await w.client('U1').login(),b=await w.client('U2').login(),state=()=>{const m=w.move('#genel');return [m.stage,m.code,m.run,w.shown().length]};
+  await a.allow('#genel');await b.allow('#genel');await age(w);
   clock.t+=600;w.history.C1.push({ts:Math.floor(clock.t)+'.000100',user:'U2',text:'izinden sonra'});
-  assert.ok((await a.api('board')).grants[0].old);
   await a.op('#genel','start');await w.cron(3);
-  assert.deepEqual(w.texts(),['bir','iki'],'later messages are not even read');
-  // Ada renews: the channel is read to the end, and Baran is asked before his later message moves.
-  assert.equal((await a.api('grant',{...approval,allowCreate:true,source:sources[0]})).error,undefined);
-  assert.deepEqual(w.all("SELECT terms,secret IS NOT NULL live FROM mc_jobs WHERE actor='U1' ORDER BY terms"),[{terms:1,live:0},{terms:2,live:1}]);
-  await a.op('#genel','sync');await w.cron(3);
-  assert.equal(w.move('#genel').code,'perm');assert.equal(w.shown().length,2);
-  const [need]=(await b.api('board')).needs;await b.api('grant',{...approval,source:need});await w.cron(2);
-  assert.deepEqual(w.texts(),['bir','iki','izinden sonra']);
+  assert.deepEqual(state(),['scan','reader',1,0]);assert.match(w.move('#genel').flag,/izni eski koşullarla verilmiş, onaydan sonra yazılanları kapsamıyor/);
+  assert.deepEqual(w.log.filter(r=>/conversations\.(history|replies)/.test(r.path)),[],'nothing is read with it');assert.ok((await a.api('board')).grants[0].old);
+  // Whoever gave such a permission is asked for a new one, each on their own page and in the owner’s list.
+  const needs=async c=>(await c.api('board')).needs.map(n=>[n.entry.label,n.n]);assert.deepEqual([await needs(a),await needs(b)],[[['#genel',0]],[['#genel',0]]]);assert.deepEqual((await a.api('people')).people.map(p=>p.needs),[['#genel'],['#genel']]);
+  // Ada renews, and the channel is read to the end by itself. Baran is asked before any of his messages move: his last one is newer than his permission.
+  await a.allow('#genel');assert.deepEqual(w.all("SELECT terms,secret IS NOT NULL live FROM mc_jobs WHERE actor='U1' ORDER BY terms"),[{terms:1,live:0},{terms:2,live:1}]);
+  await w.cron(1);assert.deepEqual(state(),['send','perm',1,0]);assert.match(w.move('#genel').flag,/Baran/);assert.deepEqual([await needs(a),await needs(b)],[[],[['#genel',2]]]);
+  // She changes her mind, and her own message waits again. Baran could bring the channel back, and two messages of his wait as well: one request, with their number.
+  await a.api('revoke',{id:w.get("SELECT id FROM mc_jobs WHERE actor='U1' AND terms=2").id});await a.op('#genel','sync');await w.cron(1);assert.equal(w.move('#genel').code,'reader');assert.deepEqual([await needs(a),await needs(b)],[[['#genel',1]],[['#genel',2]]]);await a.allow('#genel');
+  await b.allow('#genel');await w.cron(1);assert.deepEqual(state(),['done','',0,3]);assert.deepEqual(w.texts(),['bir','iki','izinden sonra']);
+});
+
+test('it still lets its author’s own messages go, and never stands in the way of a permission that reads more',async()=>{
+  const w=office(),a=await w.client('U1').login(),b=await w.client('U2').login();
+  await a.allow('#genel');await b.allow('#genel');await age(w,'U1');   // the owner’s, which reads first otherwise
+  clock.t+=600;w.history.C1.push({ts:Math.floor(clock.t)+'.000100',user:'U2',text:'sonra'});w.log.length=0;
+  await a.op('#genel','start');await w.cron(2);
+  assert.equal(w.move('#genel').stage,'done');assert.deepEqual(w.shown().map(m=>[m.user_id,m.content.split('\n')[1]]),[['1','bir'],['2','iki'],['2','sonra']]);
+  const reads=w.log.filter(r=>/conversations\.(history|replies)/.test(r.path));assert.ok(reads.length&&reads.every(r=>r.auth.endsWith('U2')));
+  // Slack closes Baran’s login. Approving once more would not change his permission, so only Ada is asked.
+  w.users.U2.revoked=true;await a.op('#genel','sync');await w.cron(1);assert.equal(w.move('#genel').code,'reader');assert.match(w.move('#genel').flag,/okuyabilen izin kalmadı/);
+  assert.deepEqual(await Promise.all([a,b].map(async c=>(await c.api('board')).needs.length)),[1,0]);
 });
 
 test('rotating Slack access: one refresh chain for session and permission, removed when both are gone',async()=>{

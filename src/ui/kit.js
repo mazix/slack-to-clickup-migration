@@ -145,7 +145,7 @@ function span(s){
   const m=Math.round(s/60),H=Math.floor(m/60),d=Math.floor(H/24),hours=n=>n+T(' sa',' h'),minutes=n=>n+T(' dk',' min');
   return d?T(d+' gün',some(d,'day'))+(H%24?' '+hours(H%24):''):H?hours(H)+(m%60?' '+minutes(m%60):''):minutes(m);
 }
-const list=(names,max=3)=>names.length<=max?names.join(', '):names.slice(0,max).join(', ')+T(' ve '+(names.length-max)+' tane daha',' and '+(names.length-max)+' more');
+const list=(names,max=3,by=', ')=>names.length<=max?names.join(by):names.slice(0,max).join(by)+T(' ve '+(names.length-max)+' tane daha',' and '+(names.length-max)+' more');
 // Turkish possessive after a number, as it is read aloud: %87’si, %40’ı, %53’ü
 function suffix(n){
   const ones=['','i','si','ü','ü','i','sı','si','i','u'],tens=['','u','si','u','ı','si','ı','i','i','ı'];
@@ -180,7 +180,7 @@ async function copy(text,done){
 }
 
 // ── Dialogs ────────────────────────────────────────────────────────────────
-// ask() resolves with the answers, or with null when the person changed their mind.
+// ask() resolves with the answers, or with null when the person changed their mind. "other" is a link for a third way out.
 const ask=({form={},...box})=>new Promise(done=>{S.box={...box,form,done};draw()});
 function closeBox(answer=null){
   const box=S.box;
@@ -192,7 +192,7 @@ function dialog(){
   if(!box)return [];
   return [h('div.boxhead',h('h2',{id:'boxTitle'},box.title),h('button.x',{type:'button','aria-label':T('Kapat','Close'),onclick:()=>closeBox()},icon(icons.close))),
     h('div.boxbody',box.body(box.form)),
-    box.foot?h('div.boxfoot',box.foot(box.form)):box.ok&&h('div.boxfoot',
-      h('button.btn',{type:'button',onclick:()=>closeBox()},T('Vazgeç','Cancel')),
-      h('button.btn.main',{type:'button',disabled:box.ready&&!box.ready(box.form),onclick:()=>closeBox(box.form)},box.ok))];
+    box.foot?h('div.boxfoot',box.foot(box.form)):box.ok&&h('div.boxfoot',box.other&&h('span',box.other()),
+      h('button.btn',{type:'button',onclick:()=>closeBox()},box.back||T('Vazgeç','Cancel')),
+      h('button.btn.main',{type:'button',disabled:box.ready&&!box.ready(box.form),onclick:()=>closeBox(box.form)},box.ok))].filter(Boolean);   // a dialog that only tells something has no buttons
 }

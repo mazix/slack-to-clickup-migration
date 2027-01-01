@@ -7,7 +7,7 @@ import {item,actorOf,lostText,noteDetail} from './content.js';
 import {directory,whyArchive} from './directory.js';
 import {verifiedEntry,placePrivate,openPrivate} from './sources.js';
 import {activeDMs,addGrant,dmWriter,dmSource,checkConsent} from './grants.js';
-import {ensureMove,wakeDMs} from './moves.js';
+import {ensureMove,wakeFor} from './moves.js';
 import {deliver,decide,receiptKey,outstanding} from './deliver.js';
 import {audit} from './store.js';
 
@@ -25,11 +25,11 @@ export async function moveDMs(env,s,input){
   for(const source of input.sources)entries.push(await chosen(env,s,source));
   // The person's own Slack and ClickUp access is kept encrypted for this work, at most seven days.
   await addGrant(env,s,{source:dmSource,label:'DM',priv:1});
-  await wakeDMs(env.DB,scopeOf(s),s.uid);
+  await wakeFor(env.DB,scopeOf(s),s.uid);
   for(const e of entries){
     const kind=e.self?'self':e.group?'group':'dm';
     const mv=await ensureMove(env.DB,{space:scopeOf(s),kind,source:e.id,actor:s.uid,label:e.label,priv:1},'send');
-    await env.DB.prepare("UPDATE mc_moves SET label=?,goal='send',run=1,next=0,code='',fails=0,flag='',opts=?,started=COALESCE(started,?),started_by=?,stage=CASE WHEN stage='done' THEN 'scan' ELSE stage END WHERE id=? AND until<=?")
+    await env.DB.prepare("UPDATE mc_moves SET label=?,goal='send',run=1,next=0,code='',fails=0,flag='',opts=?,started=COALESCE(started,?),started_by=?,marker='',stage=CASE WHEN stage='send' THEN stage ELSE 'scan' END WHERE id=? AND until<=?")
       .bind(e.label,JSON.stringify({archive:input.archive===true}),now(),s.uid,mv.id,now()).run();
   }
   await audit(env.DB,scopeOf(s),s.uid,J`${T(entries.length+' özel sohbet için aktarım başlatıldı','Transfer started for '+plural(entries.length,'private conversation'))}${input.archive===true?T(' · izin vermeyenler arşiv olarak',' · people without permission through the archive'):''}`);
