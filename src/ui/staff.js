@@ -234,6 +234,25 @@ async function moveDMs(sources){
 }
 const op=(m,name,done,extra={})=>async()=>{await api('move',{id:m.id,op:name,confirmed:true,...extra});await refresh();toast(done)};
 const said={pause:()=>[T('Duraklat','Pause'),T('Duraklatıldı','Paused')],go:()=>[T('Devam ettir','Continue'),T('Aktarım sürüyor','The transfer is running')],review:()=>T('İncele','Review'),fresh:()=>T('Yeni mesajları al','Get new messages'),looking:()=>T('Yeni mesajlar aranıyor','Looking for new messages')};
+// What was started can be cancelled until it is complete. A channel that was not started yet is left out instead.
+const endable=m=>(m.goal==='send'||m.stats.ok>0)&&m.code!=='lost'&&!['done','look','out'].includes(m.phase.key);
+const cancelLink=m=>endable(m)&&link(T('İptal et','Cancel'),()=>cancelMoves([m]),{key:'cancel-'+m.id}),cancelAll=n=>T(num(n)+' aktarımı iptal et','Cancel '+some(n,'transfer'));
+async function cancelMoves(moves){
+  const n=moves.length,m=moves[0],name=m.label,talk=m.kind!=='channel',late=moves.filter(x=>x.finished&&x.stats.ok),every=late.length===n;
+  if(!await ask({title:n>1?T(num(n)+' aktarım iptal edilsin mi?','Cancel '+some(n,'transfer')+'?'):talk?T(name+' sohbetinin aktarımı iptal edilsin mi?','Cancel the transfer of the conversation “'+name+'”?'):T(name+' aktarımı iptal edilsin mi?','Cancel the transfer of '+name+'?'),
+    ok:n>1?T('Hepsini iptal et','Cancel all'):T('Aktarımı iptal et','Cancel transfer'),back:T('Geri dön','Go back'),body:()=>[
+    n>1&&h('p.names',list(moves.map(x=>x.label),14,talk?'; ':', ')),   // a group is a list of names itself
+    h('ul.terms',
+      h('li',T('Taşınmış mesajlar ClickUp’ta kalır, sıradakiler taşınmaz. Slack’ten hiçbir şey silinmez.','Messages that have already been moved stay in ClickUp, the others do not move. Nothing is deleted from Slack.')),
+      late.length>0&&h('li',n===1?T('Daha önce bitmişti, bitenler arasında kalır. Yalnızca yeni mesajların aktarımı durur.','It was finished before and stays with the finished ones. Only the transfer of new messages stops.')
+        :T('Daha önce bitmiş olan '+num(late.length)+' tanesi bitenler arasında kalır, yalnızca yeni mesajların aktarımı durur.','Those that were finished before ('+num(late.length)+') stay with the finished ones. Only the transfer of new messages stops.')),
+      !every&&h('li',(talk?T('“Taşınmayı bekleyenler” listesine döner, oradan yeniden seçebilirsin.','What you cancel returns to the list “Not moved yet”, where you can choose it again.')
+        :T('“Kapsam dışı” listesine geçer, oradan yeniden kapsama alıp başlatabilirsin.','What you cancel goes to the list “Left out”, where you can include it again and then start it.'))
+        +T(' Aktarım kaldığı yerden sürer, hiçbir mesaj iki kez gönderilmez.',' The transfer continues where it stopped, and nothing is sent twice.')),
+      talk&&h('li',T('Sohbet aktarımı iznin açık kalır. İstersen onu “İzinler” sekmesinden kaldırabilirsin.','Your permission for moving conversations stays active. You can withdraw it under “Permissions”.')))]}))return;
+  await each(moves,x=>api('move',{id:x.id,op:'out',confirmed:true}),x=>x.label,done=>T(num(done)+' aktarım iptal edildi',some(done,'transfer')+' cancelled'),T('Aktarım iptal edildi','Transfer cancelled'));
+  await refresh();
+}
 function dmActs(m,source){
   const k=m.phase.key,again=m.code==='reader',[pauseText,paused]=said.pause(),[goText,running]=said.go();
   return [
@@ -245,29 +264,31 @@ function dmActs(m,source){
     ['move','scan','wait'].includes(k)&&!again&&link(pauseText,op(m,'pause',paused),{key:'pause-'+m.id}),
     ['paused','stop','ready'].includes(k)&&btn(k==='ready'?T('Başlat','Start'):goText,op(m,'start',running),{key:'go-'+m.id}),
     ['done','look'].includes(k)&&link(said.fresh(),op(m,'sync',said.looking()),{key:'sync-'+m.id}),
+    cancelLink(m),
     // The archive of a conversation is a channel. It can be deleted in ClickUp and filled again.
     m.vault&&['done','look','paused'].includes(k)&&m.stats.ok>0&&link(overText(),()=>startOver([m]),{key:'over-'+m.id})];
 }
 function dmsView(){
   const d=S.dms||{rows:[],loading:true},q=S.find.dm,kind=S.find.dmKind||'',by=new Map(d.rows.map(x=>[x.entry.id,x]));
   const moves=S.board.dms.map(m=>({...m,phase:phase(m)})).sort((a,b)=>Number(['done'].includes(a.phase.key))-Number(['done'].includes(b.phase.key))||a.label.localeCompare(b.label,'tr'));
-  const started=new Set(moves.map(m=>m.source)),blocked=x=>x.status==='noclick'||x.entry.group&&!d.access?.history;
+  const started=new Set(moves.map(m=>m.source)),dropped=new Map(S.board.cancelled.map(x=>[x.source,x.ok])),blocked=x=>x.status==='noclick'||x.entry.group&&!d.access?.history;
   const rest=d.rows.filter(x=>!started.has(x.entry.id)),type=x=>x.entry.group?'group':'dm';
-  const seen=rest.filter(x=>matches(nameOf(x.entry),q)&&(!kind||type(x)===kind)),free=seen.filter(x=>!blocked(x)),chosen=rest.filter(x=>S.pick.has(x.entry.id)&&!blocked(x));
-  const ended=moves.filter(m=>m.code==='reader'),revive=ended.map(m=>by.get(m.source)).filter(Boolean);
+  const seen=rest.filter(x=>matches(nameOf(x.entry),q)&&(!kind||type(x)===kind)),free=seen.filter(x=>!blocked(x)&&!dropped.has(x.entry.id)),chosen=rest.filter(x=>S.pick.has(x.entry.id)&&!blocked(x));
+  const open=moves.filter(endable),ended=moves.filter(m=>m.code==='reader'),revive=ended.map(m=>by.get(m.source)).filter(Boolean);
   return [stage(T('Sohbetlerin','Your conversations'),T('Birebir ve grup sohbetlerin, kendine yazdığın notlarla birlikte taşınır. Sohbetin dışındaki kimse, yöneticiler dahil, göremez.','Direct and group conversations are moved, along with the notes you wrote to yourself. Nobody outside a conversation can see it, not even administrators.')),
     ended.length>0&&notice('warn',h('p',h('b',T(num(ended.length)+' sohbetin aktarımı durdu.','The transfer of '+some(ended.length,'conversation')+' has stopped.')),T(' 7 günlük aktarım iznin bitti veya kaldırıldı. Yeniden izin verirsen kaldığı yerden sürer.',' Your 7-day permission expired or was withdrawn. Give it again and the transfer continues where it stopped.')),
       btn(againText(),()=>moveDMs(revive),{key:'revive',disabled:!revive.length})),
     moves.length>0&&h('section',{key:'moves'},h('h2',T('Taşınanlar','Your transfers')),
       h('ul.rows.moves',moves.map((m,i)=>h('li',{key:m.id,'data-s':m.phase.key,css:{'--i':String(i)}},mark(m.phase.key),h('div',h('strong',m.label),h('span',stateText(m))),
-        progress(m),h('div.acts',dmActs(m,by.get(m.source))))))),
+        progress(m),h('div.acts',dmActs(m,by.get(m.source)))))),
+      open.length>1&&h('div.bulk',btn(cancelAll(open.length),()=>cancelMoves(open),{key:'cancel-all'}))),
     h('section',{key:'rest'},h('h2',moves.length?T('Taşınmayı bekleyenler','Not moved yet'):T('Hangilerini taşıyalım?','Which ones should we move?')),
       h('div.tools',search('dm',T('Kişi ara','Search people')),segments(T('Sohbet türü','Conversation type'),kind,[['',T('Tümü','All'),rest.length],['dm',T('Birebir','Direct')],['group',T('Grup','Group')]],v=>{S.find.dmKind=v}),
         link(free.length&&free.every(x=>S.pick.has(x.entry.id))?T('Seçimi kaldır','Clear selection'):T('Görünenleri seç','Select all shown'),()=>{const all=free.every(x=>S.pick.has(x.entry.id));for(const x of free)S.pick[all?'delete':'add'](x.entry.id)},{key:'all-dms',disabled:!free.length}),
         link(T('Listeyi yenile','Reload list'),loadDMs,{key:'reload-dms',disabled:d.loading})),
       d.access?.note&&rest.some(x=>x.entry.group)&&notice('warn',d.access.note),d.warning&&notice('warn',d.warning),d.error&&notice('bad',d.error),
       h('ul.rows.picks',seen.slice(0,400).map((x,i)=>h('li',{key:x.entry.id,css:{'--i':String(i)}},face(nameOf(x.entry),!blocked(x)&&x.status!=='wait'),
-        tick(nameOf(x.entry),S.pick.has(x.entry.id)&&!blocked(x),v=>{S.pick[v?'add':'delete'](x.entry.id);draw()},{note:standing(x),disabled:blocked(x)}),
+        tick(nameOf(x.entry),S.pick.has(x.entry.id)&&!blocked(x),v=>{S.pick[v?'add':'delete'](x.entry.id);draw()},{note:[dropped.has(x.entry.id)&&cancelled(dropped.get(x.entry.id)),standing(x)].filter(Boolean).join('. '),disabled:blocked(x)}),
         !blocked(x)&&h('div.acts',link(T('Mesaj seç','Choose messages'),()=>openPicker(x),{key:'pick-'+x.entry.id}))))),
       d.loading?h('p.quiet',d.rows.length?T('Grup sohbetleri yükleniyor, '+num(d.left)+' sayfa kaldı…','Loading group conversations, '+some(d.left,'page')+' left…'):T('Sohbetler yükleniyor…','Loading conversations…'))
         :!seen.length&&!d.error&&h('p.quiet',rest.length?T('Bu aramaya uyan sohbet yok.','No conversation matches this search.'):d.rows.length?T('Bütün sohbetlerin taşınıyor veya taşındı.','All your conversations are moving or have moved.'):T('Taşınacak sohbet bulunamadı.','There are no conversations to move.')),

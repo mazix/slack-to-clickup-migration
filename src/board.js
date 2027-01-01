@@ -68,7 +68,8 @@ export async function board(env,s,full=true){
     needs:wanted.map((x,i)=>({...x,n:needs[i].pending})),
     behalf:rules.some(r=>r.k==='behalf'),apart:rules.some(r=>r.k!=='behalf'),spoken:[...spoken.map(m=>({source:m.source,label:m.label,reads:false,move:brief(view(m))})),...lent.filter(j=>progress.has(j.source)).map(j=>({source:j.source,label:j.label,reads:true,move:brief(progress.get(j.source))}))].sort(byLabel),
     dm:jobs.find(j=>j.source===dmSource&&j.active)||null,
-    dms:moves.filter(m=>m.kind!=='channel').map(m=>({...view(m),vault:!!JSON.parse(m.roster||'{}').vault})),
+    dms:moves.filter(m=>m.kind!=='channel'&&m.stage!=='out').map(m=>({...view(m),vault:!!JSON.parse(m.roster||'{}').vault})),
+    cancelled:moves.filter(m=>m.kind!=='channel'&&m.stage==='out').map(m=>({source:m.source,ok:JSON.parse(m.stats).ok||0})),   // can be chosen again
     channels:isAdmin?moves.filter(m=>m.kind==='channel').map(m=>({...view(m),authors:by.get(m.id)||[],recent:last.get(m.id)||[],members:members.filter(x=>x.move===m.id).map(x=>x.email)})):[],
     index:index[0]?{count:JSON.parse(index[0].items).length,until:index[0].seen+WEEK}:null,
     hours:hours.map(r=>[r.hour,r.sent]),
@@ -82,7 +83,7 @@ export async function people(env,s){
     db.prepare('SELECT actor,MAX(expires) until FROM mc_login WHERE space=? AND expires>? GROUP BY actor').bind(space,t),
     db.prepare('SELECT actor,expires until FROM mc_dm_grants WHERE space=? AND expires>?').bind(space,t),
     db.prepare('SELECT actor,label,MAX(pending) pending FROM '+mustAllow(false)+' GROUP BY actor,source ORDER BY 3 DESC').bind(space,t,t,t,space,t,space,t-WEEK),
-    db.prepare("SELECT actor,COUNT(*) n,SUM(stage='done') done,SUM(COALESCE(json_extract(stats,'$.ok'),0)) ok,SUM(COALESCE(json_extract(stats,'$.left'),0)) rest,SUM(COALESCE(json_extract(stats,'$.fix'),0)) fix FROM mc_moves WHERE space=? AND kind!='channel' GROUP BY actor").bind(space)
+    db.prepare("SELECT actor,COUNT(*) n,SUM(stage='done') done,SUM(COALESCE(json_extract(stats,'$.ok'),0)) ok,SUM(COALESCE(json_extract(stats,'$.left'),0)) rest,SUM(COALESCE(json_extract(stats,'$.fix'),0)) fix FROM mc_moves WHERE space=? AND kind!='channel' AND stage!='out' GROUP BY actor").bind(space)
   ])).map(r=>r.results);
   const map=rows=>new Map(rows.map(r=>[r.actor,r])),a=map(logins),b=map(dm),c=map(moves),want=new Map();
   for(const n of needs)want.set(n.actor,[...(want.get(n.actor)||[]),n]);

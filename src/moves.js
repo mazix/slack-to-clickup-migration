@@ -40,6 +40,7 @@ const seldom=1800;
 const fresh=60;
 
 // --- Slices ---------------------------------------------------------------
+const idle='lease IS NULL AND run=0';   // stopped by a person, and not started again since
 const more=run=>Date.now()<run.end&&run.db.used<850&&meter.http-run.http<8000;
 const say=(run,level,code,text)=>run.events.push({level,code,text,move:run.mv.id});
 const label=mv=>isDM(mv)?'DM':mv.label;   // private conversations stay unnamed in the owner's log
@@ -124,8 +125,12 @@ async function close(run){
   // Once a transfer that somebody started is complete, "get new messages" moves them without another start.
   const put=await db.prepare("UPDATE mc_moves SET label=?,priv=?,target=?,target_name=?,roster=?,stage=?,marker=?,run=?,code=?,flag=?,stats=?,fails=?,next=?,finished=?,updated=?,goal=CASE WHEN ?='done' AND started IS NOT NULL THEN 'send' ELSE goal END,lease=NULL,until=0 WHERE id=? AND lease=?")
     .bind(mv.label,mv.priv,mv.target,mv.target_name,mv.roster,mv.stage,mv.marker,mv.run,mv.code,mv.code?mv.flag:'',JSON.stringify(sum),mv.fails,mv.next,mv.finished,t,mv.stage,mv.id,run.lease).run();
+  // Somebody paused or cancelled it meanwhile. That stands. What this run had delivered by then is counted, and where it went is
+  // kept, so that it can go on there later. A member's access it had just opened for a cancelled channel ends with the channel.
+  if(!put.meta.changes)await db.batch([db.prepare('UPDATE mc_moves SET stats=?,target_name=CASE WHEN target IS NULL THEN ? ELSE target_name END,target=COALESCE(target,?),roster=COALESCE(roster,?) WHERE id=? AND '+idle).bind(JSON.stringify(sum),mv.target_name,mv.target,mv.roster,mv.id),
+    endLent(db,"space=? AND source=? AND EXISTS(SELECT 1 FROM mc_moves WHERE id=? AND stage='out')",mv.space,mv.source,mv.id)]);
   // Authors are asked for their permission from here on: the list is complete, and it is known what ClickUp has.
-  if(put.meta.changes===1&&(sending&&!run.weighing||mv.stage==='done'))await countAuthors(run);
+  else if(sending&&!run.weighing||mv.stage==='done')await countAuthors(run);
   if(run.sent)await db.prepare('INSERT INTO mc_hours(space,hour,sent) VALUES(?,?,?) ON CONFLICT(space,hour) DO UPDATE SET sent=sent+excluded.sent').bind(mv.space,Math.floor(t/3600),run.sent).run();
   await record(db,mv.space,run.events);
 }
@@ -415,7 +420,7 @@ async function nap(run,seconds){
   if(run.end-Date.now()<(seconds+2)*1000||(run.naps=(run.naps||0)+1)>5)throw Object.assign(new Stop(T('Kota','Rate limit')),{wait:seconds});
   await sleep(seconds*1000);
 }
-const mark=(run,it,state,note='')=>run.db.prepare('UPDATE mc_items SET state=?,note=? WHERE move=? AND ts=? AND EXISTS(SELECT 1 FROM mc_moves WHERE id=? AND lease=?)').bind(state,note,run.mv.id,it.ts,run.mv.id,run.lease);
+const mark=(run,it,state,note='')=>run.db.prepare("UPDATE mc_items SET state=?,note=? WHERE move=? AND ts=? AND state='new' AND EXISTS(SELECT 1 FROM mc_moves WHERE id=? AND (lease=? OR "+idle+'))').bind(state,note,run.mv.id,it.ts,run.mv.id,run.lease);
 // One message must never hold up the rest. Certain refusals are set aside, unclear ones are retried a few times.
 async function judge(run,it,writer,e){
   if(e.lost||e.hold||e.identity)throw e;
@@ -623,7 +628,7 @@ export async function runOne(env,s,all,id,ms){
 
 // --- Buttons --------------------------------------------------------------
 // Continue with messages that were put back in line. The history is only read again after them.
-export const requeue=(db,id)=>db.prepare("UPDATE mc_moves SET updated=?,goal='send',run=1,next=0,code='',fails=0,flag='',stage=CASE WHEN stage='done' THEN 'send' ELSE stage END WHERE id=?").bind(now(),id).run();
+export const requeue=(db,id)=>db.prepare("UPDATE mc_moves SET updated=?,goal='send',run=1,next=0,code='',fails=0,flag='',stage=CASE WHEN stage='done' THEN 'send' ELSE stage END WHERE id=? AND stage!='out'").bind(now(),id).run();
 export async function moveFor(db,s,id,isAdmin){
   check(recordID(id),T('Geçersiz kayıt.','Not a valid record.'));
   const mv=await db.prepare('SELECT * FROM mc_moves WHERE id=? AND space=?').bind(id,scopeOf(s)).first();
@@ -634,9 +639,9 @@ export async function control(env,s,input,isAdmin){
   const db=env.DB,mv=await moveFor(db,s,input.id,isAdmin),t=now(),opts=JSON.parse(mv.opts),done=JSON.parse(mv.stats).ok||0;
   const set=(sql,...a)=>db.prepare('UPDATE mc_moves SET updated=?,'+sql+' WHERE id=?').bind(t,...a,mv.id).run();
   const note=text=>audit(db,mv.space,s.uid,J`${label(mv)} · ${text}`,mv.id);
+  check(mv.stage!=='out'||input.op==='in',T('Önce kanalı kapsama al.','Include the channel first.'));
   switch(input.op){
     case 'start':{
-      check(mv.stage!=='out',T('Önce kanalı kapsama al.','Include the channel first.'));
       // A channel that is held back only moves when somebody who saw both numbers says so.
       const held=mv.code==='decide';
       check(!held||input.anyway===true,T('Bu kanal varsayılan olarak taşınmaz. İki taraftaki mesaj sayısına bakıp karar ver.','This channel does not move by default. Look at the number of messages on both sides, then decide.'));
@@ -649,7 +654,7 @@ export async function control(env,s,input,isAdmin){
       return note(T('Duraklatıldı','Paused'));
     // Reads the history again. Receipts keep everything that already arrived in place.
     case 'sync':
-      check(!['out'].includes(mv.stage)&&mv.until<=t,T('Şu anda işleniyor. Birazdan yeniden dene.','It is being worked on right now. Try again shortly.'));
+      check(mv.until<=t,T('Şu anda işleniyor. Birazdan yeniden dene.','It is being worked on right now. Try again shortly.'));
       await set("stage='scan',marker='',run=1,next=0,code='',fails=0,flag=''");
       return note(T('Yeniden tarama istendi','New scan requested'));
     case 'retry':
@@ -677,14 +682,23 @@ export async function control(env,s,input,isAdmin){
       // What another channel contains is counted and decided anew.
       await set("target=?,target_name=?,opts=json_remove(opts,'$.anyway'),next=0,run=CASE WHEN code IN ('ready','decide') THEN 1 ELSE run END,code=CASE WHEN code IN ('target','ready','decide') THEN '' ELSE code END",input.target,cleanName(input.name));
       return note(J`${T('Hedef seçildi','Target chosen')} · ${cleanName(input.name)}`);
-    case 'out':
-      check(!isDM(mv)&&(!done||mv.code==='lost'),T('Aktarımı başlamış kanal kapsam dışına alınamaz.','A channel whose transfer has started cannot be left out.'));
-      await set("stage='out',run=0,code='',flag='',opts=json_remove(opts,'$.archived','$.anyway','$.open')");
-      await endLent(db,'space=? AND source=?',mv.space,mv.source).run();
-      return note(T('Kapsam dışına alındı','Left out'));
+    // A transfer that was started is cancelled by this, a channel that was not is left out. Without its lease, a run that is under
+    // way sends nothing more and cannot bring the row back. Messages that arrived stay in ClickUp and their receipts stay here, so
+    // nothing is sent twice if it is started again. What had been complete before only stops looking for new messages.
+    case 'out':{
+      const lost=mv.code==='lost',begun=!lost&&mv.stage!=='done'&&(mv.goal==='send'||done>0);
+      check(begun||lost||!done,T('Aktarımı bitmiş, iptal edilecek bir şey yok.','Its transfer is finished, there is nothing to cancel.'));
+      if(begun&&done&&mv.finished){
+        await set("stage='done',run=0,lease=NULL,until=0,next=0,marker='',code='',flag=''");
+        return note(T('Yeni mesajların aktarımı iptal edildi','Transfer of new messages cancelled'));
+      }
+      await set("stage='out',run=0,lease=NULL,until=0,code=?,flag='',opts=json_remove(opts,'$.archived','$.anyway','$.open')",begun?'cancel':'');
+      if(!isDM(mv))await endLent(db,'space=? AND source=?',mv.space,mv.source).run();
+      return note(begun?T('Aktarım iptal edildi','Transfer cancelled'):T('Kapsam dışına alındı','Left out'));
+    }
     case 'in':
       check(mv.stage==='out',T('Kanal zaten kapsamda.','The channel is already included.'));
-      await set("stage='scan',marker='',goal='scan',run=1,next=0,flag=''");
+      await set("stage='scan',marker='',goal='scan',run=1,next=0,code='',flag='',started=NULL");
       return note(T('Kapsama alındı','Included again'));
     default:throw new Stop(T('Geçersiz işlem.','Not a valid action.'));
   }

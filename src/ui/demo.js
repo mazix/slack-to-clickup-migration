@@ -98,7 +98,7 @@ function board(){
   return {now:now(),full:true,admin:boss,owner:boss,ownerSet:true,grants:grants[role].map(g=>{const m=moves.find(m=>m.source===g.source);return {...g,move:g.active&&m?brief(m):null}}),
     needs:r.needs.filter(n=>!spoken.includes(n[0])).map(([source,label,n,priv])=>({...entry(source,label,{private:priv}),n})),
     behalf,apart:solo[role],spoken:spoken.map(source=>{const m=moves.find(m=>m.source===source);return {source,label:m.label,reads:false,move:brief(m)}}),dm:r.talks.length?{id:'d'.repeat(32),source:'dm',label:'DM',priv:1,expiry:t0+6*DAY,terms:2,flag:'',updated:t0,active:1}:null,
-    dms:clone(r.talks),channels:boss?clone(moves):[],index:shared?{count:4,until:t0+WEEK}:null,hours:boss?Array.from({length:41},(_,i)=>[last-40+i,Math.max(0,Math.round(2100+1500*Math.sin(i/3.4)+700*Math.sin(i*1.7)))]).filter(([,n],i)=>n&&(i<17||i>19)):[],health:boss?{cron:now()-22,every:60}:null};
+    dms:clone(r.talks.filter(t=>t.stage!=='out')),cancelled:r.talks.filter(t=>t.stage==='out').map(t=>({source:t.source,ok:t.stats.ok})),channels:boss?clone(moves):[],index:shared?{count:4,until:t0+WEEK}:null,hours:boss?Array.from({length:41},(_,i)=>[last-40+i,Math.max(0,Math.round(2100+1500*Math.sin(i/3.4)+700*Math.sin(i*1.7)))]).filter(([,n],i)=>n&&(i<17||i>19)):[],health:boss?{cron:now()-22,every:60}:null};
 }
 // One slice of pretend work, so the page can be seen while things move.
 function work(){
@@ -123,18 +123,21 @@ const others=()=>crew.filter(n=>n!==me().name);
 const lines=[T('Revize teklif ekte. Cumaya kadar onaylayalım.','The revised quote is attached. Let’s approve it by Friday.'),T('Test sunucusunun anahtarı: sk_test_4eC39HqLyjWD','The key of the test server: sk_test_4eC39HqLyjWD'),T('Toplantıyı 14:30’a aldım, uygun mu?','I moved the meeting to 14:30, does that work?'),
   T('Müşteri numuneleri onayladı.','The customer approved the samples.'),T('Montaj fotoğraflarını ekledim.','I added the assembly photos.'),T('Teşekkürler, bakıyorum.','Thanks, I am looking at it.')];
 const ops={
-  start(m,x){if(x?.anyway)Object.assign(m.opts,{archived:true,anyway:true});Object.assign(m,{goal:'send',run:true,code:'',flag:'',started:m.started||now(),stage:m.stage==='done'?'scan':m.stage})},
+  start(m,x){if(x?.anyway)Object.assign(m.opts,{archived:true,anyway:true});Object.assign(m,{goal:'send',run:true,code:'',flag:'',started:m.started||now(),stage:{done:'scan',out:'send'}[m.stage]||m.stage})},
   pause(m){Object.assign(m,{run:false,code:'paused',flag:''})},
-  sync(m){Object.assign(m,{run:true,code:'',stage:'send',flag:''});m.stats.total+=12;m.stats.left+=12},
+  sync(m){if(m.goal==='scan'&&m.stage==='scan')return Object.assign(m,{run:true,code:'',flag:''});Object.assign(m,{run:true,code:'',stage:'send',flag:''});m.stats.total+=12;m.stats.left+=12},
   retry(m){const s=m.stats;s.left+=s.fix;s.fix=0;s.why={};Object.assign(m,{run:true,code:'',stage:'send',flag:''})},
   options(m,x){for(const k of ['archive','bots','guests','behalf'])if(typeof x[k]==='boolean')m.opts[k]=x[k];if(x.guests&&m.code==='guests')Object.assign(m,{code:'',flag:''});if(m.authors)speak(m)},
   target(m,x){Object.assign(m,{target:x.name,code:'',flag:''})},
   again(m){Object.assign(m,{stage:'scan',goal:'send',run:true,code:'',flag:'',target:'',started:now(),finished:null,authors:[],recent:[],stats:stats(0,0)})},
-  out(m){Object.assign(m,{stage:'out',run:false,code:'',flag:''})},
-  in(m){Object.assign(m,{stage:'scan',goal:'scan',run:true,code:'',flag:''})}
+  out(m){
+    const begun=m.code!=='lost'&&(m.goal==='send'||m.stats.ok>0);
+    Object.assign(m,begun&&m.finished?{stage:'done',run:false,code:'',flag:''}:{stage:'out',run:false,code:begun?'cancel':'',flag:''});
+  },
+  in(m){Object.assign(m,{stage:m.stats.total?'send':'scan',goal:'scan',run:!m.stats.total,code:m.stats.total?'ready':'',flag:''})}
 };
-const opText=x=>({start:T('Aktarım başlatıldı','Transfer started'),pause:T('Duraklatıldı','Paused'),sync:T('Yeniden tarama istendi','New scan requested'),retry:T('Taşınamayanlar yeniden deneniyor','Trying again what could not be moved'),again:T('Baştan taşınıyor','Started over'),options:T('Seçenekler değişti','Options changed'),
-  target:J`${T('Hedef seçildi','Target chosen')} · ${x.name||''}`,out:T('Kapsam dışına alındı','Left out'),in:T('Kapsama alındı','Included again')})[x.op];
+const opText=(x,m)=>({start:T('Aktarım başlatıldı','Transfer started'),pause:T('Duraklatıldı','Paused'),sync:T('Yeniden tarama istendi','New scan requested'),retry:T('Taşınamayanlar yeniden deneniyor','Trying again what could not be moved'),again:T('Baştan taşınıyor','Started over'),options:T('Seçenekler değişti','Options changed'),
+  target:J`${T('Hedef seçildi','Target chosen')} · ${x.name||''}`,out:m.stage==='out'&&m.code!=='cancel'?T('Kapsam dışına alındı','Left out'):T('Aktarım iptal edildi','Transfer cancelled'),in:T('Kapsama alındı','Included again')})[x.op];
 const act={
   status:()=>({slack:step>0,ready:step===2,vault:true,admin:step===2&&role==='owner',owner:step===2&&role==='owner',email:step?mail(me().name):'',workspace:step===2?'Example':'',sessionExpires:step===2?t0+6*DAY:null,
     dmPermission:!!me().dm,dmExpires:me().dm||null,dmUnknown:false,behalf,wants:{dmConsent:true,inventory:true},message:''}),
@@ -204,7 +207,7 @@ const act={
     }),next:null,cursor:'',recipients:names.map(mail),vault:x.source.status==='vault',threads:[]};
   },
   send:()=>({state:'ok',old:false,status:T('Gönderildi ve doğrulandı','Sent and verified'),open:false}),settle:()=>({ok:true}),
-  move(x){const m=find(x.id);ops[x.op](m,x);note(J`${m.kind==='channel'?m.label:'DM'} · ${opText(x)}`);return {ok:true}},
+  move(x){const m=find(x.id);ops[x.op](m,x);note(J`${m.kind==='channel'?m.label:'DM'} · ${opText(x,m)}`);return {ok:true}},
   lost:()=>({board:board()}),place(x){const m=find(x.id);return {state:m.code==='lost'?'gone':'full',name:m.target||''}},
   targets:()=>({targets:[T('proje-anka','project-phoenix'),T('proje-anka-2025','project-phoenix-2025'),T('anka-arşiv','phoenix-archive')].map((label,i)=>({id:'t'+i,label})),private:false}),
   issues(x){

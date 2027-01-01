@@ -93,8 +93,9 @@ export async function startOver(env,s,input,isAdmin){
   for(const name of ['mc_replies','mc_items','mc_authors'])await clear(db,name,mv.id);
   // Approving outside members was a decision about the old channel, so it is not carried over. That it should move
   // although it is archived in Slack is said by starting over, and "force" that it goes to where messages are already.
-  await db.prepare("UPDATE mc_moves SET run=1,code='',"+rewind+",roster=?,target=?,target_name=?,opts=?,goal='send',next=0,stats='{}',fails=0,started=?,started_by=?,finished=NULL WHERE id=?")
+  const put=await db.prepare("UPDATE mc_moves SET run=1,code='',"+rewind+",roster=?,target=?,target_name=?,opts=?,goal='send',next=0,stats='{}',fails=0,started=?,started_by=?,finished=NULL WHERE id=? AND stage NOT IN ('out','done')")
     .bind(t,JSON.stringify({...owner,round:(owner.round||1)+1}),left.keep||null,left.keep?mv.target_name:'',JSON.stringify({...JSON.parse(mv.opts),guests:false,...(talk?{}:{archived:true,anyway:left.state==='full'})}),t,s.uid,mv.id).run();
+  check(put.meta.changes===1,T('Bu sırada iptal edildi.','It was cancelled in the meantime.'));
   await audit(db,mv.space,s.uid,J`${talk?'DM':mv.label} · ${T('Baştan taşınıyor · önceki turda '+before+' mesaj taşınmıştı','Started over · '+plural(before,'message')+' had been moved before')}`,mv.id);
 }
 // D1 dislikes statements that touch very many rows, so a long history is cleared in portions.

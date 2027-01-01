@@ -90,7 +90,7 @@ Worker'da **Edit code** ile [worker.js](../worker.js) içeriğini yerleştirip *
 1. **Duyurun.** Genel bakış ve Kişiler sekmelerindeki hatırlatma metinlerini kopyalayıp paylaşabilirsiniz. Metin, sayfanın açık olduğu dilde kopyalanır. Taşınan her mesaj ClickUp'ta yeni mesaj sayılır. Çalışanlardan geçiş boyunca sohbet bildirimlerini sessize almalarını isteyin. ClickUp bağlanırken **DM izni ver** ve **Özel kanallarımın adlarını geçiş sorumlusuyla paylaş** kutuları seçili gelir. İşareti kaldıran o izin olmadan bağlanır, ikisi de sonradan **İzinler** sekmesinden verilip kaldırılabilir. Duyurunuzda bunu yazın. Kanal izni ayrıca verilir, [bağlı üyeler adına siz de verebilirsiniz](#bağlı-üyeler-adına-izin).
 2. **Kapsamı tamamlayın.** Kanallar sekmesinin altındaki **Henüz izin verilmemiş kanallar** listesi, Slack'te kalacak kanalları gösterir. Üyesi olduğunuz kanallara kendiniz izin verebilirsiniz. Üyesi olmadığınız özel kanallar, bir üye kanal adlarını paylaşırsa görünür. ClickUp'ta aynı adlı kanalı olanlar listede işaretlidir. Slack'te arşivlenmiş kanalları yalnızca yönetici ekler: **Arşivdekileri göster** deyip kanalın yanındaki **Ekle** düğmesine basın. Üyesi olmadığınız özel kanalları [üyeleri adına ekleyebilir veya üyelerinden isteyebilirsiniz](#kimsenin-izin-vermediği-özel-kanallar).
 3. **Gereksizleri ayıklayın.** Henüz hiçbir mesajı taşınmamış kanalların satırında son mesajın tarihi ve göndereni yazar. Ayrıntılarda ve **Başlat** penceresinde Slack'teki son 5 mesajın tarihi ve göndereni yeniden eskiye sıralanır, uygulamalar ayrıca belirtilir. Kanala artık gerek yoksa aynı yerden **Kapsam dışına al** deyin. Liste son taramaya aittir, ayrıntılardaki **Geçmişi yeniden tara** ile yenilenir. Kimsenin izin vermediği kanallar okunmadığı için onlarda bu bilgi yoktur.
-4. **Başlatın.** Taraması biten kanallar **Hazır** görünür. Topluca başlatabilirsiniz, pencerede en uzun süredir yazılmayan kanallar üstte durur. İzni eksik yazarı olan kanal bekler, izin gelince kendiliğinden sürer. Tek tek beklemek istemezseniz [bağlı üyeler adına izin verebilirsiniz](#bağlı-üyeler-adına-izin). Hiç bağlanmayanlar için kanalın ayrıntılarındaki **İzin vermeyenleri bekleme** seçeneğini veya **İzin bekleyen** listesindeki **İzin beklemeden taşı** düğmesini kullanın. Aktarım bitmeden önce geçmiş bir kez daha okunur, beklerken veya taşınırken yazılanlar da gelir.
+4. **Başlatın.** Taraması biten kanallar **Hazır** görünür. Topluca başlatabilirsiniz, pencerede en uzun süredir yazılmayan kanallar üstte durur. İzni eksik yazarı olan kanal bekler, izin gelince kendiliğinden sürer. Tek tek beklemek istemezseniz [bağlı üyeler adına izin verebilirsiniz](#bağlı-üyeler-adına-izin). Hiç bağlanmayanlar için kanalın ayrıntılarındaki **İzin vermeyenleri bekleme** seçeneğini veya **İzin bekleyen** listesindeki **İzin beklemeden taşı** düğmesini kullanın. Aktarım bitmeden önce geçmiş bir kez daha okunur, beklerken veya taşınırken yazılanlar da gelir. Vazgeçtiğiniz aktarımı [iptal edebilirsiniz](#bir-aktarımı-iptal-etme).
 5. **Bekletilenler için karar verin.** Slack'te arşivlenmiş veya ClickUp'ta zaten mesajı olan kanallar varsayılan olarak taşınmaz. [Ayrıntısı aşağıda](#varsayılan-olarak-taşınmayan-kanallar).
 6. **Karar bekleyenleri çözün.** Panel, kendi çözemediği durumları ayrı bir listede ve ne yapılacağıyla birlikte gösterir.
 7. **Slack'i yazmaya kapatın**, ardından Genel bakış'taki **Son eşitleme** ile biten kanallarda yeni mesajları alın. Yalnızca eksikler taşınır. İzinler 7 gün sürdüğü için kapanış tarihini buna göre seçin, süresi dolan izinler yeniden istenir.
@@ -133,6 +133,16 @@ Satırda iki taraftaki mesaj sayısı yan yana durur. ClickUp'taki sayıya yanı
 - **Sayıları yenile** ayrıntılardadır ve iki tarafı baştan sayar.
 
 Karar verilene kadar kimseden bu kanal için izin istenmez. Daha önce verilmiş izinler geçerli kalır. Arşivdeki bir kanalı yönetici listeye kendisi eklediyse arşivde olması yeniden sorulmaz. Aktarımı başlamış kanallar etkilenmez, bu yüzden kanalları Slack'te taşındıktan sonra arşivleyin.
+
+## Bir aktarımı iptal etme
+
+**Duraklat** aktarımı olduğu yerde bekletir, **İptal et** sona erdirir ve kanalı **Kapsam dışı** listesine alır. Düğme, süren ve duraklatılmış aktarımların satırında, izin veya karar bekleyenlerin ayrıntılarındadır. **Süren**, **İzin bekleyen** ve **Karar bekleyen** listelerinde hepsini birlikte iptal edebilirsiniz.
+
+- Taşınmış mesajlar ClickUp'ta kalır, sıradakiler taşınmaz. Araç ClickUp'tan hiçbir şey silmez. Taşınanları da istemiyorsanız ve kanalda başka yazışma yoksa kanalı ClickUp'ta silin.
+- Bu kanal için kimseden izin istenmez. Verilmiş izinler geçerli kalır, yalnızca üyesi adına açılan erişim kapanır.
+- Fikriniz değişirse **Kapsam dışı** listesinde **Kapsama al** deyin. Kanal yeniden taranır, başlattığınızda kaldığı yerden sürer ve hiçbir mesaj iki kez gönderilmez.
+- Daha önce bitmiş bir kanalda **Yeni mesajları al** sürerken iptal ederseniz kanal **Biten** listesinde kalır, yalnızca yeni mesajların aktarımı durur.
+- Özel sohbetin aktarımını yalnızca başlatan kişi **Sohbetler** sekmesinden iptal edebilir. Sohbet **Taşınmayı bekleyenler** listesine döner, yeniden seçilene kadar taşınmaz. Sohbetteki başka biri de aynı sohbeti taşıyorsa onun aktarımı sürer.
 
 ## Bir kanalı baştan taşıma
 
@@ -193,6 +203,8 @@ Yeni `worker.js` içeriğini **Edit code** ile yerleştirip **Deploy** seçin. A
 3.5.0'daki bağlı üyeler adına izin, siz açana kadar kapalıdır. Verilmiş izinler, süreleri ve süren aktarımlar değişmez.
 
 3.6.0'da kimsenin izin vermediği özel kanalları siz ekleyene kadar hiçbiri okunmaz. 3.5.0'a dönerseniz eklediğiniz kanallar, erişimin alındığı izin bitene kadar okunmaya devam eder.
+
+3.7.0 başlatılmış aktarımları iptal etmeyi ekler. Süren aktarımlar ve verilmiş izinler değişmez. Taraması duraklatılmış bir kanalda **Devam ettir** artık yalnızca taramayı sürdürür, aktarımı siz başlatırsınız. 3.6.0'a dönerseniz iptal edilmiş sohbetler orada yeniden başlatılamaz.
 
 ## Sorun giderme
 

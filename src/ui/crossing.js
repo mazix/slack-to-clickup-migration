@@ -2,11 +2,12 @@
 // The crossing, the lists, the filters and the counters all read it from here.
 const decisions=new Set(['lost','target','members','guests','breaker','identity','error','scope']);
 const waits=new Set(['perm','archive','reader','noclick']);
+const cancelled=n=>n?T('İptal edildi, '+num(n)+' mesajı ClickUp’ta','Cancelled, '+some(n,'message')+' in ClickUp'):T('İptal edildi','Cancelled');
 // When permissions change, the server looks at the channel again within a minute. Until then its authors tell who is missing.
 const wanting=m=>m.code==='perm'&&!m.next&&m.authors?.length?m.authors.filter(a=>a.state==='wait').map(a=>a.name):null;
 function phase(m){
   const s=m.stats||{},say=(key,text)=>({key,text});
-  if(m.stage==='out')return say('out',T('Kapsam dışı','Left out'));
+  if(m.stage==='out')return say('out',m.code==='cancel'?cancelled(s.ok):T('Kapsam dışı','Left out'));
   if(m.stage==='done'&&m.code!=='lost')return s.fix?say('look',T('Bitti, '+num(s.fix)+' mesaj kontrol bekliyor','Done, '+some(s.fix,'message')+' to check')):say('done',T('Bitti','Done'));
   if(m.code==='decide')return say('held',T('Bekletiliyor','Held back'));
   if(decisions.has(m.code))return say('stop',T('Senden karar bekliyor','Needs your decision'));
